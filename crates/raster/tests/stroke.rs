@@ -1,7 +1,7 @@
 //! Trazos contra la definición: un punto está pintado si, en espacio de usuario, cae en el rectángulo de algún segmento, en
 //! una unión o en un remate. 16 × 16 puntos por píxel.
-use gr_base::{Coverage, IRect, Matrix, Path, Point};
-use gr_raster::{Cap, Join, StrokeStyle, stroke, stroke_outline, wide_outline};
+use gr_base::{Coverage, FillRule, IRect, Matrix, Path, Point};
+use gr_raster::{Cap, Join, StrokeStyle, fill, spent, stroke, stroke_outline, wide_outline};
 
 struct Rng(u64);
 impl Rng {
@@ -429,6 +429,35 @@ fn hostile_input() {
     std::thread::scope(|s| (77..85).for_each(|k| drop(s.spawn(move || hostile(k)))));
     let s = StrokeStyle { dash: [1e-9].into(), ..Default::default() };
     assert!(stroke_outline(&line(pt(0.0, 9.0), pt(30.0, 9.0)), &s, &Matrix::IDENTITY, AREA).is_err());
+}
+
+/// Cada banda saca otra vez los guiones y ordena sus aristas: se cobra, aunque casi no pinten.
+#[test]
+fn dashes_are_paid() {
+    let s = StrokeStyle { width: 0.5, dash: [0.5, 0.5].into(), ..Default::default() };
+    spent();
+    stroke(&line(pt(0.0, 9.0), pt(30.0, 9.0)), &s, &Matrix::IDENTITY, AREA).unwrap();
+    let few = spent();
+    let mut p = Path::new();
+    p.move_to(pt(0.0, 9.0));
+    (0..100).for_each(|i| p.line_to(pt(30.0 * (i % 2) as f64, 9.0)));
+    stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap();
+    assert!(few > 30 * 400 && spent() > 100 * 30 * 400);
+}
+
+/// De una curva de mil millones de píxeles solo se afina lo que pasa cerca del área, y se ve lo mismo.
+#[test]
+fn giant_curves_are_coarse_far_away() {
+    let mut p = Path::new();
+    p.move_to(pt(0.0, 0.0));
+    p.curve_to(pt(1e9, 1e9), pt(-1e9, 1e9), pt(20.0, 9.0));
+    let s = StrokeStyle { width: 3.0, ..Default::default() };
+    let all = IRect::new(-1_000_000_000, -1_000_000_000, 1_000_000_000, 1_000_000_000);
+    let [near, whole] = [AREA, all].map(|area| stroke_outline(&p, &s, &Matrix::IDENTITY, area).unwrap());
+    assert!(50 * near.len() < whole.len(), "{} {}", near.len(), whole.len());
+    let [a, b] = [near, whole].map(|p| dense(&fill(&p, FillRule::NonZero, AREA).unwrap()));
+    let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(a.iter().any(|v| *v > 0.0) && worst < 1e-5, "{worst}");
 }
 
 /// Con una pluma enorme cada curva gira a cuerdas de un mínimo fijo, y lo que ocupa se sabe antes de hacerlo.

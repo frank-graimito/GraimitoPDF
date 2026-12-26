@@ -205,7 +205,7 @@ pub fn spent() -> u64 {
     SPENT.take()
 }
 
-fn spend(n: u64) {
+pub(crate) fn spend(n: u64) {
     SPENT.set(SPENT.get().saturating_add(n));
 }
 

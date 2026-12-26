@@ -17,6 +17,8 @@ const FAR: f64 = 1e6;
 /// Aristas máximas, y parejas por arista que se comparan: aquí se hace una vez, no una por banda.
 const EDGES: usize = 1 << 14;
 const MORE: usize = 64;
+/// Trabajo ([`crate::spent`]) de sacar una arista y compararla con otras: con pocas parejas es la mitad, y con todas, el triple.
+const EDGE: u64 = 64;
 
 /// Un contorno aplanado y resuelto, sin colocar.
 pub struct Flat {
@@ -138,6 +140,7 @@ impl Flat {
         let (w, h) = (area.width() as f64, area.height() as f64);
         let (mut edges, mut ends) = (Vec::new(), Vec::new());
         Edges::add(path, area, &mut edges, &mut ends)?;
+        crate::fill::spend(EDGE * edges.len() as u64);
         // Una arista en el borde del área es una arista recortada.
         let inside = |e: &Edge| e.x0.min(e.x1) > 0.0 && e.x0.max(e.x1) < w && e.y0 > 0.0 && e.y1 < h;
         if edges.len() > EDGES || !edges.iter().all(inside) {

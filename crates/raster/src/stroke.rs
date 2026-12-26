@@ -49,10 +49,15 @@ impl Default for StrokeStyle {
 const FINE: f64 = 1.0 / 16.0;
 /// Con menos periodos que estos en un segmento se dibujan todos: así cuentan la fase y los extremos.
 const PERIODS: f64 = 32.0;
-/// Guiones que se dibujan como mucho por trazo; pasado de ahí, error.
-const DASHES: usize = 1 << 21;
+/// Guiones que se dibujan como mucho por trazo y área; pasado de ahí, error. Cada uno ocupa unos 300 bytes entre contorno
+/// y aristas, y cada hilo puede tener los suyos.
+const DASHES: usize = 3 << 18;
+/// Trabajo ([`super::spent`]) de sacar cada operador del contorno de los guiones y de ordenar sus aristas, casi todas juntas.
+const DASH: u64 = 100;
 /// Puntos de arco que se generan como mucho por trazo; pasado de ahí, error.
 const ARCS: usize = 1 << 23;
+/// Pasos de una curva que se miran juntos cuando son muchos: casi todos los de una enorme caen lejos de lo que se ve.
+const ZONE: u32 = 64;
 /// Giro mínimo de la pluma por cuerda, en radianes.
 const LEAST: f64 = 1e-3;
 
@@ -62,6 +67,7 @@ const LEAST: f64 = 1e-3;
 /// periodo, remates incluidos. Lo decide cada segmento comparando su periodo en dispositivo con el píxel.
 pub fn stroke(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Result<Coverage> {
     let o = outline(path, style, ctm, area, true)?;
+    super::fill::spend(DASH * o.solid.len() as u64);
     if o.faint.is_empty() {
         return fill(&o.solid, FillRule::NonZero, area);
     }
@@ -301,18 +307,23 @@ fn outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect, fine: bo
                 let mut n = steps(&c, tol);
                 if n > 1.0 {
                     // Lejos del área no hace falta detalle: solo cuenta la longitud.
-                    let mut r = gr_base::Rect::EMPTY;
-                    c.iter().for_each(|&p| r.add(pen.apply(p)));
-                    let out = r.x1 + far < area.x0 as f64
-                        || r.y1 + far < area.y0 as f64
-                        || r.x0 - far > area.x1 as f64
-                        || r.y0 - far > area.y1 as f64;
-                    // ponytail: 16.384 pasos dan 0,02 px hasta curvas de ~7e6 px; más allá habría que subdividir por zonas.
+                    let away = |c: &[Point; 4]| {
+                        let mut r = gr_base::Rect::EMPTY;
+                        c.iter().for_each(|&p| r.add(pen.apply(p)));
+                        r.x1 + far < area.x0 as f64
+                            || r.y1 + far < area.y0 as f64
+                            || r.x0 - far > area.x1 as f64
+                            || r.y0 - far > area.y1 as f64
+                    };
+                    let out = away(&c);
+                    // ponytail: 16.384 pasos dan 0,02 px hasta curvas de ~7e6 px; más allá habría que afinar cada zona.
                     n = n.min(if out { 32.0 } else { 16384.0 });
-                    grow(&mut pieces, n as usize)?;
                     // Con más radio la pluma ya gira al mínimo (`turn`): partir más la curva no afina nada.
                     let hw = hw.min(8.0 * tol / (LEAST * LEAST));
-                    curve(&c, n as u32, if out { f64::INFINITY } else { tol }, hw, &mut pieces);
+                    // La fase de los guiones sale de la longitud: con ellos, todos los pasos.
+                    let skip = |c: &[Point; 4]| dash.is_none() && away(c);
+                    let tol = if out { f64::INFINITY } else { tol };
+                    curve(&c, n as u32, tol, hw, skip, &mut pieces).map_err(|_| Error::Limit("memoria del trazo"))?;
                 } else {
                     pieces.extend(straight(from, to));
                 }
@@ -362,9 +373,25 @@ fn tangent(c: &[Point; 4], t: f64) -> Option<Point> {
     }
 }
 
+/// El trozo de `c` entre los parámetros `t0` y `t1`.
+fn section(c: &[Point; 4], t0: f64, t1: f64) -> [Point; 4] {
+    let mix = |a: Point, b: Point, t: f64| add(a, sub(b, a), t);
+    [[t0, t0, t0], [t0, t0, t1], [t0, t1, t1], [t1, t1, t1]].map(|[u, v, w]| {
+        let [p, q, r] = [0, 1, 2].map(|i| mix(c[i], c[i + 1], u));
+        mix(mix(p, q, v), mix(q, r, v), w)
+    })
+}
+
 /// Curva en tramos que guardan la tangente de sus extremos. Cada uno se parte hasta que también los bordes del trazo, a
-/// `hw` del eje, quedan dentro de la tolerancia.
-fn curve(c: &[Point; 4], n: u32, tol: f64, hw: f64, out: &mut Vec<Piece>) {
+/// `hw` del eje, quedan dentro de la tolerancia. Si son muchos, las zonas que `skip` da por lejanas van en uno solo.
+fn curve(
+    c: &[Point; 4],
+    n: u32,
+    tol: f64,
+    hw: f64,
+    skip: impl Fn(&[Point; 4]) -> bool,
+    out: &mut Vec<Piece>,
+) -> std::result::Result<(), std::collections::TryReserveError> {
     fn part(c: &[Point; 4], (t0, a, ta): End, (t1, b, tb): End, k: (f64, f64), more: u32, out: &mut Vec<Piece>) {
         let d = sub(b, a);
         let Some(dir) = unit(d) else { return };
@@ -388,15 +415,27 @@ fn curve(c: &[Point; 4], n: u32, tol: f64, hw: f64, out: &mut Vec<Piece>) {
         let t = i as f64 / n as f64;
         (t, if i == n { c[3] } else { point(c, t) }, tangent(c, t))
     };
-    let mut a = at(0);
-    for i in 1..=n {
-        let b = at(i);
-        part(c, a, b, (tol, hw), more, out);
-        a = b;
+    let (mut a, mut i) = (at(0), 0);
+    while i < n {
+        let end = (i + ZONE).min(n);
+        if n > 16 * ZONE && skip(&section(c, a.0, end as f64 / n as f64)) {
+            let b = at(end);
+            part(c, a, b, (f64::INFINITY, hw), 0, out);
+            (a, i) = (b, end);
+            continue;
+        }
+        out.try_reserve((end - i) as usize)?;
+        while i < end {
+            i += 1;
+            let b = at(i);
+            part(c, a, b, (tol, hw), more, out);
+            a = b;
+        }
     }
     if let Some(p) = out.get_mut(first) {
         p.smooth = false;
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

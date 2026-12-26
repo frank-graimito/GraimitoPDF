@@ -216,7 +216,7 @@ impl Interp<'_> {
                 }
             }
         }
-        self.budget.work(items.len() as u64)?;
+        self.budget.work(LETTER / 4 * items.len() as u64)?;
         for item in items {
             if let Some(n) = number(item) {
                 self.advance(face.is_vertical(), -n / 1000. * ts.size);
@@ -225,7 +225,7 @@ impl Interp<'_> {
             if procs.is_none() && ts.mode >= 4 && !bytes.is_empty() {
                 self.text.clip.get_or_insert_with(Path::new);
             }
-            self.budget.work(bytes.len() as u64)?;
+            self.budget.work(LETTER * bytes.len() as u64)?;
             for glyph in face.decode(bytes) {
                 let word = if glyph.code_len == 1 && face.is_space(glyph.code) { ts.word_space } else { 0. };
                 if let Some(p) = &procs {
@@ -530,6 +530,8 @@ impl Fonts {
     }
 }
 
+/// Trabajo de poner una letra, aparte de sacar su contorno y de pintarla.
+const LETTER: u64 = 24;
 /// Lo que ocupan, además de sus flujos, las tablas de una fuente abierta.
 const EXTRA: usize = 1 << 14;
 

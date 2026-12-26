@@ -21,6 +21,7 @@ mod pieces;
 #[path = "text.rs"]
 mod text;
 pub(crate) use epochs::epochs_limit;
+pub(crate) use marks::price;
 pub(crate) use text::Tiny;
 
 /// Pila que gasta la interpretación en el hilo de quien llama, y en cada uno de los tramos que añade.
@@ -29,6 +30,11 @@ const STACK: (usize, usize) = (512 << 10, 64 << 20);
 const STACK_SPARE: usize = 4 << 20;
 /// Operandos esperando operador. Ningún operador pide más de 33; una pila mayor es basura y se tira.
 const MAX_OPERANDS: usize = 4096;
+/// Bytes de un operando escrito desde los que se considera grande.
+const BULKY: usize = 512;
+/// Trabajo de buscar un recurso por su nombre y de ejecutar un formulario, aparte de su contenido (`crate::MAX_WORK`).
+const LOOKUP: u64 = 64;
+const CALL: u64 = 400;
 /// Lo que ocupa además un trazo de `n` tramos al dibujarlo: su contorno. A partir de unos miles ya no crece la cuenta:
 /// una sola orden no se puede repartir entre épocas, y los trazos finísimos ni siquiera tienen contorno.
 pub(crate) fn outline_size(n: usize) -> u64 {
@@ -193,7 +199,6 @@ impl<'a> Interp<'a> {
                 Token::Keyword(b"false") => ops.push(Obj::Bool(false)),
                 Token::Keyword(b"null") => ops.push(Obj::Null),
                 Token::Keyword(op) => {
-                    self.budget.work(1)?;
                     if op == b"BI" {
                         self.pure = None;
                         if !self.inline_image(&mut lx, res, last)? {
@@ -211,7 +216,19 @@ impl<'a> Interp<'a> {
                 }
                 first => {
                     match lx.object_from(first, false) {
-                        Ok(o) => ops.push(o),
+                        Ok(o) => {
+                            // Ningún operador pide dos operandos compuestos: con uno grande, los de antes sobran, y cada
+                            // uno puede ocupar cientos de megas.
+                            let bulky = |o: &Obj| match o {
+                                Obj::Str(_) | Obj::Array(_) | Obj::Dict(_) => true,
+                                Obj::Name(n) => n.len() > BULKY,
+                                _ => false,
+                            };
+                            if lx.pos - from > BULKY && bulky(&o) {
+                                ops.iter_mut().filter(|o| bulky(o)).for_each(|o| *o = Obj::Null);
+                            }
+                            ops.push(o)
+                        }
                         Err(Error::Syntax(_)) => {} // cierre suelto: se ignora
                         Err(e) => return Err(e),
                     }
@@ -234,6 +251,10 @@ impl<'a> Interp<'a> {
         }
         if self.type3.active && self.char_op(op, ops) {
             return Ok(());
+        }
+        // Los que nombran un recurso cuestan más de lo que está escrito, y los de texto con apóstrofo no parecen palabras.
+        if matches!(ops.last(), Some(Obj::Name(_))) || matches!(op, b"'" | b"\"") {
+            self.budget.work(LOOKUP)?;
         }
         if let Some(own) = self.pure
             && !crate::repeat::pure(op, ops, res, own)
@@ -436,6 +457,7 @@ impl<'a> Interp<'a> {
     }
 
     fn dash(&mut self, array: &[Obj], phase: &Obj) -> Result<()> {
+        self.budget.work(4 * array.len() as u64)?;
         let v: Vec<f64> = array.iter().filter_map(Obj::as_f64).collect();
         // Un patrón con negativos, no finitos o todo ceros no es un patrón: línea continua.
         let ok = v.len() == array.len() && v.iter().all(|d| d.is_finite() && *d >= 0.0) && v.iter().any(|d| *d > 0.0);
@@ -568,6 +590,7 @@ impl<'a> Interp<'a> {
 
     /// Parámetros de un diccionario /ExtGState (tabla 58).
     fn ext_gstate(&mut self, d: &Dict) -> Result<()> {
+        self.budget.work(marks::WORD * d.len() as u64)?;
         for (key, value) in d.iter() {
             let v = self.doc.resolve(value)?;
             let (num, flag) = (v.as_f64().filter(|n| n.is_finite()), v.as_bool());
@@ -609,6 +632,7 @@ impl<'a> Interp<'a> {
                 b"BM" => {
                     // Un nombre, o una lista de la que vale el primero que se conozca.
                     let names = v.as_array().unwrap_or(std::slice::from_ref(&v));
+                    self.budget.work(4 * names.len() as u64)?;
                     gs.blend = names.iter().filter_map(Obj::as_name).find_map(blend_mode).unwrap_or_default();
                 }
                 b"SMask" => self.gs.smask = self.soft_mask(&v)?,
@@ -660,7 +684,7 @@ impl<'a> Interp<'a> {
     }
 
     fn form_body(&mut self, s: &Arc<Stream>, res: &Dict, place: Option<Matrix>) -> Result<()> {
-        self.budget.work(16)?;
+        self.budget.work(CALL)?;
         let head = self.head(s)?;
         let res = head.res.as_dict().unwrap_or(res);
         // Estado y trazado de quien invoca, a salvo de lo que haga el formulario.
@@ -705,7 +729,10 @@ impl<'a> Interp<'a> {
         let g = self.form_group(&s.dict)?;
         let r = self.clip_to(head).and_then(|()| {
             let r = match &head.content {
-                Some(c) => self.run(c, res, &mut Vec::new(), true).map(|_| ()),
+                Some(c) => self
+                    .budget
+                    .work(marks::price(b' ', c) / 8)
+                    .and_then(|()| self.run(c, res, &mut Vec::new(), true).map(|_| ())),
                 None => {
                     let mut rd = epochs::Reader::default();
                     self.stream(s, None, res, &mut rd).and_then(|()| self.finish_reading(&mut rd, res))

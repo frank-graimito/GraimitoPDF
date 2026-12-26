@@ -305,7 +305,7 @@ mod tests {
             "<< /Type /Annot /Subtype /Stamp /Rect [0 0 50 100] /AP << /N 8 0 R >> >>",
             &form(res, "100 0 0 100 0 0 cm /I Do"),
             &form(res, "100 0 0 100 0 0 cm /J Do"),
-            &image(1_000_000_000, "x"),
+            &image(2_000_000_000, "x"),
             &image(1, "\0"),
         ];
         let page = "/MediaBox [0 0 100 100] /Annots [5 0 R 6 0 R] /Resources << /XObject << /I 9 0 R >> >>";

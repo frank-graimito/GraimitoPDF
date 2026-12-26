@@ -92,7 +92,11 @@ impl Texture {
         drop(parts);
         let (mut sum, mut opaque) = ([0f64; 4], true);
         for band in bands {
-            let (s, o) = band?;
+            let (s, o) = band.inspect_err(|e| {
+                if *e == Budget::SPENT {
+                    work.close();
+                }
+            })?;
             sum = std::array::from_fn(|c| sum[c] + s[c]);
             opaque &= o;
         }
@@ -386,6 +390,10 @@ impl Paint for Placed {
 
     fn opaque(&self) -> bool {
         self.within && self.texture.opaque
+    }
+
+    fn cost(&self) -> u64 {
+        1 + (self.taps.0 * self.taps.1) as u64 / 2
     }
 }
 

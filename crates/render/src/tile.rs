@@ -115,6 +115,10 @@ impl Paint for Tiling {
     fn opaque(&self) -> bool {
         self.paint.get().is_some_and(|p| p.opaque())
     }
+
+    fn cost(&self) -> u64 {
+        self.paint.get().map_or(0, |p| p.cost())
+    }
 }
 
 /// ¿Es `paint` este mosaico? Lo deja de ser en cuanto otro operador de color cambia la tinta.
@@ -237,7 +241,7 @@ impl Interp<'_> {
                     .map(|(i, j)| shift(pt((i0 + i as f64) * w as f64, (j0 + j as f64) * h as f64)))
                     .collect();
                 let tape = self.cell(t, &grid)?;
-                let x = Arc::new(Texture::draw(&tape, (w, h), &shifts, 1, None, &self.fx.shared.mem, &texture_work())?);
+                let x = Arc::new(Texture::draw(&tape, (w, h), &shifts, 1, None, &self.fx.shared.mem, self.budget)?);
                 self.fx.periods.insert(key, x.clone());
                 x
             }
@@ -272,7 +276,7 @@ impl Interp<'_> {
             }
             Ok(())
         })?;
-        let tex = Texture::draw(&tape, (w, h), &[Matrix::IDENTITY], 1, None, &self.fx.shared.mem, &texture_work());
+        let tex = Texture::draw(&tape, (w, h), &[Matrix::IDENTITY], 1, None, &self.fx.shared.mem, self.budget);
         let tex = match tex {
             Ok(tex) => tex,
             Err(Error::Limit(_)) => return Ok(false),

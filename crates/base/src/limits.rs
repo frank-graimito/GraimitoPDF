@@ -22,6 +22,9 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// El error de [`Budget::work`].
+    pub const SPENT: Error = Error::Limit("trabajo de la página");
+
     pub fn new(mem_max: u64, work_max: u64) -> Self {
         Budget { mem: AtomicU64::new(0), work: AtomicU64::new(0), mem_max, work_max }
     }
@@ -42,7 +45,13 @@ impl Budget {
         self.work
             .fetch_update(Relaxed, Relaxed, |w| w.checked_add(units).filter(|&t| t <= self.work_max))
             .map(|_| ())
-            .map_err(|_| Error::Limit("trabajo de la página"))
+            .map_err(|_| Self::SPENT)
+    }
+
+    /// Da por gastado todo el trabajo. Tras un reparto que lo agota, lo que sobre depende de los hilos: si quien llama
+    /// puede seguir sin él, que no quede nada.
+    pub fn close(&self) {
+        self.work.store(self.work_max, Relaxed);
     }
 
     pub fn used(&self) -> (u64, u64) {

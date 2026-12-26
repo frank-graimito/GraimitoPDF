@@ -260,11 +260,11 @@ fn letters_are_charged_once_per_page_whatever_is_cached() {
     let (one, many) = (page(1, "(AB) Tj "), page(100, "(AB) Tj "));
     let first = charged(&one);
     assert_eq!(first, charged(&one));
-    // Repetirlas solo cuesta los operadores.
-    assert!(charged(&many) - first < 1000);
+    // Repetirlas solo cuesta lo escrito: unas 75 unidades por línea.
+    assert!(charged(&many) - first < 10_000);
     // Tampoco se vuelven a medir las ilegibles al cambiar el espaciado.
     let tiny = |n| charged(&page(n, "/F 0.5 Tf 0 Tc (AB) Tj 1 Tc (AB) Tj "));
-    assert!(tiny(100) - tiny(1) < 5000);
+    assert!(tiny(100) - tiny(1) < 40_000);
     // Y sin dibujarse también se pagan.
     let flat = charged(&document(SIMPLE, "1 0 0 0 0 0 cm /F 20 Tf BT (AB) Tj ET", &[]));
     assert!(flat > charged(&document(SIMPLE, "/F 20 Tf BT () Tj ET", &[])) + 1000);

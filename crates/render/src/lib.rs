@@ -61,8 +61,11 @@ pub use tape::{Blend, Clip, Group, Mark, Order, Shape, Tape};
 use gr_base::{Budget, Error, Matrix, Result};
 use gr_doc::{Doc, Page};
 
-/// Trabajo por página: operadores, invocaciones y subpíxeles compuestos. Por calibrar con los corpus.
-const MAX_WORK: u64 = 4_000_000_000;
+/// Trabajo por página. **Una unidad vale 1,5 ns de reloj** en un M1 con todos sus núcleos, y agotarlo, unos 15 s: lo que
+/// se hace en serie cobra una por cada 1,5 ns, y lo que se reparte entre los hilos, una por cada 6 o 7 ns de procesador.
+/// Una palabra del contenido son 24 (`marks::price`); un píxel compuesto, 1; un byte inflado o un píxel decodificado, 1 o 2.
+/// Lo que más gasta de los corpus es un sombreado por función a página entera, con 3.100 millones: menos de la tercera parte.
+const MAX_WORK: u64 = 10_000_000_000;
 /// Memoria retenida por página (contenido inflado, cinta, pila de estados).
 const MAX_MEM: u64 = 1 << 30;
 /// Lado máximo en píxeles.

@@ -75,6 +75,10 @@ impl Paint for Warp<'_> {
     fn opaque(&self) -> bool {
         self.0.opaque()
     }
+
+    fn cost(&self) -> u64 {
+        self.0.cost()
+    }
 }
 
 #[derive(Clone)]
@@ -230,6 +234,9 @@ impl Paint for Known<'_> {
     fn opaque(&self) -> bool {
         *self.1.get_or_init(|| self.0.opaque())
     }
+    fn cost(&self) -> u64 {
+        self.0.cost()
+    }
 }
 
 thread_local! {
@@ -238,6 +245,10 @@ thread_local! {
 }
 
 pub(crate) const NOWHERE: IRect = IRect::new(0, 0, 0, 0);
+
+/// Trabajo de pintar una orden en una banda y de cada operador de su trazado, aparte de los píxeles.
+const ORDER: u64 = 32;
+const EDGE: u64 = 4;
 
 /// Órdenes por banda hasta las que se mira cuáles están solas (`Tape::lone`).
 const LONE: usize = 4096;
@@ -970,7 +981,7 @@ impl Tape {
             let part = bounds.intersect(layers[top].area());
             if let (How::Dabs(d), Shape::Specks(s)) = (how, &order.shape) {
                 let clip = match order.clip {
-                    Some(c) if !part.is_empty() => Some(self.clip(c, &pre.clips, area, &mut cache)?),
+                    Some(c) if !part.is_empty() => Some(self.clip(c, &pre.clips, area, &mut cache, budget)?),
                     _ => None,
                 };
                 budget.work((s.ends.len() + d.size() / 16) as u64 / 8)?;
@@ -983,7 +994,7 @@ impl Tape {
             }
             if let (How::Cover(color), Some(c)) = (how, order.clip) {
                 held.dabs.flush(&mut layers[top]);
-                let cov = || self.clip(c, &pre.clips, area, &mut cache);
+                let cov = || self.clip(c, &pre.clips, area, &mut cache, budget);
                 held.onion.fill(self, pre, (i as u32, c), *color, &mut layers[top], budget, cov)?;
                 continue;
             }
@@ -998,7 +1009,7 @@ impl Tape {
                     .clip
                     .is_none_or(|c| self.clip_inner(pre, c).is_some_and(|inner| inner.intersect(part) == part));
             let clip = match order.clip {
-                Some(c) if !last => Some(self.clip(c, &pre.clips, area, &mut cache)?),
+                Some(c) if !last => Some(self.clip(c, &pre.clips, area, &mut cache, budget)?),
                 _ => None,
             };
             if clip.as_ref().is_some_and(|c| c.is_empty()) {
@@ -1006,7 +1017,14 @@ impl Tape {
             }
             // Cada banda recorre también la lista de guiones entera.
             let dash = if let How::Dashed(d) = how { d.0.dash.len() } else { 0 };
-            budget.work((path.len().max(order.path.len()) + dash) as u64)?;
+            // Lo que tapa un color plano va por bloques; lo demás, píxel a píxel.
+            let px = (part.width() * part.height()) as u64;
+            let px = match order.paint.solid() {
+                Some(c) if b.mode == Mode::Normal && b.smask.is_none() && c[3] * b.alpha >= 1.0 => px / 16,
+                Some(_) => px,
+                None => px.saturating_mul(1 + order.paint.cost()),
+            };
+            budget.work(ORDER + EDGE * (path.len().max(order.path.len()) + dash) as u64 + px)?;
             if last
                 && let (How::Flat(f, dx, dy), Some(out), Some(color)) = (how, out.as_deref_mut(), order.paint.solid())
                 && let Some(mut direct) = gr_comp::Direct::new(&mut layers[top], out, part, color, b.alpha)?
@@ -1163,6 +1181,7 @@ impl Tape {
         ready: &[Ready],
         area: IRect,
         cache: &mut HashMap<u32, Arc<Coverage>>,
+        budget: &Budget,
     ) -> Result<Arc<Coverage>> {
         let mut chain = Vec::new();
         let mut at = Some(id);
@@ -1181,6 +1200,7 @@ impl Tape {
                 Some(up) => bounds.intersect(up.area),
                 None => bounds.intersect(area),
             };
+            budget.work(ORDER + EDGE * path.len() as u64 + (part.width() * part.height()) as u64 / 16)?;
             // Con el antepasado ya vacío no hay nada que calcular.
             let own = if cov.as_ref().is_some_and(|c| c.is_empty()) {
                 Coverage::empty(part)

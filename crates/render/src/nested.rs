@@ -13,17 +13,18 @@
 //!   modo Normal y sin máscara eso es asociativo y vuelve a ser una capa; si no, es una capa por orden.
 //!
 //! En cualquier otro caso, y si haría falta ampliar la textura, se ejecuta orden a orden.
-use crate::interp::Interp;
+use crate::interp::{Interp, price};
 use crate::state::{GState, MAX_DASH};
 use crate::tape::{Blend, Mark, Order, Shape, Tape};
 use crate::texture::{Placed, Texture, exact_side, side};
-use crate::tile::texture_work;
 use gr_base::{Error, FillRule, Matrix, Path, Point, Rect, Result};
 use gr_comp::Mode;
 use gr_doc::{Dict, Lexer, Obj, Stream, Token};
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 
+/// Trabajo de mirar un recurso o un `Do` al hacer el plan.
+const STEP: u64 = 24;
 /// Contenido de un formulario que se lee solo para contar sus `Do`. Uno mayor se da por hoja.
 const MAX_SCAN: usize = 1 << 20;
 /// Expandir tiene que costar estas veces lo escrito, y pasar de tantas invocaciones; con modos de fusión que
@@ -120,7 +121,7 @@ impl Interp<'_> {
         let mut forms: Vec<(&[u8], Arc<Stream>, u64)> = Vec::new();
         let objects = category(b"XObject")?;
         for (name, o) in objects.as_dict().into_iter().flat_map(Dict::iter) {
-            self.budget.work(1)?;
+            self.budget.work(STEP)?;
             if let Obj::Stream(f) = self.doc.resolve(o)?
                 && f.dict.name(b"Subtype") == Some(b"Form")
             {
@@ -130,7 +131,7 @@ impl Interp<'_> {
         // Lo corriente es que no invoque a nadie: entonces no hay nada que leer.
         if !forms.is_empty() {
             let data = self.doc.stream(s, MAX_SCAN)?;
-            self.budget.work(data.data.len() as u64 / 8)?;
+            self.budget.work(price(b' ', &data.data) / 8)?;
             let mut lx = Lexer::new(if data.codec.is_none() { &data.data } else { &[] }, 0);
             let mut last = None;
             loop {
@@ -150,7 +151,7 @@ impl Interp<'_> {
         }
         let mut blends = false;
         for (_, o) in category(b"ExtGState")?.as_dict().into_iter().flat_map(Dict::iter) {
-            self.budget.work(1)?;
+            self.budget.work(STEP)?;
             let mode = self.doc.resolve(o)?.as_dict().map_or(Ok(Obj::Null), |g| self.doc.at(g, b"BM"))?;
             blends |= !mode.is_null() && !matches!(mode.as_name(), Some(b"Normal" | b"Compatible"));
         }
@@ -176,7 +177,7 @@ impl Interp<'_> {
         let mut done: Vec<(u32, Arc<Calls>)> = Vec::new();
         let mut open = vec![(s.id.num, root, 0)];
         while let Some((num, calls, next)) = open.last_mut() {
-            self.budget.work(1)?;
+            self.budget.work(STEP)?;
             if let Some((child, _)) = calls.forms.get(*next).cloned() {
                 *next += 1;
                 match total.entry(child.id.num) {
@@ -368,7 +369,7 @@ impl Interp<'_> {
             fine,
             None,
             &self.fx.shared.mem,
-            &texture_work(),
+            self.budget,
         ) {
             Ok(t) => {
                 layers.push((Arc::new(t), blend));

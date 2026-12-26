@@ -90,6 +90,32 @@ impl Marks {
     }
 }
 
+/// Trabajo de leer y ejecutar en serie una palabra que no es un número, un número y un delimitador (`crate::MAX_WORK`).
+pub(crate) const WORD: u64 = 24;
+const NUMBER: u64 = 4;
+const DELIMITER: u64 = 12;
+
+/// Lo que cuesta ejecutar el contenido `d`, en octavos de unidad, si detrás del byte `before`. Se cobra lo que hay
+/// escrito y no lo que se hace con ello: así vale lo mismo de una vez que por trozos, operador a operador que por lotes.
+pub(crate) fn price(before: u8, d: &[u8]) -> u64 {
+    let (blocks, tail) = d.as_chunks::<64>();
+    let mut last = [b' '; 64];
+    last[..tail.len()].copy_from_slice(tail);
+    let mut first = [b' '; 64];
+    first[63] = before;
+    let mut end = masks(&first)[1] >> 63;
+    let mut n = [0u64; 3];
+    for b in blocks.iter().chain([&last]) {
+        let [blank, stop, _, letter] = masks(b);
+        let start = !stop & (stop << 1 | end);
+        end = stop >> 63;
+        n[0] += (start & letter).count_ones() as u64;
+        n[1] += (start & !letter).count_ones() as u64;
+        n[2] += (stop & !blank).count_ones() as u64;
+    }
+    d.len() as u64 + 8 * (WORD * n[0] + NUMBER * n[1] + DELIMITER * n[2])
+}
+
 /// Un operador que solo lleva números normales.
 pub(crate) struct Quick {
     /// Sus letras: ver `pieces::op`.
@@ -334,6 +360,18 @@ mod tests {
         let text = format!("{}12.5 l", " ".repeat(60));
         let v = m.view(text.as_bytes());
         assert_eq!((v.skip(9), v.word(60), v.skip(1000), v.word(1000)), (60, 4, 1000, 64));
+    }
+
+    /// El contenido cuesta lo mismo entero que cortado por cualquier sitio, y los blancos, casi nada.
+    #[test]
+    fn price_does_not_depend_on_the_cut() {
+        let text = b"q 1 0 0 1 12.5 -3 cm /F1 9 Tf[(ab c)-20(d)]TJ\n0 g 0 0 m 5 5 l S Q % fin\r".repeat(3);
+        let whole = price(b' ', &text);
+        for i in 1..text.len() {
+            assert_eq!(price(b' ', &text[..i]) + price(text[i - 1], &text[i..]), whole, "{i}");
+        }
+        assert_eq!(price(b' ', b"q 10 w"), 6 + 8 * (2 * WORD + NUMBER));
+        assert_eq!((price(b' ', &[b' '; 1000]), price(b' ', b"/A[]")), (1000, 4 + 8 * (WORD + 3 * DELIMITER)));
     }
 
     /// Dos números de golpe son los mismos, bit a bit, que leídos por la biblioteca, y solo se renuncia a los raros.

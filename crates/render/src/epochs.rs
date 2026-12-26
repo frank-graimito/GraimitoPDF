@@ -2,6 +2,7 @@
 //! una página que persiste (`tape::Canvas`) cada vez que pasa de un tamaño. Ni el contenido inflado ni la
 //! lista de órdenes están nunca enteros en memoria.
 use super::Interp;
+use super::marks::price;
 use super::pieces::{Device, Figs, Guess, Item, Piece, Texts, analyze};
 use crate::color::Space;
 use crate::specks::{self, Kind, Specks};
@@ -33,6 +34,8 @@ pub(super) struct Reader {
     /// de veces, no una por trozo.
     need: usize,
     ops: Vec<Obj>,
+    /// Último byte cobrado, y los octavos de unidad que aún no hacen una.
+    paid: (u8, u64),
 }
 
 /// Contenido que se analiza de una vez: menos no compensa repartirlo.
@@ -77,6 +80,7 @@ impl Interp<'_> {
             return Ok(()); // un flujo de imagen no es contenido
         }
         let whole = data.data.len() as u64;
+        rd.paid.0 = 0;
         // Los colores de un lote se calculan con los espacios de este flujo.
         let device = match (self.device_space(1, res)?, self.device_space(3, res)?, self.device_space(4, res)?) {
             // En una celda sin color propio o en un glifo hay operadores que no cuentan: van uno a uno.
@@ -91,9 +95,12 @@ impl Interp<'_> {
             let guess = Mutex::new(self.guess());
             let now = || guess.lock().unwrap_or_else(PoisonError::into_inner);
             let map = |bytes: &[u8]| {
-                let device = device.filter(|_| bytes.len() <= *EPOCH as usize)?;
-                let guess = now().clone();
-                analyze(bytes, device, guess.as_ref())
+                let cost = price(b' ', bytes);
+                let piece = device.filter(|_| bytes.len() <= *EPOCH as usize).and_then(|device| {
+                    let guess = now().clone();
+                    analyze(bytes, device, guess.as_ref())
+                });
+                (cost, piece)
             };
             // Sin nada que deshacer antes, los datos son los del fichero: `pread` cuesta menos que un fallo por página.
             let whole = std::ptr::eq(&*data.data, self.doc.stream_raw(s));
@@ -108,7 +115,8 @@ impl Interp<'_> {
                 if std::mem::take(&mut first) {
                     self.open_fonts(&[bytes], res);
                 }
-                done = self.budget.work(bytes.len() as u64 / 8).and_then(|()| match piece.flatten() {
+                let (cost, piece) = piece.unwrap_or_else(|| (price(b' ', bytes), None));
+                done = self.pay(rd, bytes, cost).and_then(|()| match piece {
                     Some(piece) => self.piece(rd, bytes, piece, res),
                     None => self.read(rd, bytes, device, res),
                 });
@@ -123,13 +131,23 @@ impl Interp<'_> {
             if fresh {
                 self.open_fonts(&[&data.data], res);
             }
-            self.budget.work(whole / 8)?;
-            done = self.read(rd, &data.data, device, res);
+            done = self.pay(rd, &data.data, price(b' ', &data.data));
+            done = done.and_then(|()| self.read(rd, &data.data, device, res));
             self.unkeep(whole);
             data.complete
         };
         done?;
         if complete { self.serial(rd, b"\n", res) } else { self.finish_reading(rd, res) }
+    }
+
+    /// Cobra `bytes`, que cuestan `cost` detrás de un blanco (`marks::price`). La palabra que venga cortada del trozo
+    /// anterior ya se cobró allí: dónde se corta depende de los hilos, y lo que se cobra no puede.
+    fn pay(&mut self, rd: &mut Reader, bytes: &[u8], cost: u64) -> Result<()> {
+        let Some((&last, first)) = bytes.last().zip(bytes.get(..1)) else { return Ok(()) };
+        let twice = if rd.paid.0 == 0 { 0 } else { price(b' ', first) - price(rd.paid.0, first) };
+        let cost = rd.paid.1 + cost - twice;
+        rd.paid = (last, cost % 8);
+        self.budget.work(cost / 8)
     }
 
     /// Da por terminado lo que quedara a medias. Los operandos sin operador siguen esperándolo.
@@ -219,7 +237,6 @@ impl Interp<'_> {
             match item {
                 Item::Raw(r) => self.raw(&data[r], res)?,
                 Item::Path { path, ops, start, cur } => {
-                    self.budget.work(ops)?;
                     self.keep(super::SEGMENT * ops)?;
                     self.grown += ops;
                     if self.path.is_empty() {
@@ -273,7 +290,6 @@ impl Interp<'_> {
             self.missed += f.done.is_some() as usize;
             return self.raw(&data[f.range], res);
         };
-        self.budget.work(f.count as u64)?;
         self.budget.take(f.cost)?;
         let mut inks = f.inks;
         if !first {

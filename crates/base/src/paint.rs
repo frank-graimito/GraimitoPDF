@@ -18,6 +18,11 @@ pub trait Paint: Send + Sync {
     fn opaque(&self) -> bool {
         self.solid().is_some_and(|c| c[3] >= 1.0)
     }
+
+    /// Lo que cuesta sacar un píxel con `row`, en unidades del trabajo de la página: unos 6 ns de procesador cada una.
+    fn cost(&self) -> u64 {
+        4
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

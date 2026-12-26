@@ -93,7 +93,8 @@ impl Marks {
 /// Trabajo de leer y ejecutar en serie una palabra que no es un número, un número y un delimitador (`crate::MAX_WORK`).
 pub(crate) const WORD: u64 = 19;
 const NUMBER: u64 = 6;
-const DELIMITER: u64 = 12;
+/// Detrás viene un recurso que buscar, una cadena o una lista.
+const DELIMITER: u64 = 64;
 
 /// Lo que cuesta ejecutar el contenido `d`, en octavos de unidad, si detrás del byte `before`. Se cobra lo que hay
 /// escrito y no lo que se hace con ello: así vale lo mismo de una vez que por trozos, operador a operador que por lotes.

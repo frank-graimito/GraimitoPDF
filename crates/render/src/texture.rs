@@ -62,6 +62,7 @@ impl Texture {
         let few = shifts.len() <= FEW;
         let ready: Vec<Prepared> = if few { shifts.iter().map(|m| tape.prepare(m, all)).collect() } else { Vec::new() };
         let whole = whole.map(|t| (t, t.prepare(&Matrix::IDENTITY, all)));
+        let dust = tape.dust();
         let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64) } else { h };
         let mut top = gr_paint::blank::<[u16; 4]>(w * h)?;
         let parts: Vec<_> = top.chunks_mut(rows * w).map(Mutex::new).collect();
@@ -69,6 +70,7 @@ impl Texture {
             let area = IRect::new(0, (b * rows) as i32, w as i32, ((b + 1) * rows).min(h) as i32);
             let mut layers = vec![Layer::new(area)?];
             for (i, m) in shifts.iter().enumerate() {
+                work.work(dust)?;
                 let own;
                 let pre = match ready.get(i) {
                     Some(p) => p,

@@ -1015,7 +1015,6 @@ impl Tape {
                     Some(c) if !part.is_empty() => Some(self.clip(c, &pre.clips, area, &mut cache, budget)?),
                     _ => None,
                 };
-                budget.work((s.ends.len() + d.size() / 16) as u64 / 2)?;
                 held.onion.flush(&mut layers[top])?;
                 held.dabs.apply(d, &s.inks, &mut layers[top], (order.clip, clip));
                 continue;
@@ -1126,6 +1125,12 @@ impl Tape {
             }
         }
         Ok(masks)
+    }
+
+    /// Figuras y letras diminutas que lleva, se repartan como se repartan en lotes.
+    pub(crate) fn dust(&self) -> u64 {
+        let count = |o: &Order| if let Shape::Specks(s) = &o.shape { s.ends.len() + s.bytes.len() } else { 0 };
+        self.orders.iter().map(count).sum::<usize>() as u64
     }
 
     /// Las órdenes que en `area` están solas, un bit por orden: ninguna otra pinta en su caja, salvo antes y

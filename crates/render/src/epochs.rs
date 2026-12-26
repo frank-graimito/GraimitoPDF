@@ -147,7 +147,7 @@ impl Interp<'_> {
         let twice = if rd.paid.0 == 0 { 0 } else { price(b' ', first) - price(rd.paid.0, first) };
         let cost = rd.paid.1 + cost - twice;
         rd.paid = (last, cost % 8);
-        self.budget.work(cost / 8)
+        self.budget.work(cost / 8).inspect_err(|_| self.budget.close())
     }
 
     /// Da por terminado lo que quedara a medias. Los operandos sin operador siguen esperándolo.

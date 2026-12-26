@@ -67,6 +67,12 @@ impl Budget {
         }
     }
 
+    /// Da por gastado todo el trabajo. Al agotarlo lo que se reparte entre hilos, lo que sobra depende de ellos: si quien
+    /// llama puede seguir sin eso, que no quede nada.
+    pub fn close(&self) {
+        self.work.store(self.work_max, Relaxed);
+    }
+
     /// Para una de las `n` partes de un reparto: hasta `work`, y con la memoria pasajera que le toca.
     pub fn part(n: usize, work: u64) -> Self {
         Budget::new(PASSING / n.clamp(1, PARTS) as u64, work)
@@ -85,8 +91,7 @@ impl Budget {
         let (most, sum) = done.iter().fold((0, 0u64), |(m, s), d| (d.1.max(m), s.saturating_add(d.1)));
         let spent = done.iter().any(|d| matches!(&d.0, Err(e) if *e == Self::SPENT));
         if spent || self.work(most.max(sum / TEAM)).is_err() {
-            // Lo que se llegó a contar depende de los hilos: si quien llama puede seguir sin esto, que no quede nada.
-            self.work.store(self.work_max, Relaxed);
+            self.close();
             return Err(Self::SPENT);
         }
         done.into_iter().map(|d| d.0).collect()

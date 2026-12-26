@@ -130,13 +130,6 @@ pub(crate) struct Dabs {
     pub bounds: IRect,
 }
 
-impl Dabs {
-    /// Lo que ocupan.
-    pub(crate) fn size(&self) -> usize {
-        size_of_val(&self.body[..]) + size_of::<Loose>() * (self.head.len() + self.tail.len())
-    }
-}
-
 /// Junta por píxel la tinta de una racha.
 #[derive(Default)]
 struct Merger {

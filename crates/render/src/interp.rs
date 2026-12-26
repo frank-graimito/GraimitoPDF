@@ -40,8 +40,7 @@ fn idle_text(ops: &[Obj]) -> u64 {
     all.sum::<u64>() * 3 / 2
 }
 
-/// Trabajo de buscar un recurso por su nombre y de ejecutar un formulario, aparte de su contenido (`crate::MAX_WORK`).
-const LOOKUP: u64 = 64;
+/// Trabajo de ejecutar un formulario, aparte de su contenido (`crate::MAX_WORK`).
 /// Copiar el estado gráfico y devolverlo.
 const SAVE: u64 = 4;
 const CALL: u64 = 400;
@@ -273,10 +272,6 @@ impl<'a> Interp<'a> {
         }
         if self.type3.active && self.char_op(op, ops) {
             return Ok(());
-        }
-        // Los que nombran un recurso cuestan más de lo que está escrito, y los de texto con apóstrofo no parecen palabras.
-        if matches!(ops.last(), Some(Obj::Name(_))) || matches!(op, b"'" | b"\"") {
-            self.budget.work(LOOKUP)?;
         }
         if let Some(own) = self.pure
             && !crate::repeat::pure(op, ops, res, own)

@@ -395,3 +395,21 @@ gigas con un fichero pequeño. Un proceso cortado cuenta como caso perdido; un e
   reloj, así que es la única excepción a la regla de decidir por trabajo contado: puede cortar una página, nunca cambiar su dibujo. En macOS se
   mira la huella y no la memoria residente, que no cuenta lo que el sistema ha comprimido.
 - **Se queda**: unos pocos ataques siguen acabando en la red y no en el presupuesto. Encarecer su operación acercaría el tope a páginas sanas.
+
+acabe justo en el tope de 4.000 millones.
+
+## Páginas corrientes: los hilos libres ayudan al que interpreta (26-12-2026)
+En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el intérprete, una imagen grande o la banda más cargada. Los demás esperaban.
+- **Repartos dentro de repartos** (`pool::map_open`) y **trabajo al lado** (`pool::beside`): las imágenes se descodifican, la tinta del texto menudo se
+  hace y las figuras pequeñas se aplanan mientras se sigue leyendo la página. Es un adelanto: si no llega a tiempo, se hace donde siempre.
+- **Quien espera ayuda solo en lo suyo.** Puede tener un objeto a medio cargar o memoria de su hilo prestada, y una tarea ajena se lo encontraría.
+- **Todo lo adelantado tiene tope**: `MAX_LATE` y `MAX_EARLY` (memoria y trabajo) en las imágenes, `MAX_FLATS` en los contornos, y se espera a que acabe
+  antes de cortar una época. Una cadena que estrena letras caras no se adelanta (`ERRAND`): si la página acaba en un error habría que esperarla.
+- **El repaso de las muestras** (`samples.rs`) se planea en serie, que es donde se cobra, y se pinta por franjas de 512 píxeles entre varios hilos:
+  los trazos densos caían todos en una banda. De cada figura apuntada se guarda el recorte solo de los píxeles que cubre: el de la tanda entera eran
+  32 KB por figura, y en páginas con miles 200 MB más de pico.
+- **Lo que cuenta `gr_raster::spent` al dibujar una letra lo paga la cadena que la estrena**, repartido entre sus píxeles. Antes quedaba en la cuenta del
+  hilo que la sacara y lo pagaba la figura siguiente: dependía del reparto.
+
+**No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
+bandas cargadas tienen uno, más o menos).

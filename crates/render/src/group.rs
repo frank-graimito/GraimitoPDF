@@ -76,8 +76,12 @@ pub(crate) struct Fx {
     /// La capa en la que se está pintando es de un grupo knockout: ahí cada orden es un elemento, así
     /// que ningún grupo hijo puede deshacerse en sus órdenes.
     pub(crate) knockout: bool,
-    /// Máscaras suaves ya interpretadas, por diccionario y CTM.
-    pub(crate) masks: HashMap<(usize, [u64; 6]), Arc<crate::state::SoftMask>>,
+    /// Máscaras suaves ya interpretadas, por diccionario (que retiene cada una) y CTM, y lo que se cobró por la cinta de
+    /// cada una.
+    pub(crate) masks: HashMap<(usize, [u64; 6]), (Arc<crate::state::SoftMask>, u64)>,
+    /// Lo que ocupan todas, y las que han pasado de una época a otra, que va en `Interp::kept`.
+    pub(crate) masked: u64,
+    pub(crate) held: u64,
     /// Máscaras que se están interpretando, una dentro de otra.
     pub(crate) masking: usize,
     /// Mosaicos ya vistos, por flujo, espacio en el que se usan y color (los que no traen el suyo).

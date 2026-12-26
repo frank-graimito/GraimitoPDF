@@ -52,6 +52,14 @@ pub(crate) fn outline_size(n: usize) -> u64 {
 
 /// Memoria de un operador de trazado: su orden y, de media, dos puntos.
 const SEGMENT: u64 = 40;
+/// Con millones de ellos, lo que ocupa además cada uno mientras el trazado crece y se dibuja: un `re` son cinco segmentos, el
+/// vector se copia al doblarse, y luego vienen su copia colocada y sus aristas. No se queda en la cinta.
+const GIANT: (u64, u64) = (1 << 20, 160);
+
+/// Memoria de un trazado a medias de `n` operadores.
+fn weight(n: u64) -> u64 {
+    SEGMENT * n + GIANT.1 * n.saturating_sub(GIANT.0)
+}
 
 pub(crate) struct Interp<'a> {
     pub doc: &'a Doc,
@@ -282,14 +290,14 @@ impl<'a> Interp<'a> {
             // Construcción del trazado.
             b"m" => {
                 if let Some([x, y]) = nums(ops) {
-                    self.grow()?;
+                    self.grow(1)?;
                     self.path.move_to(pt(x, y));
                     (self.start, self.cur) = (pt(x, y), Some(pt(x, y)));
                 }
             }
             b"l" => {
                 if let (Some([x, y]), Some(_)) = (nums(ops), self.cur) {
-                    self.grow()?;
+                    self.grow(1)?;
                     self.path.line_to(pt(x, y));
                     self.cur = Some(pt(x, y));
                 }
@@ -302,21 +310,21 @@ impl<'a> Interp<'a> {
                     _ => nums(ops).map(|[a, b, d, e]: [f64; 4]| [a, b, d, e, d, e]),
                 };
                 if let Some([a, b, c, d, e, f]) = c {
-                    self.grow()?;
+                    self.grow(1)?;
                     self.path.curve_to(pt(a, b), pt(c, d), pt(e, f));
                     self.cur = Some(pt(e, f));
                 }
             }
             b"h" => {
                 if self.cur.is_some() {
-                    self.grow()?;
+                    self.grow(1)?;
                     self.path.close();
                     self.cur = Some(self.start);
                 }
             }
             b"re" => {
                 if let Some([x, y, w, h]) = nums(ops) {
-                    self.grow()?;
+                    self.grow(1)?;
                     self.path.rect(x, y, w, h);
                     (self.start, self.cur) = (pt(x, y), Some(pt(x, y)));
                 }
@@ -455,10 +463,10 @@ impl<'a> Interp<'a> {
         self.kept -= bytes;
     }
 
-    /// Cobra la memoria de un tramo más de trazado.
-    fn grow(&mut self) -> Result<()> {
-        self.grown += 1;
-        self.keep(SEGMENT)
+    /// Cobra la memoria de `n` operadores más de trazado.
+    fn grow(&mut self, n: u64) -> Result<()> {
+        self.grown += n;
+        self.keep(weight(self.grown) - weight(self.grown - n))
     }
 
     /// Formularios antiguos con recursos parciales: solo si falta toda
@@ -493,6 +501,7 @@ impl<'a> Interp<'a> {
             self.path.close();
         }
         let ops = std::mem::take(&mut self.grown);
+        self.unkeep(weight(ops) - SEGMENT * ops);
         self.kept -= SEGMENT * ops; // el trazado pasa a ser de la cinta
         if fill.is_none() && !stroke && self.clip.is_none() {
             // Sin recorte no queda en ninguna parte: se cobra igual, pero ni se copia ni se suelta su memoria.
@@ -738,7 +747,7 @@ impl<'a> Interp<'a> {
             self.gs = gs;
         }
         self.floor = floor;
-        self.unkeep(SEGMENT * self.grown);
+        self.unkeep(weight(self.grown));
         (self.path, self.grown, self.start, self.cur, self.clip) = saved;
         r
     }

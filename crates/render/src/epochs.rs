@@ -42,6 +42,8 @@ pub(super) struct Reader {
 const PIECE: usize = 1 << 20;
 /// Veces que se puede suponer mal el estado gráfico de un trozo antes de dejar de hacerlo.
 const MISSES: usize = 8;
+/// Bytes de máscaras suaves que pasan de una época a otra sin mirar si las tiene puestas alguien.
+const MASKS: u64 = 128 << 20;
 
 /// Blancos con los que empieza `d`, a saltos de 64: los hay de gigabytes.
 fn blanks(d: &[u8]) -> usize {
@@ -244,8 +246,7 @@ impl Interp<'_> {
             match item {
                 Item::Raw(r) => self.raw(&data[r], res)?,
                 Item::Path { path, ops, start, cur } => {
-                    self.keep(super::SEGMENT * ops)?;
-                    self.grown += ops;
+                    self.grow(ops)?;
                     if self.path.is_empty() {
                         self.path = path
                     } else {
@@ -343,8 +344,19 @@ impl Interp<'_> {
         if let Some(canvas) = &mut self.canvas {
             canvas.renumber(&moved);
         }
-        self.budget.give(self.on_tape());
-        Ok(())
+        // Las máscaras no se van con la cinta. Si ya ocupan mucho, se sueltan las que no tiene puestas nadie (cada una puede
+        // tener las suyas).
+        let masks = &mut self.fx.masks;
+        let mut before = if self.fx.masked > MASKS { usize::MAX } else { 0 };
+        while masks.len() < std::mem::replace(&mut before, masks.len()) {
+            masks.retain(|_, m| Arc::strong_count(&m.0) > 1);
+        }
+        let held = masks.values().map(|m| m.1).sum();
+        let old = std::mem::replace(&mut self.fx.held, held);
+        self.fx.masked = held;
+        self.budget.give(self.on_tape() + old);
+        self.kept -= old;
+        self.keep(held)
     }
 
     /// Lo que falta por dibujar y, si hubo más de una época, la página con lo anterior.
@@ -370,6 +382,46 @@ mod tests {
         assert_eq!(ops.len(), 18);
         assert_eq!(ops.iter().filter(|o| matches!(o, Obj::Array(_))).count(), 1);
         assert_eq!(ops.iter().filter(|o| matches!(o, Obj::Null)).count(), 8);
+    }
+
+    /// Cerrar una época no devuelve lo que ocupan las máscaras guardadas, y las que no tiene puestas nadie solo se quedan
+    /// mientras ocupen poco.
+    #[test]
+    fn kept_masks_stay_paid() {
+        let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj \
+            3 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 50 50]/Group<</S/Transparency>>/Length 50>>stream\n\
+            1 1 9 9 re f 3 3 9 9 re f 5 5 9 9 re f 1 g 0 0 5 5\nendstream endobj trailer<</Root 1 0 R>>";
+        let doc = gr_doc::Doc::from_bytes(pdf.to_vec()).unwrap();
+        let budget = Budget::new(1 << 30, 1 << 30);
+        let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+        (it.target, it.tape.direct) = (Some((50, 50, Some(1))), true);
+        let res = b"<</ExtGState<</M<</SMask<</S/Alpha/G 3 0 R>>>>/N<</SMask/None>>>>>>";
+        let Ok(Obj::Dict(res)) = gr_doc::Lexer::new(res, 0).object(true) else { panic!() };
+        it.raw(&b"1 0 0 1 1 0 cm /M gs ".repeat(20), &res).unwrap();
+        it.raw(b"/N gs 1 1 9 9 re f", &res).unwrap();
+        it.cut().unwrap();
+        let each = it.fx.masked / 20;
+        assert!(each > 100 && it.fx.masks.len() == 20 && budget.used().0 >= 20 * each, "{each}");
+        it.fx.masked += MASKS;
+        it.cut().unwrap();
+        assert_eq!((it.fx.masks.len(), it.fx.masked), (0, 0));
+        assert!(budget.used().0 < each);
+    }
+
+    /// Un trazado de millones de operadores ocupa, mientras se hace y se dibuja, mucho más que lo que queda de él en la cinta.
+    #[test]
+    fn giant_paths_pay_for_their_copies() {
+        let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj trailer<</Root 1 0 R>>";
+        let doc = gr_doc::Doc::from_bytes(pdf.to_vec()).unwrap();
+        let budget = Budget::new(1 << 30, 1 << 30);
+        let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+        it.grow(1000).unwrap();
+        assert_eq!(budget.used().0, 40_000);
+        it.grow(3 << 20).unwrap();
+        assert!(budget.used().0 > 400 << 20);
+        it.raw(b"n ", &Dict::default()).unwrap();
+        assert!(budget.used().0 < 130 << 20);
+        assert!(it.grow(8 << 20).is_err());
     }
 
     #[test]

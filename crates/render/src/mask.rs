@@ -34,7 +34,7 @@ impl Interp<'_> {
         let Obj::Dict(dict) = value else { return Ok(None) };
         let m = self.gs.ctm;
         let key = (Arc::as_ptr(dict) as usize, [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits));
-        if let Some(mask) = self.fx.masks.get(&key) {
+        if let Some((mask, _)) = self.fx.masks.get(&key) {
             return Ok(Some(mask.clone()));
         }
         let Obj::Stream(group) = self.doc.at(dict, b"G")? else { return Ok(None) };
@@ -54,9 +54,15 @@ impl Interp<'_> {
             return Err(Error::Limit("máscaras anidadas"));
         }
         self.fx.masking += 1;
+        let before = (self.on_tape(), self.fx.masked);
         let tape = self.aside(m, None, |it| it.form(&group, &Dict::default()));
         self.fx.masking -= 1;
         let tape = tape?;
+        // Lo de las que haya dentro va en cada una de ellas.
+        let bytes = self.on_tape().saturating_sub(before.0).saturating_sub(self.fx.masked - before.1);
+        self.fx.masked += bytes;
+        // Hacer su cinta y soltarla, aunque nadie llegue a usarla: unas cuatro por nanosegundo y medio.
+        self.budget.work(bytes / 4)?;
         // Una máscara de la caché trae las suyas: `masking` no las ve, y prepararlas y soltarlas es recursivo.
         let inner: std::collections::HashMap<_, _> =
             tape.blends().filter_map(|b| b.smask.as_ref()).map(|m| (Arc::as_ptr(m), m)).collect();
@@ -78,7 +84,7 @@ impl Interp<'_> {
             backdrop,
             transfer: transfer(self.doc, self.budget, &self.doc.at(dict, b"TR")?),
         });
-        self.fx.masks.insert(key, mask.clone());
+        self.fx.masks.insert(key, (mask.clone(), bytes));
         Ok(Some(mask))
     }
 }

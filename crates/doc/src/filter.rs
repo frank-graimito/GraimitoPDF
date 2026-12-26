@@ -18,9 +18,39 @@ pub struct StreamData<'a> {
     /// Primer filtro que no es genérico (DCTDecode, CCITTFaxDecode, JBIG2Decode, JPXDecode) con sus
     /// parámetros ya resueltos: `data` es su entrada, y decodificarlo es cosa de quien pinta la imagen.
     pub codec: Option<(Bytes, Obj)>,
-    /// Bytes que ha dado cada filtro genérico de la cadena, sumados, antes de su predictor y aunque acabara antes de
-    /// tiempo: el trabajo que ha costado. `data` puede ser mucho menos.
+    /// Lo que ha costado, en bytes inflados, que son un nanosegundo: los que ha leído y dado cada filtro genérico de la
+    /// cadena, aunque acabara antes de tiempo, las tablas de sus bloques, los predictores y descifrar. `data` puede ser
+    /// mucho menos.
     pub inflated: u64,
+}
+
+/// Un filtro genérico, listo para deshacerlo.
+struct Step<'a> {
+    name: &'a [u8],
+    early: u8,
+    predictor: Option<PredictorParams>,
+}
+
+impl Step<'_> {
+    /// Deshace el filtro y su predictor, y suma a `cost` lo que ha costado.
+    fn apply(&self, data: &[u8], max_out: usize, cost: &mut u64) -> Decoded {
+        let mut out = match self.name {
+            b"FlateDecode" | b"Fl" => gr_filters::inflate(data, max_out),
+            b"LZWDecode" | b"LZW" => gr_filters::lzw(data, self.early, max_out),
+            b"BrotliDecode" => gr_filters::brotli(data, max_out),
+            b"ASCII85Decode" | b"A85" => gr_filters::ascii85(data, max_out),
+            b"ASCIIHexDecode" | b"AHx" => gr_filters::ascii_hex(data, max_out),
+            _ => gr_filters::run_length(data, max_out),
+        };
+        *cost += (data.len() + out.data.len()) as u64 + out.cost;
+        if let Some(p) = self.predictor {
+            let complete = out.complete;
+            out = gr_filters::predictor(&out.data, p);
+            out.complete &= complete;
+            *cost += out.cost;
+        }
+        out
+    }
 }
 
 impl Doc {
@@ -60,7 +90,25 @@ impl Doc {
         if filters.len() > MAX_FILTERS {
             return Err(Error::Limit("filtros encadenados"));
         }
-        let mut out = StreamData { data: Cow::Borrowed(self.stream_raw(s)), complete: true, codec: None, inflated: 0 };
+        // Lo que puede fallar o hacer cargar otros objetos va antes que el trabajo: ni se inflan megas para acabar en un
+        // nombre que no vale, ni se retienen mientras se infla el object stream que trae un /Predictor.
+        let (mut steps, mut codec, mut deflated) = (Vec::new(), None, false);
+        for (i, f) in filters.iter().enumerate() {
+            let name = f.as_name().ok_or(Error::Syntax("filtro"))?;
+            let p = parms.get(i).unwrap_or(&Obj::Null);
+            match self.step(name, p.as_dict())? {
+                _ if name == b"Crypt" => {}
+                Some(Step { name: b"FlateDecode" | b"Fl", predictor: None, .. }) if lazy && i + 1 == filters.len() => {
+                    deflated = true;
+                }
+                Some(step) => steps.push(step),
+                None => {
+                    codec = Some((name.into(), p.clone()));
+                    break;
+                }
+            }
+        }
+        let mut out = StreamData { data: Cow::Borrowed(self.stream_raw(s)), complete: true, codec, inflated: 0 };
         if let Some(c) = &self.crypt {
             // Un filtro /Crypt elige el método de este flujo; sin /Name es Identity.
             let named = filters
@@ -70,74 +118,46 @@ impl Doc {
             let kind = s.dict.name(b"Type");
             if kind != Some(b"XRef") && (c.encrypt_metadata || kind != Some(b"Metadata")) {
                 out.data = Cow::Owned(c.decrypt_stream(s.id.num, s.id.r#gen, named, &out.data)?);
+                out.inflated += c.stream_cost(named) * s.len as u64;
             }
         }
-        for (i, f) in filters.iter().enumerate() {
-            let name = f.as_name().ok_or(Error::Syntax("filtro"))?;
-            if name == b"Crypt" {
-                continue;
-            }
-            let p = parms.get(i).cloned().unwrap_or_default();
-            if lazy && i + 1 == filters.len() && matches!(name, b"FlateDecode" | b"Fl") {
-                let predictor = p.as_dict().map_or(Ok(Obj::Null), |p| self.at(p, b"Predictor"))?;
-                if predictor.as_int().is_none_or(|n| n <= 1) {
-                    return Ok((out, true));
-                }
-            }
-            match self.apply(name, &out.data, p.as_dict(), max_out, &mut out.inflated)? {
-                Some(d) => {
-                    out.data = Cow::Owned(d.data);
-                    out.complete &= d.complete;
-                }
-                None => {
-                    out.codec = Some((name.into(), p));
-                    break;
-                }
-            }
+        for step in steps {
+            let d = step.apply(&out.data, max_out, &mut out.inflated);
+            out.data = Cow::Owned(d.data);
+            out.complete &= d.complete;
         }
-        Ok((out, false))
+        if deflated {
+            // Quien lo infle solo ve lo que sale: por byte de entrada, un bloque fijo de una letra cuesta cuatro nanosegundos.
+            out.inflated += 2 * out.data.len() as u64;
+        }
+        Ok((out, deflated))
     }
 
-    /// Deshace un filtro genérico, con su predictor, y suma a `inflated` lo que ha dado. `None` si no lo es.
-    fn apply(
-        &self,
-        name: &[u8],
-        data: &[u8],
-        parms: Option<&Dict>,
-        max_out: usize,
-        inflated: &mut u64,
-    ) -> Result<Option<Decoded>> {
+    /// Un filtro genérico y sus parámetros. `None` si no lo es.
+    fn step<'a>(&self, name: &'a [u8], parms: Option<&Dict>) -> Result<Option<Step<'a>>> {
         let int = |key: &[u8], default: usize| -> Result<usize> {
             let v = parms.map_or(Ok(Obj::Null), |p| self.at(p, key))?;
             Ok(v.as_int().map_or(default, |n| usize::try_from(n).unwrap_or(0)))
         };
-        let mut out = match name {
-            b"FlateDecode" | b"Fl" => gr_filters::inflate(data, max_out),
-            b"LZWDecode" | b"LZW" => gr_filters::lzw(data, int(b"EarlyChange", 1)?.min(1) as u8, max_out),
-            b"BrotliDecode" => gr_filters::brotli(data, max_out),
-            b"ASCII85Decode" | b"A85" => gr_filters::ascii85(data, max_out),
-            b"ASCIIHexDecode" | b"AHx" => gr_filters::ascii_hex(data, max_out),
-            b"RunLengthDecode" | b"RL" => gr_filters::run_length(data, max_out),
+        let mut step = Step { name, early: 1, predictor: None };
+        match name {
+            b"LZWDecode" | b"LZW" => step.early = int(b"EarlyChange", 1)?.min(1) as u8,
+            b"FlateDecode" | b"Fl" | b"BrotliDecode" => {}
+            b"ASCII85Decode" | b"A85" | b"ASCIIHexDecode" | b"AHx" | b"RunLengthDecode" | b"RL" => {
+                return Ok(Some(step));
+            }
             _ => return Ok(None),
-        };
-        *inflated += out.data.len() as u64;
-        // Solo estos tres llevan predictor.
-        if !matches!(name, b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW" | b"BrotliDecode") {
-            return Ok(Some(out));
         }
         let predictor = int(b"Predictor", 1)?;
         if predictor > 1 {
-            let p = PredictorParams {
+            step.predictor = Some(PredictorParams {
                 predictor: u8::try_from(predictor).unwrap_or(0),
                 colors: int(b"Colors", 1)?,
                 bits_per_component: int(b"BitsPerComponent", 8)?,
                 columns: int(b"Columns", 1)?,
-            };
-            let complete = out.complete;
-            out = gr_filters::predictor(&out.data, p);
-            out.complete &= complete;
+            });
         }
-        Ok(Some(out))
+        Ok(Some(step))
     }
 
     /// Prepara el descifrado a partir de /Encrypt. Solo el manejador Standard, con contraseña vacía.

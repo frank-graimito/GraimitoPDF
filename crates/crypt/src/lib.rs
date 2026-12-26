@@ -178,11 +178,18 @@ impl Decryptor {
     }
     /// El llamante omite los streams Metadata cuando encrypt_metadata es falso.
     pub fn decrypt_stream(&self, num: u32, r#gen: u16, crypt_filter: Option<&[u8]>, data: &[u8]) -> Result<Vec<u8>> {
-        let mode = match crypt_filter {
-            None => self.stm,
-            Some(name) => method(&self.cf, name)?,
-        };
-        self.decrypt(num, r#gen, mode, data)
+        self.decrypt(num, r#gen, self.mode(crypt_filter)?, data)
+    }
+    fn mode(&self, crypt_filter: Option<&[u8]>) -> Result<Method> {
+        crypt_filter.map_or(Ok(self.stm), |name| method(&self.cf, name))
+    }
+    /// Nanosegundos que tarda [`Self::decrypt_stream`] por byte.
+    pub fn stream_cost(&self, crypt_filter: Option<&[u8]>) -> u64 {
+        match self.mode(crypt_filter) {
+            Ok(Method::AesV2) => 12,
+            Ok(Method::AesV3) => 16,
+            _ => 1,
+        }
     }
     fn decrypt(&self, num: u32, generation: u16, mode: Method, data: &[u8]) -> Result<Vec<u8>> {
         if mode == Method::Identity {

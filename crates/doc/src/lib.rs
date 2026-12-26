@@ -39,6 +39,8 @@ const MAX_XREF: u64 = 512 << 20;
 const MAX_LOADS: u64 = 4 << 30;
 /// Lo que cuesta en ese trabajo un valor leído: interpretarlo y, sobre todo, la memoria que retiene.
 const VALUE: u64 = 64;
+/// Lo que cuesta mirar si un objeto está en una sección de la xref: hay que preguntarles una a una.
+const SEEK: u64 = 128;
 /// Parte de lo que cuesta un objeto que se paga si solo se mira y se suelta (`peek`): lo que se tarda.
 const GLANCE: u64 = 4;
 /// Y además, por valor, si el documento va cifrado: cada cadena lleva su propia clave.
@@ -99,6 +101,8 @@ struct Cached {
     stm: u32,
     /// La última página que lo ha pagado.
     page: u32,
+    /// Si es una referencia a otra referencia, lo que hay al final. Vale para `page`, que ha pagado toda la cadena.
+    end: Option<Obj>,
 }
 
 #[derive(Default)]
@@ -253,10 +257,9 @@ impl Doc {
     /// Los datos de `s`, sumando a `work` lo que ha costado sacarlos.
     fn inflate(&self, s: &Stream, max_out: usize, work: &mut u64) -> Result<Vec<u8>> {
         *work += s.len as u64;
-        let r = self.stream(s, max_out);
-        // Si falla no dice cuánto llevaba hecho: se supone que todo.
-        *work += r.as_ref().map_or(max_out as u64, |d| d.inflated);
-        Ok(r?.data.into_owned())
+        let d = self.stream(s, max_out)?;
+        *work += d.inflated;
+        Ok(d.data.into_owned())
     }
 
     fn read_catalog(&mut self) -> Result<()> {
@@ -349,18 +352,26 @@ impl Doc {
         if INDEXING.get() { 0 } else { self.turn.load(Relaxed) }
     }
 
-    /// El objeto, si está en caché, pagado: entero si esta página se lo queda (`keep`).
-    fn cached(&self, num: u32, keep: bool) -> Option<Result<Obj>> {
+    /// Lo que se paga por mirar un objeto que costó `work`. Buscarlo cuesta lo mismo que si se guarda.
+    fn glance(&self, work: u64) -> u64 {
+        let seek = SEEK * self.sections.len() as u64;
+        seek + work.saturating_sub(seek) / GLANCE
+    }
+
+    /// El objeto, si está en caché, pagado: entero si esta página se lo queda (`keep`). Con `follow`, el final de su
+    /// cadena de referencias si ya se conoce.
+    fn cached(&self, num: u32, keep: bool, follow: bool) -> Option<Result<Obj>> {
         let (obj, work, stm) = {
             let mut cache = lock(&self.cache);
             let (c, page) = (cache.0.get_mut(&num)?, self.payer());
             if c.page == page || page == 0 {
-                return Some(Ok(c.obj.clone()));
+                let end = c.end.as_ref().filter(|_| follow && page != 0);
+                return Some(Ok(end.unwrap_or(&c.obj).clone()));
             }
             if keep {
-                c.page = page;
+                (c.page, c.end) = (page, None);
             }
-            (c.obj.clone(), if keep { c.work } else { c.work / GLANCE }, c.stm)
+            (c.obj.clone(), if keep { c.work } else { self.glance(c.work) }, c.stm)
         };
         Some(self.charge(work).and_then(|()| self.settle(stm)).map(|()| obj))
     }
@@ -380,7 +391,11 @@ impl Doc {
 
     /// El objeto `r`, o `null` si no existe. No sigue referencias: para eso está `resolve`.
     pub fn get(&self, r: Ref) -> Result<Obj> {
-        if let Some(o) = self.cached(r.num, true) {
+        self.fetch(r, false)
+    }
+
+    fn fetch(&self, r: Ref, follow: bool) -> Result<Obj> {
+        if let Some(o) = self.cached(r.num, true, follow) {
             return o;
         }
         if INDEXING.get() {
@@ -400,7 +415,7 @@ impl Doc {
                     *cache = Default::default();
                 }
             }
-            let new = Cached { obj: c.obj.clone(), work, ..*c };
+            let new = Cached { obj: c.obj.clone(), work, end: None, ..*c };
             match cache.0.insert(r.num, new) {
                 // Otro hilo lo ha leído a la vez, y ya está pagado.
                 Some(old) if old.page == c.page => work = 0,
@@ -413,24 +428,37 @@ impl Doc {
 
     /// Como `get`, sin guardar en caché: para recorridos que tocan cada objeto una vez.
     pub(crate) fn peek(&self, r: Ref) -> Result<Obj> {
-        self.cached(r.num, false).unwrap_or_else(|| {
+        self.cached(r.num, false, false).unwrap_or_else(|| {
             let mut work = 0;
             let read = self.load(r.num, &mut work);
-            self.charge(work / GLANCE)?;
+            self.charge(self.glance(work))?;
             read.map(|c| c.obj)
         })
     }
 
     /// Sigue referencias hasta dar con algo que no lo sea. Un ciclo o una cadena desmedida valen `null`.
     pub fn resolve(&self, o: &Obj) -> Result<Obj> {
-        let mut o = o.clone();
-        for _ in 0..MAX_CHAIN {
-            match o {
-                Obj::Ref(r) => o = self.get(r)?,
-                o => return Ok(o),
-            }
+        let Obj::Ref(first) = *o else { return Ok(o.clone()) };
+        let mut o = self.fetch(first, true)?;
+        if !matches!(o, Obj::Ref(_)) {
+            return Ok(o);
         }
-        Ok(Obj::Null)
+        let mut end = Obj::Null;
+        for _ in 1..MAX_CHAIN {
+            let Obj::Ref(r) = o else {
+                end = o;
+                break;
+            };
+            o = self.get(r)?;
+        }
+        // Un operador puede citar la cadena millones de veces: se recorre una por página. Lo que está a medio cargar vale
+        // `null` solo hasta que se carga: eso no se recuerda.
+        if LOADING.with_borrow(|l| l.is_empty())
+            && let Some(c) = lock(&self.cache).0.get_mut(&first.num).filter(|c| c.page == self.payer())
+        {
+            c.end = Some(end.clone());
+        }
+        Ok(end)
     }
 
     /// `d[key]` ya resuelto; `null` si falta.
@@ -441,10 +469,10 @@ impl Doc {
     /// Lee el objeto, sumando a `work` lo que cuesta. Su object stream se cobra aparte.
     fn load(&self, num: u32, work: &mut u64) -> Result<Cached> {
         self.check()?;
-        *work += VALUE + 16 * self.sections.len() as u64;
+        *work += VALUE + SEEK * self.sections.len() as u64;
         let mut stm = 0;
         let (obj, weight) = self.read(num, &mut stm, work)?;
-        Ok(Cached { obj, weight, work: 0, stm, page: self.payer() })
+        Ok(Cached { obj, weight, work: 0, stm, page: self.payer(), end: None })
     }
 
     fn read(&self, num: u32, from: &mut u32, work: &mut u64) -> Result<(Obj, usize)> {
@@ -615,15 +643,15 @@ impl Doc {
 
 /// Trabajo de lo que ha leído `lx` desde `from`.
 fn read_work(lx: &Lexer, from: usize) -> u64 {
-    2 * lx.pos.saturating_sub(from) as u64 + VALUE * lx.weight as u64
+    2 * (lx.pos.saturating_sub(from) + lx.again) as u64 + VALUE * lx.weight as u64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Un documento con esos object streams (/N, cabecera y lo que va detrás), numerados desde el 10.
-    fn packed(streams: &[(usize, String, Vec<u8>)], members: &[(u32, u32, u16)]) -> Doc {
+    pub(crate) fn packed(streams: &[(usize, String, Vec<u8>)], members: &[(u32, u32, u16)]) -> Doc {
         let mut out =
             b"%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj \
             3 0 obj<</Type/Page>>endobj "
@@ -683,6 +711,101 @@ mod tests {
         assert_eq!(get(&d, 130), Ok(Obj::Null));
         let os = d.objstm(10).unwrap().unwrap();
         assert!((0..100_000).all(|_| os.find(0, 130).is_none())); // recorriéndola: cien mil millones de pasos
+    }
+
+    /// Lo que falla no infla nada antes, ni lo cobra; y lo que se mira detrás de un entero, sí.
+    #[test]
+    fn work_that_shows_nowhere_is_counted() {
+        let big = [b"5 (".to_vec(), vec![b'a'; 1 << 20], b")".to_vec()].concat();
+        let d = packed(&[(1, "100 0 ".into(), big)], &[(100, 10, 0)]);
+        assert_eq!(get(&d, 100), Ok(Obj::Int(5)));
+        assert!(d.spent.load(Relaxed) > 3 << 20);
+        let s = |filter: &str| {
+            let dict = Lexer::new(filter.as_bytes(), 0).object(true).unwrap().as_dict().unwrap().clone();
+            Stream { dict: dict.into(), id: Ref { num: 90, r#gen: 0 }, start: 0, len: d.len() }
+        };
+        let mut work = 0;
+        assert!(d.inflate(&s("<</Filter[/ASCIIHexDecode 5]>>"), MAX_OBJSTM, &mut work).is_err());
+        assert_eq!(work, d.len() as u64);
+        assert!(d.stream(&s("<</Filter[/DCTDecode 5]>>"), 9).unwrap().codec.is_some());
+    }
+
+    /// Descifrar con AES cuesta mucho más que inflar lo mismo, y se cobra.
+    #[test]
+    fn decrypting_is_paid() {
+        use gr_crypt::{Decryptor, EncryptParams, Method};
+        let vectors = include_str!("../../crypt/tests/qpdf.txt").lines();
+        for f in vectors.map(|l| l.split_ascii_whitespace().collect::<Vec<_>>()).filter(|f| f[0] == "5") {
+            let hex =
+                |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect();
+            let p = EncryptParams {
+                v: 5,
+                r: f[1].parse().unwrap(),
+                u: hex(f[7]),
+                ue: hex(f[8]),
+                stm_f: b"StdCF".to_vec(),
+                cf: vec![(b"StdCF".to_vec(), Method::AesV3)],
+                ..Default::default()
+            };
+            let mut d = packed(&[], &[]);
+            let s = Stream { dict: Dict::default().into(), id: Ref { num: 9, r#gen: 0 }, start: 0, len: 160 };
+            assert_eq!(d.stream(&s, 999).unwrap().inflated, 0);
+            d.crypt = Some(Decryptor::new(&p, &[]).unwrap());
+            assert_eq!(d.stream(&s, 999).unwrap().inflated, 16 * 160);
+            // Un nombre que no vale se ve antes de descifrar, que aquí también fallaría.
+            let bad = Lexer::new(b"<</Filter[/Crypt 5]/DecodeParms<</Name/No>>>>", 0).object(true).unwrap();
+            let s = Stream { dict: bad.as_dict().unwrap().clone().into(), ..s };
+            assert_eq!(d.stream(&s, 999).err(), Some(Error::Syntax("filtro")));
+        }
+    }
+
+    /// Una cadena de referencias se recorre una vez por página, y cada página la paga entera.
+    #[test]
+    fn chains_are_followed_once() {
+        let chain = |n: u32| (0..n).map(|i| format!("{} 0 R ", 101 + i)).collect::<String>() + "7 ";
+        let head = |n: u32| {
+            let at = |i: u32| 8 * i;
+            (0..=n).map(|i| format!("{} {} ", 100 + i, at(i))).collect::<String>()
+        };
+        let build = |n: u32| {
+            let members: Vec<_> = (0..=n).map(|i| (100 + i, 10, i as u16)).collect();
+            packed(&[(n as usize + 1, head(n), chain(n).into_bytes())], &members)
+        };
+        let d = build(62);
+        let first = Obj::Ref(Ref { num: 100, r#gen: 0 });
+        let page = || {
+            assert!(d.page(0).is_ok());
+            assert_eq!(d.resolve(&first), Ok(Obj::Int(7)));
+            let paid = d.spent.load(Relaxed);
+            assert!((0..1000).all(|_| d.resolve(&first) == Ok(Obj::Int(7))));
+            assert_eq!(d.spent.load(Relaxed), paid);
+            assert_eq!(lock(&d.cache).0[&100].end, Some(Obj::Int(7)));
+            paid
+        };
+        page(); // la primera abre además el object stream
+        assert_eq!(page(), page());
+        assert_eq!(get(&d, 100), Ok(Obj::Ref(Ref { num: 101, r#gen: 0 }))); // `get` no la sigue
+        assert_eq!(build(64).resolve(&first), Ok(Obj::Null));
+    }
+
+    /// Mirar un objeto cuesta preguntar a todas las secciones, se guarde o no.
+    #[test]
+    fn every_section_is_paid() {
+        let mut d = packed(&[], &[]);
+        d.sections.extend((0..500).map(|_| Section::Table { subs: Vec::new(), stream: None }));
+        d.spent.store(0, Relaxed);
+        assert_eq!(d.peek(Ref { num: 77, r#gen: 0 }), Ok(Obj::Null));
+        assert!(d.spent.load(Relaxed) > 500 * SEEK);
+    }
+
+    /// Un árbol sin /Count cuyos nodos comparten una lista enorme de lo que no son hijos.
+    #[test]
+    fn walking_counts_what_is_not_a_child() {
+        let kids: String = (3..3003).map(|n| format!("{n} 0 R ")).collect();
+        let mut pdf = format!("1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[{kids}]>>endobj ");
+        (3..3003).for_each(|n| pdf += &format!("{n} 0 obj<</Type/Pages/Kids 9000 0 R>>endobj "));
+        pdf += &format!("9000 0 obj[{}]endobj trailer<</Root 1 0 R>>", "0 ".repeat(1 << 20));
+        assert!(matches!(Doc::from_bytes(pdf.into_bytes()), Err(Error::Limit(_))));
     }
 
     /// Dos object streams que no caben juntos en su caché, pedidos por turnos: cada vez se paga entero.

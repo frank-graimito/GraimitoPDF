@@ -2,13 +2,13 @@
 use crate::lex::{is_delim, is_space};
 use crate::obj::{Dict, Obj, Ref};
 use crate::xref::Entry;
-use crate::{Doc, Lexer, MAX_OBJSTM, lock};
+use crate::{Doc, Lexer, MAX_OBJSTM, SEEK, Token, lock};
 use gr_base::{Error, Rect, Result, pool, try_vec};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-/// Nodos que puede tocar el recorrido completo (el que no se fía de /Count).
+/// Hijos que puede mirar el recorrido completo (el que no se fía de /Count).
 const MAX_WALK: usize = 1 << 23;
 /// Niveles que se bajan leyendo cada nodo. Una rama más honda pide un `digest`: son objetos repartidos por
 /// todo el fichero, y volver a inflar un object stream para sacar cada uno no acaba nunca.
@@ -84,19 +84,28 @@ impl Brief {
         Some(Brief { kids, count, keys })
     }
 
-    /// El del objeto que empieza en `pos`.
-    fn read(data: &[u8], pos: usize) -> Option<Brief> {
-        Brief::scan(data.get(pos..)?).or_else(|| match Lexer::new(data, pos).object(true) {
-            Ok(Obj::Dict(d)) => Brief::new(&d),
-            _ => None,
-        })
+    /// El del objeto que empieza en `pos`, y los bytes que ha habido que recorrer.
+    fn read(data: &[u8], pos: usize) -> (Option<Brief>, usize) {
+        let (mut lx, mut seen) = (Lexer::new(data, pos), 0);
+        let mut b = Brief::scan(&data[lx.pos..], &mut seen);
+        if b.is_none() {
+            let from = lx.pos;
+            // Lo que no sea un diccionario no hace falta leerlo entero.
+            let first = lx.token();
+            if first == Token::DictOpen
+                && let Ok(Obj::Dict(d)) = lx.object_from(first, true)
+            {
+                b = Brief::new(&d);
+            }
+            seen += lx.pos - from;
+        }
+        (b, seen)
     }
 
     /// Lo mismo que `new` sin construir el diccionario, que con millones de objetos es casi todo el tiempo.
     /// `None` en cuanto hay algo que no sea un nombre, un entero, una referencia, una lista de todo eso o, sin
-    /// mirar lo que llevan, una cadena entre paréntesis o un diccionario.
-    fn scan(d: &[u8]) -> Option<Brief> {
-        let mut i = 0;
+    /// mirar lo que llevan, una cadena entre paréntesis o un diccionario. Deja en `i` hasta dónde ha llegado.
+    fn scan(d: &[u8], i: &mut usize) -> Option<Brief> {
         let skip = |i: &mut usize| {
             while d.get(*i).is_some_and(|&c| is_space(c)) {
                 *i += 1;
@@ -145,16 +154,16 @@ impl Brief {
         if !d.starts_with(b"<<") {
             return None;
         }
-        i += 2;
+        *i += 2;
         let (mut b, mut kids, mut count) = (Brief::default(), None, None);
         let (mut page, mut parent) = (None, false);
         loop {
-            match skip(&mut i)? {
+            match skip(i)? {
                 b'/' => {}
-                b'>' if d.get(i + 1) == Some(&b'>') => break,
+                b'>' if d.get(*i + 1) == Some(&b'>') => break,
                 _ => return None,
             }
-            let key = name(&mut i)?;
+            let key = name(i)?;
             // Clave repetida: vale la última, sea lo que sea.
             match key {
                 b"Type" => page = None,
@@ -165,9 +174,9 @@ impl Brief {
             if let Some(k) = KEYS.iter().position(|&k| k == key) {
                 b.keys |= 1 << k;
             }
-            match skip(&mut i)? {
+            match skip(i)? {
                 b'/' => {
-                    let v = name(&mut i)?;
+                    let v = name(i)?;
                     if key == b"Type" {
                         page = match v {
                             b"Page" => Some(true),
@@ -176,11 +185,11 @@ impl Brief {
                         };
                     }
                 }
-                b'(' => string(&mut i)?,
+                b'(' => string(i)?,
                 b'<' => {
                     let mut depth = 0;
                     loop {
-                        i += match (d.get(i)?, d.get(i + 1)?) {
+                        *i += match (d.get(*i)?, d.get(*i + 1)?) {
                             (b'<', b'<') => {
                                 depth += 1;
                                 2
@@ -190,7 +199,7 @@ impl Brief {
                                 2
                             }
                             (b'(', _) => {
-                                string(&mut i)?;
+                                string(i)?;
                                 0
                             }
                             (b'<' | b'>' | b'%', _) => return None,
@@ -202,33 +211,33 @@ impl Brief {
                     }
                 }
                 b'[' => {
-                    i += 1;
+                    *i += 1;
                     let (mut all, mut n) = ([0u32; 2], 0);
                     loop {
-                        match skip(&mut i)? {
+                        match skip(i)? {
                             b']' => break,
                             b'/' if key != b"Kids" => {
-                                name(&mut i)?;
+                                name(i)?;
                                 continue;
                             }
                             _ => {}
                         }
-                        let v = int(&mut i)?;
-                        if refers(&mut i) && v > 0 && n < 2 {
+                        let v = int(i)?;
+                        if refers(i) && v > 0 && n < 2 {
                             all[n] = v;
                         } else if key == b"Kids" {
                             return None;
                         }
                         n += 1;
                     }
-                    i += 1;
+                    *i += 1;
                     if key == b"Kids" {
                         kids = Some(all).filter(|k| k[0] > 0);
                     }
                 }
                 _ => {
-                    let v = int(&mut i)?;
-                    let direct = !refers(&mut i);
+                    let v = int(i)?;
+                    let direct = !refers(i);
                     if key == b"Count" {
                         count = direct.then_some(v);
                     }
@@ -399,16 +408,22 @@ impl Doc {
             let os = self.read_objstm(streams[i], MAX_DIGESTED, &mut work);
             total.fetch_add(work, Relaxed);
             let Ok(Some(os)) = os else { return };
-            if os.data.len() >= MAX_DIGESTED {
+            let seek = SEEK * (self.sections.len() * os.index.len()) as u64;
+            if os.data.len() >= MAX_DIGESTED || total.fetch_add(seek, Relaxed) + seek > MAX_DIGEST.1 {
                 return;
             }
-            let found: Vec<(u32, Brief)> = (0u32..)
-                .zip(&os.index)
-                .filter(|(k, e)| self.lookup(e.0) == Some(Entry::In(streams[i], *k)))
-                .filter_map(|(_, &(num, off))| {
-                    Some((num, Brief::read(&os.data, os.first.saturating_add(off as usize))?))
-                })
-                .collect();
+            // Los miembros van uno tras otro, y cada uno se lee a lo sumo dos veces. Si se pisan, se deja.
+            let mut left = 2 * os.data.len();
+            let mut found = Vec::new();
+            for (k, &(num, off)) in (0u32..).zip(&os.index) {
+                if self.lookup(num) != Some(Entry::In(streams[i], k)) {
+                    continue;
+                }
+                let (b, n) = Brief::read(&os.data, os.first.saturating_add(off as usize));
+                found.extend(b.map(|b| (num, b)));
+                let Some(rest) = left.checked_sub(n) else { break };
+                left = rest;
+            }
             let mut out = lock(&out);
             for (num, b) in found {
                 if let Some(o) = out.get_mut(num as usize) {
@@ -425,11 +440,12 @@ impl Doc {
         let mut seen = HashSet::new();
         let mut stack: Vec<(Arc<[Obj]>, usize, Arc<Inherited>)> = Vec::new();
         let (mut leaves, mut work) = (0usize, 0usize);
-        let mut enter = |r: Ref, inh: &Inherited, stack: &mut Vec<_>| -> Result<Option<Page>> {
+        let mut enter = |r: Option<Ref>, inh: &Inherited, stack: &mut Vec<_>| -> Result<Option<Page>> {
             work += 1;
             if work > MAX_WALK {
                 return Err(Error::Limit("árbol de páginas"));
             }
+            let Some(r) = r else { return Ok(None) };
             let node = self.peek(r)?;
             let Obj::Dict(d) = &node else { return Ok(None) };
             let inh = inh.with(d);
@@ -444,7 +460,7 @@ impl Doc {
             }
             Ok(None)
         };
-        if let Some(p) = enter(self.pages, &Inherited::default(), &mut stack)? {
+        if let Some(p) = enter(Some(self.pages), &Inherited::default(), &mut stack)? {
             return Ok(Ok(p));
         }
         while let Some((kids, i, inh)) = stack.last_mut() {
@@ -454,9 +470,7 @@ impl Doc {
             };
             *i += 1;
             let (kid, inh) = (kid.as_ref(), inh.clone());
-            if let Some(r) = kid
-                && let Some(p) = enter(r, &inh, &mut stack)?
-            {
+            if let Some(p) = enter(kid, &inh, &mut stack)? {
                 return Ok(Ok(p));
             }
         }
@@ -498,6 +512,20 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cien mil miembros dentro de una misma cadena de un mega: leerlos todos son cien mil millones de pasos.
+    #[test]
+    fn overlapping_members_are_not_digested() {
+        let head: String = (0..100_000).map(|i| format!("{} {} ", 10_000 + i, i % 100)).collect();
+        let body = [b"<</A(".repeat(30), vec![b'a'; 1 << 20], b")".repeat(30)].concat();
+        let mut d = crate::tests::packed(&[(100_000, head, body)], &[]);
+        let data = (0..100_000u32).flat_map(|i| [&[2, 10][..], &i.to_be_bytes()].concat()).collect();
+        let dict = Lexer::new(b"<</W[1 1 4]/Index[10000 100000]>>", 0).object(true).unwrap();
+        d.sections.push(crate::xref::stream(dict.as_dict().unwrap(), data).unwrap());
+        let now = std::time::Instant::now();
+        assert!(d.digest().is_ok());
+        assert!(now.elapsed().as_secs() < 5); // leyéndolos todos, dos minutos
+    }
 
     #[test]
     fn brief_scan_agrees_with_the_parser() {
@@ -542,10 +570,10 @@ mod tests {
             ("12", false),
             ("", false),
         ] {
-            let scan = look(Brief::scan(s.as_bytes()));
+            let scan = look(Brief::scan(s.as_bytes(), &mut 0));
             assert_eq!(scan.is_some(), fast, "{s}");
             assert!(!fast || scan == full(s), "{s}");
-            assert_eq!(look(Brief::read(s.as_bytes(), 0)), full(s), "{s}");
+            assert_eq!(look(Brief::read(s.as_bytes(), 0).0), full(s), "{s}");
         }
     }
 }

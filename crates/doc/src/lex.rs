@@ -40,11 +40,13 @@ pub struct Lexer<'a> {
     pub pos: usize,
     /// Memoria de los objetos leídos con `object`, en valores de `size_of::<Obj>()` bytes.
     pub(crate) weight: usize,
+    /// Bytes mirados detrás de un entero por si era una referencia, que luego se vuelven a leer.
+    pub(crate) again: usize,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(data: &'a [u8], pos: usize) -> Self {
-        Lexer { data, pos: pos.min(data.len()), weight: 0 }
+        Lexer { data, pos: pos.min(data.len()), weight: 0, again: 0 }
     }
 
     pub fn skip_space(&mut self) {
@@ -298,6 +300,7 @@ impl<'a> Lexer<'a> {
         {
             return Obj::Ref(Ref { num, r#gen });
         }
+        self.again += self.pos - save;
         self.pos = save;
         Obj::Int(n)
     }

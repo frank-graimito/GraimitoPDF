@@ -1,6 +1,7 @@
 # Estado de GraimitoPDF
 - **Fecha**: 26-12-2026. Rama `main`.
-- **Hito**: 3b (PDFs corrientes) y la revisión del código nuevo, cerrados: versión 0.1.2. Sin presentar en la arena.
+- **Hito**: 3b (PDFs corrientes) y la revisión del código nuevo, cerrados: versión 0.1.3, que respecto a la 0.1.2 solo cambia pruebas. Presentada
+  a la arena el 26-12-2026.
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
 - **Corrección** (reglas de la arena en be03e08, semilla 714203): R 16/16, C 99/99, E 142/142, P 320/320, D 790/795 de pdf.js y
@@ -34,7 +35,8 @@
   nosotros no. Medido el 25-12.
 - **Otras semillas**: con la 0.1.2 y las reglas de hoy, 550127 da C 99/99, E 142/142 y P 320/320. Con versiones y reglas anteriores (E de 127), otras siete
   (31337, 8675309, 27182818, 4242, 161803, 602214 y 137035), también completas. Se generan con `semilla.sh` y se miden con `GRAIMITO_ARENA`.
-- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (361 pruebas) y `bench/puerta.py --autotest`.
+- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (338 pruebas), las 23 de
+  `cargo test -p gr-codecs -- --ignored` (con `GRAIMITO_PY`, un Python con Pillow) y `bench/puerta.py --autotest`.
 - **Entrada hostil** (0.1.2): 111 PDF de fuentes maliciosas sin fallos (el peor, 1,7 s y error limpio); 2.680 PDF estropeados a partir de 1.707,
   sin pánicos, señales ni cuelgues; 504 imágenes estropeadas, iguales con 1, 3 y 8 hilos. Un PDF que pinta de verdad muchas letras de 900 puntos
   cuesta de 3 a 11 s: es trabajo, no un cuelgue.
@@ -70,6 +72,6 @@
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.
-- **Próxima acción**: presentar la v0.1.2, pendiente del permiso del dueño. Su receta se ha probado con el `arena.py` de hoy: compila con el Rust de
+- **Próxima acción**: esperar la revisión y la medida oficial de la v0.1.3. Su receta se ha probado con el `arena.py` de hoy: compila con el Rust de
   la arena, dibuja lo mismo byte a byte y pasa las 16 sesiones.
 - **Sin hacer**: fuentes CMYK directas dentro de grupos.

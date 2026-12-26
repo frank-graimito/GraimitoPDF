@@ -3,10 +3,10 @@
 > I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
 
 Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
-protocolo de [PDF Arena](https://pdf-arena.com/), donde quiere competir; todavía no se ha presentado.
+protocolo de [PDF Arena](https://pdf-arena.com/), donde se presenta a competir.
 
 ```sh
-cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.2 --locked graimito
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.3 --locked graimito
 graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
@@ -25,7 +25,7 @@ No es un visor con ventana, no edita ni extrae texto.
 
 ## Cómo va
 
-Versión 0.1.2, medida el 26-12-2026 en un Mac M2 de 8 GB con el corpus y las reglas de la arena de ese día. No son resultados oficiales.
+Medido con la 0.1.2 el 26-12-2026 en un Mac M2 de 8 GB, con el corpus y las reglas de la arena de ese día. La 0.1.3 solo cambia las pruebas. No son resultados oficiales.
 
 | Prueba | Resultado |
 |---|---:|
@@ -43,11 +43,17 @@ La otra es el grosor de una línea fina.
 
 Son unas 45.000 líneas de Rust en 12 crates, más 8.400 de pruebas (361). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
+```sh
+cargo test --workspace                                                  # 338; hace falta python3
+GRAIMITO_PY=python GRAIMITO_JBIG2=pdf-arena/jbig2 \
+  cargo test -p gr-codecs -- --ignored                                  # otras 23: Python con Pillow y la carpeta jbig2 de la arena
+```
+
 ## Cómo se ha hecho
 
 El proyecto nació en parte para aprender a usar bien [Orca](https://github.com/stablyai/orca), que lanza y coordina agentes de programación en
 paralelo. El código lo han escrito agentes; una persona ha puesto el objetivo, los límites y las decisiones importantes. De la primera línea a la
-v0.1.2 ha pasado poco más de un día.
+v0.1.3 ha pasado poco más de un día.
 
 1. **El prompt.** Un documento de contexto (reglas de la arena, metas, qué no se puede hacer) y un encargo: que un agente, Claude Code, llevara la
    dirección técnica en bucle y preguntara solo lo importante.

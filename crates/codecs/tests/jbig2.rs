@@ -38,12 +38,9 @@ fn unpack(bm: &gr_codecs::Bitmap) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requiere la carpeta jbig2 de PDF Arena (GRAIMITO_JBIG2)"]
 fn corpus_111() {
     let dir = corpus();
-    if !dir.is_dir() {
-        eprintln!("sin corpus JBIG2 en {}", dir.display());
-        return;
-    }
     let (w, h, expect) = read_pbm(&dir.join("imagen.pbm"));
     let mut names: Vec<_> = fs::read_dir(&dir)
         .unwrap()

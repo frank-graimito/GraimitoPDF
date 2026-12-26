@@ -3,10 +3,7 @@ use gr_codecs::jpx;
 use std::process::Command;
 
 fn py() -> Command {
-    Command::new(
-        std::env::var("GRAIMITO_PY")
-            .unwrap_or_else(|_| format!("{}/Projects/pdf-arena-ref/venv/bin/python", std::env::var("HOME").unwrap())),
-    )
+    Command::new(std::env::var("GRAIMITO_PY").unwrap_or_else(|_| "python3".into()))
 }
 
 fn pillow_jpx(kind: &str) -> (Vec<u8>, u32, u32, u8, Vec<u8>) {
@@ -117,6 +114,7 @@ fn max_diff(a: &[u8], b: &[u8]) -> u8 {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_gray_lossless() {
     let (data, w, h, comps, raw) = pillow_jpx("gray");
     let img = jpx::decode(&data, Limits::default()).expect("decode gray");
@@ -127,6 +125,7 @@ fn pillow_gray_lossless() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_rgb_lossless() {
     let (data, w, h, comps, raw) = pillow_jpx("rgb");
     let img = jpx::decode(&data, Limits::default()).expect("decode rgb");
@@ -136,6 +135,7 @@ fn pillow_rgb_lossless() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_gray_lossy() {
     let (data, w, h, comps, raw) = pillow_jpx("gray_lossy");
     let img = jpx::decode(&data, Limits::default()).expect("decode gray lossy");
@@ -145,6 +145,7 @@ fn pillow_gray_lossy() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_rgb_lossy() {
     let (data, w, h, comps, raw) = pillow_jpx("lossy");
     let img = jpx::decode(&data, Limits::default()).expect("decode lossy");
@@ -154,6 +155,7 @@ fn pillow_rgb_lossy() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_rgba_lossless() {
     let (data, w, h, comps, raw) = pillow_jpx("rgba");
     // El color va por un lado y la opacidad por otro: el PDF decide con /SMaskInData si la usa.
@@ -165,6 +167,7 @@ fn pillow_rgba_lossless() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_variants() {
     let layers = "'quality_mode': 'rates', 'quality_layers': [40, 10, 1]";
     for opt in [
@@ -183,6 +186,7 @@ fn pillow_variants() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_raw_j2k() {
     let (data, w, h, comps, raw) = pillow_jpx("j2k");
     assert!(data.starts_with(&[0xFF, 0x4F]));
@@ -193,6 +197,7 @@ fn pillow_raw_j2k() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn limits_and_empty() {
     assert!(jpx::decode(&[], Limits::default()).is_err());
     assert!(jpx::decode(&[0xFF, 0x4F], Limits::default()).is_err());
@@ -203,6 +208,7 @@ fn limits_and_empty() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn mutations() {
     let (seed, _, _, _, _) = pillow_jpx("gray");
     let mut state = 0x9e3779b97f4a7c15u64;

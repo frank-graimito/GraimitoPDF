@@ -3,10 +3,7 @@ use gr_codecs::dct;
 use std::process::Command;
 
 fn py() -> Command {
-    Command::new(
-        std::env::var("GRAIMITO_PY")
-            .unwrap_or_else(|_| format!("{}/Projects/pdf-arena-ref/venv/bin/python", std::env::var("HOME").unwrap())),
-    )
+    Command::new(std::env::var("GRAIMITO_PY").unwrap_or_else(|_| "python3".into()))
 }
 
 fn pillow_jpeg(kind: &str) -> (Vec<u8>, u32, u32, u8, Vec<u8>) {
@@ -104,6 +101,7 @@ fn max_err(a: &[u8], b: &[u8]) -> u8 {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_roundtrip() {
     for kind in ["gray", "prog", "420", "444", "422", "cmyk"] {
         let (jpeg, w, h, comps, raw) = pillow_jpeg(kind);
@@ -122,6 +120,7 @@ fn sos(jpeg: &[u8]) -> usize {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn sequential_ignores_spectral_fields() {
     // En un JPEG secuencial Ss, Se, Ah y Al no dicen nada y hay quien los escribe a cero.
     let (jpeg, ..) = pillow_jpeg("420");
@@ -134,6 +133,7 @@ fn sequential_ignores_spectral_fields() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn rgb_component_ids() {
     // Sin JFIF ni Adobe, tres componentes llamados R, G y B no llevan transformación de color.
     let (jpeg, ..) = pillow_jpeg("444");
@@ -151,6 +151,7 @@ fn rgb_component_ids() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn truncated_returns_partial() {
     let (jpeg, w, h, comps, _) = pillow_jpeg("gray");
     let cut = &jpeg[..jpeg.len() / 2];
@@ -168,6 +169,7 @@ fn rejects_huge() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn mutations() {
     let (plain, ..) = pillow_jpeg("420");
     // También con marcas de reinicio, con las que cada tramo se lee por su cuenta, y pidiendo la imagen reducida.
@@ -219,6 +221,7 @@ fn mutations() {
 
 /// Partir entre hilos un barrido sin marcas de reinicio da lo mismo que leerlo seguido, también si está roto.
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn split_scan_agrees() {
     let limits = Limits::default();
     for (mode, options) in [
@@ -245,6 +248,7 @@ fn split_scan_agrees() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn restart_markers() {
     let (jpeg, w, h, comps, raw) = pillow_jpeg("420");
     let dir = std::env::temp_dir();
@@ -288,6 +292,7 @@ sys.stdout.buffer.write(buf.getvalue())
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn scaled_matches_average() {
     // Descodificar ya reducido frente a descodificar entero y promediar: como mucho 1 nivel de media, y como
     // mucho un 1 % de los bloques de 8 px con su media a más de 8 niveles.
@@ -330,6 +335,7 @@ fn scaled_matches_average() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn ycck_is_inverted_ycc() {
     // El mismo CMYK de Adobe, leído como YCCK: C, M e Y son el complemento de la conversión; K no cambia.
     let jpeg = photo("CMYK", 40, 24, "quality=90");
@@ -418,6 +424,7 @@ fn fractional_sampling() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn damaged_stays_gray() {
     // Lo que no llega a leerse queda gris medio, en gris y en color.
     for kind in ["gray", "444"] {

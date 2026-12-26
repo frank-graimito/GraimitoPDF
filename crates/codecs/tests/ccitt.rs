@@ -3,10 +3,7 @@ use gr_codecs::ccitt::{self, Params};
 use std::process::Command;
 
 fn py() -> Command {
-    Command::new(
-        std::env::var("GRAIMITO_PY")
-            .unwrap_or_else(|_| format!("{}/Projects/pdf-arena-ref/venv/bin/python", std::env::var("HOME").unwrap())),
-    )
+    Command::new(std::env::var("GRAIMITO_PY").unwrap_or_else(|_| "python3".into()))
 }
 
 /// Devuelve (flujo CCITT, ancho, alto, bits 0/1 negro=1 del dibujo).
@@ -116,6 +113,7 @@ fn hex(s: &str) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn pillow_g4_g3() {
     // Los fines de línea se aceptan aunque /EndOfLine no los anuncie: es lo que hay en ficheros reales.
     for (kind, k, eol) in [("g4", -1, false), ("g3", 0, true), ("g3_1d", 0, true), ("g3", 0, false)] {
@@ -139,6 +137,7 @@ fn pillow_g4_g3() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn damaged_and_limits() {
     let (mut payload, w, h, _) = tiff_ccitt("g4");
     if payload.len() > 8 {
@@ -151,6 +150,7 @@ fn damaged_and_limits() {
 }
 
 #[test]
+#[ignore = "requiere Python con Pillow (GRAIMITO_PY)"]
 fn mutations() {
     let (payload, w, h, _) = tiff_ccitt("g4");
     let mut state = 0x243f6a8885a308d3u64;

@@ -106,6 +106,8 @@ pub(crate) struct Interp<'a> {
     pub(crate) images: crate::image::Images,
     /// Lo que otros hilos pueden ir haciendo mientras tanto.
     pub(crate) beside: Option<&'a pool::Queue<Errand>>,
+    /// Órdenes de la cinta cuyo contorno ya se ha mandado aplanar, y los últimos trazados.
+    flat: (usize, [usize; 256]),
     /// Transparencia y patrones (group.rs).
     pub(crate) fx: crate::group::Fx,
     /// Mientras se mira si un formulario se puede guardar (repeat.rs) y nada lo impide: si los recursos son suyos.
@@ -167,6 +169,7 @@ impl<'a> Interp<'a> {
             shadings: Default::default(),
             images: Default::default(),
             beside: None,
+            flat: (0, [0; 256]),
             fx: Default::default(),
             pure: None,
             peak: 0,
@@ -246,6 +249,7 @@ impl<'a> Interp<'a> {
                     if self.epoch_full() {
                         self.cut()?;
                     }
+                    self.flatten_ahead();
                 }
                 first => {
                     match lx.object_from(first, false) {
@@ -277,6 +281,40 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// Manda aplanar, de tanda en tanda, las figuras nuevas de la página mientras se interpreta lo que sigue. Es un
+    /// adelanto de `Tape::flats` a escala 1: lo que no salga, o si la escala es otra, se hace allí.
+    fn flatten_ahead(&mut self) {
+        let Some(beside) = self.beside.filter(|_| self.tape.direct) else { return };
+        let (from, recent) = &mut self.flat;
+        *from = (*from).min(self.tape.orders.len()); // la cinta se vacía al cambiar de época
+        if self.tape.orders.len() - *from < 64 {
+            return;
+        }
+        let done = &self.tape.ahead;
+        // En encargos cortos: si la página acaba en un error, se espera al que esté en marcha.
+        let send = |list: Vec<_>| {
+            let done = done.clone();
+            beside.push(Box::new(move |_| crate::repeat::ahead(list, &done)));
+        };
+        let mut list = Vec::new();
+        for o in &self.tape.orders[*from..] {
+            let at = Arc::as_ptr(&o.path) as usize;
+            // Una letra sale muchas veces.
+            let seen = std::mem::replace(&mut recent[(at >> 4 ^ at >> 12) % 256], at) == at;
+            let m = o.ctm.then(&Matrix::IDENTITY); // como allí, hasta en el signo de los ceros
+            if let Some(key) = o.flat_key(&m).filter(|_| !seen) {
+                list.push((key, o.path.clone(), o.shape.clone(), m));
+                if list.len() == 256 {
+                    send(std::mem::take(&mut list));
+                }
+            }
+        }
+        *from = self.tape.orders.len();
+        if !list.is_empty() {
+            send(list);
         }
     }
 

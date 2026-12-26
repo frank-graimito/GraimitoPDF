@@ -141,7 +141,7 @@ fn walk(
     // Un fallo del contenido es de la página; el de una anotación se queda en ella.
     it.settle()?;
     it.images.at_once = true;
-    it.annotations(page, res.as_dict().unwrap_or(&empty));
+    it.annotations(page, res.as_dict().unwrap_or(&empty))?;
     let done = it.finish();
     doc.check()?; // si no se han podido cargar todos los objetos, a cuáles les ha tocado depende de los hilos
     Ok(done)
@@ -261,6 +261,21 @@ mod tests {
         };
         let (with, without) = (font("/ToUnicode 5 0 R"), font(""));
         assert!(with >= without + 60_000, "{with} {without}");
+    }
+
+    /// Quedarse sin presupuesto en una capa o en una anotación es un error de la página: tragárselo sería seguir gratis.
+    #[test]
+    fn layers_and_annotations_do_not_swallow_the_limit() {
+        let (group, form) = ("<</Type/OCG>>".to_string(), form("", &" ".repeat(50_000)));
+        let layers = format!("/Properties<</P<</Type/OCMD/OCGs[{}]>>>>", "5 0 R ".repeat(500));
+        let note = "<</Subtype/Stamp/Rect[0 0 9 9]/AP<</N 5 0 R>>>>".repeat(40);
+        for (obj, res, content) in [
+            (&group, layers, "/OC/P BDC EMC ".repeat(500)),
+            (&form, format!(">>/Annots[{note}]/Rest<<"), String::new()),
+        ] {
+            let (doc, budget) = (doc(std::slice::from_ref(obj), &res, &content), Budget::new(MAX_MEM, 200_000));
+            assert_eq!(interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).err(), Some(Budget::SPENT));
+        }
     }
 
     #[test]

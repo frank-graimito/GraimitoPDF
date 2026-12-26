@@ -1,27 +1,31 @@
 //! Contenido opcional (§8.11): grupos, pertenencia y contenido marcado.
 use super::Interp;
-use gr_base::Result;
+use gr_base::{Budget, Result};
 use gr_doc::{Dict, Obj};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 const MAX_MARKED: usize = 4096;
 /// Grupos dentro de grupos, por referencias y por expresiones: lo que pase de aquí se da por visible.
 const MAX_NESTED: usize = 32;
 const MAX_OCGS: usize = 1 << 16;
+/// Trabajo de mirar un grupo o un paso de una expresión.
+const LOOK: u64 = 16;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    Num(u32),
-    Ptr(usize),
+/// Lo que no se puede leer se ve; quedarse sin presupuesto es de la página.
+fn or_seen(visible: Result<bool>) -> Result<bool> {
+    match visible {
+        Err(e) if e == Budget::SPENT => Err(e),
+        v => Ok(v.unwrap_or(true)),
+    }
 }
 
 /// Estado de visibilidad de la página.
 #[derive(Default)]
 pub(crate) struct State {
     loaded: bool,
-    on: HashMap<Key, bool>,
-    /// Cada nivel de BMC/BDC: `false` si ese tramo está oculto.
+    /// Por número de objeto: un grupo escrito en línea no es ninguno de los de la lista (§8.11.2.1).
+    on: HashMap<u32, bool>,
+    /// Cada nivel de BMC/BDC: `false` si ese tramo o alguno de los de fuera está oculto.
     marked: Vec<bool>,
     /// OCMD/VE ya evaluados: un ciclo no puede ramificar 8^16 veces.
     memo: HashMap<u32, bool>,
@@ -31,7 +35,7 @@ pub(crate) struct State {
 
 impl State {
     fn hidden(&self) -> bool {
-        self.marked.iter().any(|v| !*v)
+        self.marked.last() == Some(&false)
     }
 }
 
@@ -61,19 +65,20 @@ impl Interp<'_> {
     }
 
     /// `BMC` / `BDC`. El contenido oculto no pinta, pero el estado y los recortes siguen.
-    pub(crate) fn marked_begin(&mut self, ops: &[Obj], res: &Dict, with_props: bool) {
+    pub(crate) fn marked_begin(&mut self, ops: &[Obj], res: &Dict, with_props: bool) -> Result<()> {
         self.layers_load();
         if self.layers.marked.len() >= MAX_MARKED {
-            return;
+            return Ok(());
         }
         let mut visible = !self.layers.hidden();
         if with_props
             && ops.first().and_then(Obj::as_name) == Some(b"OC")
             && let Some(props) = self.oc_props(ops, res)
         {
-            visible = visible && self.oc_visible(&props).unwrap_or(true);
+            visible = visible && or_seen(self.oc_visible(&props))?;
         }
         self.layers.marked.push(visible);
+        Ok(())
     }
 
     pub(crate) fn marked_end(&mut self) {
@@ -81,20 +86,22 @@ impl Interp<'_> {
     }
 
     /// Un XObject con /OC oculto, o invocado dentro de un tramo oculto, no se pinta.
-    pub(crate) fn xobject_visible(&mut self, dict: &Dict) -> bool {
+    pub(crate) fn xobject_visible(&mut self, dict: &Dict) -> Result<bool> {
         self.layers_load();
         if self.layers.hidden() {
-            return false;
+            return Ok(false);
         }
-        match dict.get(b"OC") {
-            Some(oc) => self.oc_visible(oc).unwrap_or(true),
-            None => true,
-        }
+        self.listed_visible(dict)
     }
 
-    pub(crate) fn oc_visible(&mut self, oc: &Obj) -> Result<bool> {
+    /// ¿Deja ver a `dict` su /OC?
+    pub(crate) fn listed_visible(&mut self, dict: &Dict) -> Result<bool> {
+        dict.get(b"OC").map_or(Ok(true), |oc| or_seen(self.oc_visible(oc)))
+    }
+
+    fn oc_visible(&mut self, oc: &Obj) -> Result<bool> {
         self.layers_load();
-        self.budget.work(1)?;
+        self.budget.work(LOOK)?;
         if let Some(r) = oc.as_ref() {
             if let Some(&v) = self.layers.memo.get(&r.num) {
                 return Ok(v);
@@ -131,7 +138,7 @@ impl Interp<'_> {
         {
             return self.ocmd_visible(dict);
         }
-        Ok(self.group_on(oc, dict))
+        Ok(oc.as_ref().and_then(|r| self.layers.on.get(&r.num)).is_none_or(|&on| on))
     }
 
     fn load_oc(&mut self) -> Result<()> {
@@ -145,8 +152,8 @@ impl Interp<'_> {
         let default_on = !base_off;
         if let Obj::Array(list) = self.doc.at(props, b"OCGs")? {
             for item in list.iter().take(MAX_OCGS) {
-                if let Some(k) = key_of_raw(self.doc, item)? {
-                    self.layers.on.insert(k, default_on);
+                if let Some(r) = item.as_ref() {
+                    self.layers.on.insert(r.num, default_on);
                 }
             }
         }
@@ -161,8 +168,8 @@ impl Interp<'_> {
     fn apply_list(&mut self, conf: &Dict, key: &[u8], on: bool) -> Result<()> {
         let Obj::Array(list) = self.doc.at(conf, key)? else { return Ok(()) };
         for item in list.iter().take(MAX_OCGS) {
-            if let Some(k) = key_of_raw(self.doc, item)? {
-                self.layers.on.insert(k, on);
+            if let Some(r) = item.as_ref() {
+                self.layers.on.insert(r.num, on);
             }
         }
         Ok(())
@@ -179,25 +186,16 @@ impl Interp<'_> {
         }
     }
 
-    fn group_on(&self, raw: &Obj, dict: &Dict) -> bool {
-        if let Some(k) = key_of(raw, dict)
-            && let Some(&on) = self.layers.on.get(&k)
-        {
-            return on;
-        }
-        true
-    }
-
     fn ocmd_visible(&mut self, dict: &Dict) -> Result<bool> {
         if let Some(ve) = dict.get(b"VE") {
             return self.ve_visible(ve);
         }
         let groups = self.doc.at(dict, b"OCGs")?;
         let flags: Vec<bool> = match &groups {
-            Obj::Array(a) => a.iter().take(MAX_OCGS).map(|g| self.oc_visible(g).unwrap_or(true)).collect(),
+            Obj::Array(a) => a.iter().take(MAX_OCGS).map(|g| or_seen(self.oc_visible(g))).collect::<Result<_>>()?,
             Obj::Null => Vec::new(),
             // Sin resolver: un grupo se reconoce por su número de objeto.
-            _ => vec![self.oc_visible(dict.get(b"OCGs").unwrap_or(&groups)).unwrap_or(true)],
+            _ => vec![or_seen(self.oc_visible(dict.get(b"OCGs").unwrap_or(&groups)))?],
         };
         if flags.is_empty() {
             return Ok(true);
@@ -211,7 +209,7 @@ impl Interp<'_> {
     }
 
     fn ve_visible(&mut self, ve: &Obj) -> Result<bool> {
-        self.budget.work(1)?;
+        self.budget.work(LOOK)?;
         if let Some(r) = ve.as_ref() {
             if let Some(&v) = self.layers.memo.get(&r.num) {
                 return Ok(v);
@@ -258,24 +256,13 @@ impl Interp<'_> {
 
     fn ve_item(&mut self, item: Option<&Obj>) -> Result<bool> {
         let Some(item) = item else { return Ok(true) };
+        // Lo ya visto se contesta sin volver a leer el objeto.
+        if let Some(&v) = item.as_ref().and_then(|r| self.layers.memo.get(&r.num)) {
+            return self.budget.work(LOOK).map(|()| v);
+        }
         let resolved = self.doc.resolve(item)?;
         if resolved.as_array().is_some() { self.ve_visible(item) } else { self.oc_visible(item) }
     }
-}
-
-fn key_of_raw(doc: &gr_doc::Doc, item: &Obj) -> Result<Option<Key>> {
-    if let Some(r) = item.as_ref() {
-        return Ok(Some(Key::Num(r.num)));
-    }
-    let resolved = doc.resolve(item)?;
-    Ok(match &resolved {
-        Obj::Dict(d) => Some(Key::Ptr(Arc::as_ptr(d) as usize)),
-        _ => None,
-    })
-}
-
-fn key_of(raw: &Obj, dict: &Dict) -> Option<Key> {
-    if let Some(r) = raw.as_ref() { Some(Key::Num(r.num)) } else { Some(Key::Ptr(dict as *const Dict as usize)) }
 }
 
 #[cfg(test)]

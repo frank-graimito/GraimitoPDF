@@ -388,7 +388,7 @@ impl<'a> Interp<'a> {
             // Objetos externos.
             b"Do" => {
                 if let Some(Obj::Stream(s)) = self.resource(res, b"XObject", ops)? {
-                    let visible = self.xobject_visible(&s.dict);
+                    let visible = self.xobject_visible(&s.dict)?;
                     match s.dict.name(b"Subtype") {
                         Some(b"Form") if visible => {
                             let saved = self.layers_marked_save();
@@ -402,8 +402,8 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            b"BMC" => self.marked_begin(ops, res, false),
-            b"BDC" => self.marked_begin(ops, res, true),
+            b"BMC" => self.marked_begin(ops, res, false)?,
+            b"BDC" => self.marked_begin(ops, res, true)?,
             b"EMC" => self.marked_end(),
             b"BT" | b"ET" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" => {
                 let mode = self.gs.text.mode;

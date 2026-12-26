@@ -1,7 +1,7 @@
 //! Anotaciones: se pintan después del contenido, con su flujo /AP (§12.5.5).
 use super::Interp;
 use crate::state::GState;
-use gr_base::{Matrix, Rect, Result};
+use gr_base::{Budget, Matrix, Rect, Result};
 use gr_doc::{Dict, Obj, Page};
 use std::sync::Arc;
 
@@ -11,16 +11,22 @@ const MAX_ANNOTS: usize = 1 << 16;
 const HIDDEN: i64 = 2 | 32;
 /// NoRotate (16): la apariencia no gira con /Rotate de la página.
 const NO_ROTATE: i64 = 16;
+/// Trabajo de una anotación que se ha dejado a medias porque lo suyo no cabía.
+const ATTEMPT: u64 = 1 << 24;
 
 impl Interp<'_> {
-    /// Pinta /Annots visibles. Un /Annots o /AP roto se salta; no aborta la página.
-    pub(crate) fn annotations(&mut self, page: &Page, res: &Dict) {
-        let Ok(annots) = self.doc.at(&page.dict, b"Annots") else { return };
-        let Some(list) = annots.as_array() else { return };
+    /// Pinta /Annots visibles. Un /Annots o /AP roto se salta; solo aborta la página quedarse sin presupuesto.
+    pub(crate) fn annotations(&mut self, page: &Page, res: &Dict) -> Result<()> {
+        let Ok(annots) = self.doc.at(&page.dict, b"Annots") else { return Ok(()) };
+        let Some(list) = annots.as_array() else { return Ok(()) };
         self.reset_for_annots();
         for item in list.iter().take(MAX_ANNOTS) {
-            let _ = self.annotation(item, page, res);
+            // Una imagen imposible da el mismo error sin haber gastado: se lleva solo su anotación, y se paga el intento.
+            if self.annotation(item, page, res) == Err(Budget::SPENT) {
+                self.budget.work(ATTEMPT)?;
+            }
         }
+        Ok(())
     }
 
     fn reset_for_annots(&mut self) {
@@ -43,9 +49,7 @@ impl Interp<'_> {
         if flags & HIDDEN != 0 {
             return Ok(());
         }
-        if let Some(oc) = dict.get(b"OC")
-            && !self.oc_visible(oc).unwrap_or(true)
-        {
+        if !self.listed_visible(dict)? {
             return Ok(());
         }
         let Some(rect) = self.rect_of(dict)? else { return Ok(()) };

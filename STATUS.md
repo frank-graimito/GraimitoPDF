@@ -66,7 +66,7 @@
   | Oráculo | 0,44 (0,14) | 28 (43) | 0,337 (0,367) |
   | Ovillo | 1,29 (1,11) | 370 (663) | 0,254 (0,401) |
 
-  Las 16 suman 11,6 s y ninguna pasa de 460 MB: la meta interna de memoria (500 MB) se cumple y la de tiempo (3 s), no. La suma de `dif`
+  Las 16 suman 11,6 s y ninguna pasa de 465 MB (con el `arena.py medir` de la arena, 12,5 s): la meta interna de memoria (500 MB) se cumple y la de tiempo (3 s), no. La suma de `dif`
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.

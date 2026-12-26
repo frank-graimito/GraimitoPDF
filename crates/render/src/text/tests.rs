@@ -1,0 +1,357 @@
+use super::*;
+
+fn document(resources: &str, content: &str, extra: &[&str]) -> Doc {
+    let mut pdf = format!(
+        "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /Resources << {resources} >> /MediaBox [0 0 100 100] /Contents 4 0 R >> endobj\n\
+         4 0 obj {}\nendobj\n",
+        stream("", content)
+    );
+    for (i, o) in extra.iter().enumerate() {
+        pdf.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 5));
+    }
+    pdf.push_str("trailer << /Root 1 0 R >>\n%%EOF\n");
+    Doc::from_bytes(pdf.into_bytes()).unwrap()
+}
+
+fn stream(attrs: &str, data: &str) -> String {
+    format!("<< {attrs} /Length {} >>\nstream\n{data}\nendstream", data.len())
+}
+
+fn dictionary(doc: &Doc) -> Arc<Dict> {
+    let res = doc.resolve(&doc.page(0).unwrap().resources).unwrap();
+    let Obj::Dict(d) = doc.at(res.as_dict().unwrap(), b"F").unwrap() else { panic!() };
+    d
+}
+
+#[test]
+fn broken_program_keeps_metrics_and_cache() {
+    let doc = document(
+        "/F 5 0 R",
+        "",
+        &[
+            "<< /Subtype /MMType1 /FirstChar 65 /Widths [715] /Encoding << /Differences [65 /M] >> /FontDescriptor << /FontFile 6 0 R >> >>",
+            &stream("", "ilegible"),
+        ],
+    );
+    let f = font_of(&doc, &dictionary(&doc)).1.unwrap();
+    assert!(Arc::ptr_eq(&f, &font_of(&doc, &dictionary(&doc)).1.unwrap()));
+    let g = f.decode(b"A").next().unwrap();
+    assert_eq!(g.width, 715.);
+    assert!(f.outline(g.gid).is_some());
+}
+
+#[test]
+fn composite_widths_and_inherited_map() {
+    let doc = document(
+        "/F << /Subtype /Type0 /Encoding 5 0 R /DescendantFonts [6 0 R] >>",
+        "",
+        &[
+            &stream("/UseCMap 7 0 R", "1 begincidchar <0001> 22 endcidchar"),
+            "<< /Subtype /CIDFontType2 /W [22 [600 700] 24 29 800] /DW 990 /W2 [22 [-930 123 456] 23 29 -950 350 500] /DW2 [777 -888] >>",
+            &stream("/UseCMap /Identity-V", "1 begincidchar <0002> 24 endcidchar"),
+        ],
+    );
+    let f = font_of(&doc, &dictionary(&doc)).1.unwrap();
+    let g: Vec<_> = f.decode(&[0, 1, 0, 2, 0, 3]).collect();
+    assert_eq!([g[0].width, g[1].width, g[2].width], [600., 800., 990.]);
+    assert_eq!(g[0].vertical.unwrap().v1x, 123.);
+    assert_eq!(g[1].vertical.unwrap().w1y, -950.);
+    assert_eq!(g[2].vertical.unwrap().v1y, 777.);
+}
+
+const SIMPLE: &str = "/Font << /F << /Subtype /Type1 /BaseFont /Courier >> >>";
+
+fn interpret(doc: &Doc) -> crate::Tape {
+    crate::interpret(doc, &doc.page(0).unwrap(), 100, 100, &gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK))
+        .unwrap()
+}
+
+#[test]
+fn spacing_rise_quotes_and_negative_size() {
+    let doc = document(
+        SIMPLE,
+        "/F 10 Tf BT 50 Tz 2 Ts 1 Tc 4 Tw 5 80 Td [(A ) 200 (A)] TJ \
+        4 -12 TD (A) Tj (A) ' 8 2 ( A) \" /F -10 Tf (A) Tj 0 0 0 0 0 0 Tm (A) Tj ET",
+        &[],
+    );
+    let tape = interpret(&doc);
+    let pos: Vec<_> = tape.orders.iter().map(|o| (o.ctm.e, o.ctm.f)).collect();
+    assert_eq!(pos, [(5., 18.), (13., 18.), (9., 30.), (9., 42.), (17., 54.), (21., 54.)]);
+    assert!(tape.orders[5].ctm.a < 0.);
+    assert!(Arc::ptr_eq(&tape.orders[0].path, &tape.orders[1].path));
+}
+
+#[test]
+fn vertical_adjustment_and_two_byte_space() {
+    let doc = document(
+        "/Font << /F << /Subtype /Type0 /Encoding /Identity-V /DescendantFonts [<< /DW 600 >>] >> >>",
+        "BT /F 10 Tf 50 Tz 40 Tw 1 Tc 10 80 Td [<00410020> -3000 <0041>] TJ ET",
+        &[],
+    );
+    let tape = interpret(&doc);
+    assert_eq!(tape.orders.len(), 2);
+    assert_eq!(tape.orders[0].ctm.e, 8.5);
+    assert!((tape.orders[1].ctm.f - 16.8).abs() < 1e-8);
+}
+
+#[test]
+fn missing_resource_and_invisible_type3() {
+    let doc = document(
+        "/Font << /F << /Subtype /Type3 /Encoding << /Differences [65 /a] >> /Widths [500] /FirstChar 65 /CharProcs << /a 5 0 R >> >> >>",
+        "BT /F 20 Tf 3 Tr (A) Tj 0 Tr (A) Tj /Absent 10 Tf (A) Tj ET",
+        &[&stream("", "500 0 d0 0 0 500 500 re f")],
+    );
+    let tape = interpret(&doc);
+    assert_eq!(tape.orders.len(), 1);
+    assert_eq!(tape.orders[0].ctm.e, 10.);
+}
+
+#[test]
+fn modes_and_deferred_clip() {
+    for mode in 0..8 {
+        let doc = document(
+            SIMPLE,
+            &format!("q BT /F 30 Tf {mode} Tr (A) Tj (B) Tj ET 0 0 100 100 re f Q 0 0 10 10 re f"),
+            &[],
+        );
+        let tape = interpret(&doc);
+        let n = [2, 2, 4, 0][mode & 3];
+        assert_eq!(tape.orders.len(), n + 2);
+        assert!(tape.orders[..n].iter().all(|o| o.clip.is_none()));
+        assert_eq!(tape.orders[n].clip, (mode >= 4).then_some(0));
+        assert!(tape.orders[n + 1].clip.is_none());
+        if mode >= 4 {
+            assert_eq!(tape.clips.len(), 1);
+            assert!(tape.clips[0].path.bounds().x1 > 18.);
+        }
+    }
+}
+
+#[test]
+fn knockout_overlapping_glyphs() {
+    for (tk, min) in [(true, 128), (false, 64)] {
+        let doc = document(
+            &format!("{SIMPLE} /ExtGState << /G << /TK {tk} /ca .5 >> >>"),
+            "/G gs BT /F 80 Tf 10 10 Td [(M) 600 (M)] TJ ET",
+            &[],
+        );
+        let px = crate::render(&doc, &doc.page(0).unwrap(), 100, 100, &crate::Options::default()).unwrap();
+        assert_eq!(px.into_iter().min(), Some(min));
+    }
+}
+
+/// De un texto translúcido mayor que la página solo se guarda lo que se ve de ella.
+#[test]
+fn huge_translucent_text() {
+    let doc = document(
+        &format!("{SIMPLE} /ExtGState << /G << /ca .5 >> >>"),
+        "/G gs BT /F 90000 Tf -20000 -20000 Td [(M) 600 (M)] TJ ET",
+        &[],
+    );
+    crate::render(&doc, &doc.page(0).unwrap(), 100, 100, &crate::Options::default()).unwrap();
+}
+
+#[test]
+fn type3_stencil_resources_and_cycle() {
+    for own in ["", "/Resources << /XObject << /X 8 0 R >> >>"] {
+        let doc = document(
+            "/Font << /F 5 0 R >> /XObject << /X 9 0 R >>",
+            "1 0 0 rg BT /F 10 Tf 5 10 Td (AB) Tj ET",
+            &[
+                &format!(
+                    "<< /Subtype /Type3 /FontMatrix [.01 0 0 .01 0 0] /Encoding << /Differences [65 /a /b] >> /CharProcs << /a 6 0 R /b 7 0 R >> {own} >>"
+                ),
+                &stream("", "100 0 d0 /X Do BT (A) Tj ET"),
+                &stream("", "100 0 0 0 100 100 d1 0 0 1 rg 0 0 100 100 re f"),
+                &stream("/Subtype /Form", "0 0 1 rg 0 0 100 100 re f"),
+                &stream("/Subtype /Form", "0 1 0 rg 0 0 100 100 re f"),
+            ],
+        );
+        let tape = interpret(&doc);
+        assert_eq!(tape.orders.len(), 2);
+        let expected = if own.is_empty() { [0., 1., 0., 1.] } else { [0., 0., 1., 1.] };
+        assert_eq!(tape.orders[0].paint.solid(), Some(expected));
+        assert_eq!(tape.orders[1].paint.solid(), Some([1., 0., 0., 1.]));
+        assert_eq!(tape.orders[1].ctm.e, 15.);
+    }
+}
+
+#[test]
+fn dense_lines_keep_color_position_and_advance() {
+    let line = "AX".repeat(36);
+    let content = format!("BT /F 2 Tf 0 90 Td ({line}) Tj 0 -20 Td 1 0 0 rg ({line}) Tj (A) Tj ET");
+    let tape = interpret(&document(SIMPLE, &content, &[]));
+    assert_eq!(tape.orders.len(), 3);
+    assert!((tape.orders[2].ctm.e - 86.4).abs() < 1e-9);
+    let px = tape.replay(100, 100, 1, &gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK)).unwrap();
+    assert!(px[8 * 300..10 * 300].iter().any(|&x| x < 255));
+    for y in 8..10 {
+        // La última A de la segunda línea empieza en x=86,4.
+        for x in 0..86 {
+            let i = (100 * y + x) * 3;
+            assert_eq!(px[i + 6000..i + 6003], [255, px[i + 1], px[i + 2]]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "medir con turno.py --medir"]
+fn many_glyphs() {
+    for (rows, columns, size, varied) in
+        [(20, 50, 1.5, false), (200, 500, 0.25, false), (200, 500, 0.1, false), (200, 500, 0.25, true)]
+    {
+        let mut line = "AhoMx".repeat(columns / 5).into_bytes();
+        let mut content = format!("BT /F {size} Tf 0 100 Td {} TL ", 100. / rows as f64);
+        for _ in 0..rows {
+            if varied {
+                line.rotate_left(1);
+            }
+            content.push_str(&format!("({}) ' ", std::str::from_utf8(&line).unwrap()));
+        }
+        content.push_str("ET");
+        let doc = document(SIMPLE, &content, &[]);
+        let page = doc.page(0).unwrap();
+        let start = std::time::Instant::now();
+        let tape =
+            crate::interpret(&doc, &page, 800, 800, &gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK)).unwrap();
+        let split = start.elapsed();
+        let px = tape.replay(800, 800, 1, &gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK)).unwrap();
+        let time = start.elapsed();
+        let ink: u64 = px.iter().step_by(3).map(|&v| u64::from(255 - v)).sum();
+        eprintln!(
+            "{} glifos de {} px (variación {varied}): {} órdenes, interpretación {split:?}, total {time:?}, tinta {ink}",
+            rows * columns,
+            size * 8.,
+            tape.orders.len()
+        );
+        assert!(ink > 0);
+    }
+}
+
+/// Las primeras letras ilegibles con trazo se dibujan y las demás se estiman: a la izquierda y a la derecha se escribe
+/// lo mismo, y tiene que haber una tinta parecida.
+#[test]
+fn many_tiny_strokes_keep_their_ink() {
+    let side = |x: i32| {
+        let line = |i: usize| format!("BT /F .5 Tf {x} {}.{} Td (abcXYZ01) Tj ET\n", i % 97, i % 7);
+        (0..MANY / 8).map(line).collect::<String>()
+    };
+    let doc = document(SIMPLE, &format!(".05 w 2 Tr\n{}{}", side(10), side(60)), &[]);
+    let options = crate::Options::default();
+    let px = crate::render(&doc, &doc.page(0).unwrap(), 200, 200, &options).unwrap();
+    let ink =
+        |x: usize| -> f64 { px.chunks(600).flat_map(|r| &r[3 * x..3 * (x + 100)]).map(|&v| 255. - v as f64).sum() };
+    let (drawn, estimated) = (ink(0), ink(100));
+    assert!(drawn > 1e5 && (estimated / drawn - 1.).abs() < 0.1, "{drawn} {estimated}");
+}
+
+/// Lo que cobra una página de texto con esa fuente y ese contenido.
+fn charged(doc: &Doc) -> u64 {
+    let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    crate::interpret(doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+    budget.used().1
+}
+
+#[test]
+fn letters_are_charged_once_per_page_whatever_is_cached() {
+    let page = |n: usize, line: &str| document(SIMPLE, &format!("/F 20 Tf BT {} ET", line.repeat(n)), &[]);
+    let (one, many) = (page(1, "(AB) Tj "), page(100, "(AB) Tj "));
+    let first = charged(&one);
+    assert_eq!(first, charged(&one));
+    // Repetirlas solo cuesta los operadores.
+    assert!(charged(&many) - first < 1000);
+    // Tampoco se vuelven a medir las ilegibles al cambiar el espaciado.
+    let tiny = |n| charged(&page(n, "/F 0.5 Tf 0 Tc (AB) Tj 1 Tc (AB) Tj "));
+    assert!(tiny(100) - tiny(1) < 5000);
+    // Y sin dibujarse también se pagan.
+    let flat = charged(&document(SIMPLE, "1 0 0 0 0 0 cm /F 20 Tf BT (AB) Tj ET", &[]));
+    assert!(flat > charged(&document(SIMPLE, "/F 20 Tf BT () Tj ET", &[])) + 1000);
+}
+
+#[test]
+fn a_font_read_again_is_the_same_font() {
+    let doc = document("/F << /Subtype /Type1 /BaseFont /Courier >>", "", &[]);
+    let (dict, budget) = (dictionary(&doc), gr_base::Budget::new(1 << 30, 1 << 30));
+    let mut fonts = Fonts::default();
+    let (a, _) = fonts.open(&doc, &dict, &budget).unwrap();
+    let paid = budget.used().1;
+    // Otra dirección, el mismo contenido: ni se abre ni se cobra.
+    let (b, _) = fonts.open(&doc, &Arc::new((*dict).clone()), &budget).unwrap();
+    assert_eq!((b, budget.used().1), (a, paid));
+    fonts.decide(a, 7, &budget).unwrap();
+    fonts.decide(b, 7, &budget).unwrap();
+    assert_eq!(budget.used().1, paid + 7);
+    // Si no caben todas, se vacía y se vuelve a pagar, con otro número.
+    fonts.size = MAX_USED;
+    let other = Arc::new(Dict::from_pairs(vec![(b"Subtype"[..].into(), Obj::name(b"Type3"))]));
+    let (c, _) = fonts.open(&doc, &other, &budget).unwrap();
+    let (d, _) = fonts.open(&doc, &dict, &budget).unwrap();
+    assert!(c > a && d > c && budget.used().1 > 2 * paid);
+}
+
+/// Una letra Type 3 que escribe con otra fuente no la vuelve a pagar en cada aparición.
+#[test]
+fn type3_letters_share_the_fonts_of_the_page() {
+    let page = |n: usize| {
+        document(
+            "/Font << /T 5 0 R >>",
+            &format!("BT /T 10 Tf 5 50 Td ({}) Tj ET", "a".repeat(n)),
+            &[
+                "<< /Subtype /Type3 /FontMatrix [.001 0 0 .001 0 0] /FirstChar 97 /Widths [600] /Encoding << /Differences [97 /a] >> \
+                 /CharProcs << /a 6 0 R >> /Resources << /Font << /H 7 0 R >> >> >>",
+                &stream("", "600 0 d0 BT /H 1000 Tf (x) Tj ET"),
+                "<< /Subtype /Type1 /BaseFont /Helvetica >>",
+            ],
+        )
+    };
+    let (one, many) = (charged(&page(1)), charged(&page(101)));
+    assert!(many < 2 * one, "{one} {many}");
+}
+
+/// El texto de una celda o de una máscara no mueve al que se está escribiendo.
+#[test]
+fn text_inside_tilings_and_masks_does_not_move_the_line() {
+    let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9";
+    let mask = "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
+    let font = "/Resources << /Font << /F << /Subtype /Type1 /BaseFont /Courier >> >> >>";
+    let last = |ops: &str, inner: &str| {
+        let doc = document(
+            &format!("{SIMPLE} /Pattern << /P 5 0 R >> /ExtGState << /G << /SMask << /S /Luminosity /G 6 0 R >> >> >>"),
+            &format!("BT /F 20 Tf 7 Tr 5 60 Td (A) Tj 0 Tr {ops} (B) Tj 0 g 0 -30 Td (C) Tj ET 0 0 100 100 re f"),
+            &[&stream(&format!("{cell} {font}"), inner), &stream(&format!("{mask} {font}"), inner)],
+        );
+        let tape = interpret(&doc);
+        // La C y el recorte de la A.
+        let c = &tape.orders[tape.orders.len() - 2];
+        (c.path.bounds().transform(&c.ctm), tape.clips.last().unwrap().path.bounds())
+    };
+    for ops in ["/Pattern cs /P scn", "/G gs"] {
+        let text = "1 g 0 0 9 9 re f BT /F 5 Tf 3 3 Td (x) Tj ET";
+        assert_eq!(last(ops, text), last(ops, "1 g 0 0 9 9 re f"), "{ops}");
+    }
+}
+
+/// Nombrar fuentes sin usarlas no obliga a abrirlas todas: las que se adelantan tienen tope por lo que cuestan.
+#[test]
+fn fonts_opened_ahead_are_bounded() {
+    let program = stream("", &" ".repeat(3 << 19));
+    let font = "<< /Subtype /TrueType /BaseFont /Q /FontDescriptor << /FontFile2 5 0 R >> >>";
+    let names = |k: &dyn Fn(usize) -> String| (0..60).map(k).collect::<String>();
+    let mut objects = vec![program.as_str()];
+    objects.extend([font; 60]);
+    let doc = document(
+        &format!("/Font << {} >>", names(&|i| format!("/F{i} {} 0 R ", i + 6))),
+        &format!("BT {} ET", names(&|i| format!("/F{i} 9 Tf "))),
+        &objects,
+    );
+    interpret(&doc);
+    let opened = (6..66).filter(|&num| {
+        let Obj::Dict(d) = doc.get(gr_doc::Ref { num, r#gen: 0 }).unwrap() else { panic!() };
+        lock(&FONTS).contains_key(&(Arc::as_ptr(&d) as usize))
+    });
+    let most = MOST_AHEAD.div_ceil(16 << 20) as usize + pool::threads();
+    let opened = opened.count();
+    assert!(opened <= most && (opened > 1 || pool::threads() == 1), "{opened} {most}");
+}

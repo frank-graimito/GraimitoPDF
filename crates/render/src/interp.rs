@@ -1,0 +1,738 @@
+//! Intérprete de flujos de contenido: lee operadores, mantiene el estado gráfico y escribe la cinta.
+use crate::specks::{self, Kind, SPECK};
+use crate::state::{Cap, GState, Join, MAX_DASH, blend_mode};
+use crate::tape::{Blend, Clip, Order, Shape, Tape};
+use gr_base::{Budget, Error, FillRule, Matrix, Path, Point, Result, pool};
+use gr_doc::{Dict, Doc, Lexer, Obj, Stream, Token, is_space};
+use gr_raster::StrokeStyle;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[path = "annot.rs"]
+mod annot;
+#[path = "epochs.rs"]
+mod epochs;
+#[path = "layers.rs"]
+mod layers;
+#[path = "marks.rs"]
+mod marks;
+#[path = "pieces.rs"]
+mod pieces;
+#[path = "text.rs"]
+mod text;
+pub(crate) use epochs::epochs_limit;
+pub(crate) use text::Tiny;
+
+/// Pila que gasta la interpretación en el hilo de quien llama, y en cada uno de los tramos que añade.
+const STACK: (usize, usize) = (512 << 10, 64 << 20);
+/// Lo que se deja libre al final de cada tramo: cabe el operador más hambriento.
+const STACK_SPARE: usize = 4 << 20;
+/// Operandos esperando operador. Ningún operador pide más de 33; una pila mayor es basura y se tira.
+const MAX_OPERANDS: usize = 4096;
+/// Lo que ocupa además un trazo de `n` tramos al dibujarlo: su contorno. A partir de unos miles ya no crece la cuenta:
+/// una sola orden no se puede repartir entre épocas, y los trazos finísimos ni siquiera tienen contorno.
+pub(crate) fn outline_size(n: usize) -> u64 {
+    512 * n.min(4096) as u64
+}
+
+/// Memoria de un operador de trazado: su orden y, de media, dos puntos.
+const SEGMENT: u64 = 40;
+
+pub(crate) struct Interp<'a> {
+    pub doc: &'a Doc,
+    pub budget: &'a Budget,
+    pub tape: Tape,
+    pub gs: GState,
+    /// CTM de la página, para pintar anotaciones en el espacio de usuario original.
+    pub(crate) base: Matrix,
+    pub(crate) layers: layers::State,
+    text: text::Text,
+    type3: text::CharProc<'a>,
+    /// Lotes hechos con un estado gráfico que no era el suyo.
+    missed: usize,
+    stack: Vec<GState>,
+    /// Parte de lo cobrado a `budget` que no se libera al soltar la cinta.
+    pub(crate) kept: u64,
+    /// La página a medio dibujar, desde que la cinta se vacía por primera vez.
+    canvas: Option<crate::tape::Canvas>,
+    /// Tamaño de la página y escala pedida: sin ellos (una cinta suelta) no hay épocas.
+    pub(crate) target: Option<(usize, usize, Option<usize>)>,
+    /// `Q` no baja de aquí: un formulario no puede deshacer los `q` de quien lo invoca.
+    floor: usize,
+    /// Trazado en construcción, en espacio de usuario, y los operadores que lo han hecho crecer.
+    path: Path,
+    grown: u64,
+    /// Los puntos de la figura diminuta que se está mirando: se reutiliza.
+    dots: Vec<Point>,
+    start: Point,
+    cur: Option<Point>,
+    /// `W` o `W*` pendiente: se aplica al pintar (o descartar) el trazado.
+    clip: Option<FillRule>,
+    /// Objetos cuyo contenido se está ejecutando: quien se invoca a sí mismo se omite.
+    pub(crate) running: HashSet<u32>,
+    /// Dónde empieza la pila en uso y cuánto se puede gastar de ella.
+    stack_at: (usize, usize),
+    /// Espacios de color ya construidos (color.rs).
+    pub(crate) colors: crate::color::Colors,
+    /// Patrones de sombreado y página visible (shading.rs).
+    pub(crate) shadings: crate::shading::Shadings,
+    /// Imágenes descomprimidas (image.rs).
+    pub(crate) images: crate::image::Images,
+    /// Transparencia y patrones (group.rs).
+    pub(crate) fx: crate::group::Fx,
+    /// Mientras se mira si un formulario se puede guardar (repeat.rs) y nada lo impide: si los recursos son suyos.
+    pub(crate) pure: Option<bool>,
+    /// Lo más que se ha llegado a tener cobrado desde que se mira.
+    pub(crate) peak: u64,
+}
+
+/// Últimos `N` operandos como números finitos.
+pub(crate) fn nums<const N: usize>(ops: &[Obj]) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    for (o, v) in out.iter_mut().zip(ops.get(ops.len().checked_sub(N)?..)?) {
+        *o = v.as_f64().filter(|v| v.is_finite())?;
+    }
+    Some(out)
+}
+
+/// Dirección aproximada de la cima de la pila.
+#[inline(never)]
+fn here() -> usize {
+    let mark = 0u8;
+    std::hint::black_box(&raw const mark) as usize
+}
+
+fn matrix(v: [f64; 6]) -> Matrix {
+    Matrix::new(v[0], v[1], v[2], v[3], v[4], v[5])
+}
+
+fn pt(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+impl<'a> Interp<'a> {
+    pub fn new(doc: &'a Doc, budget: &'a Budget, base: Matrix) -> Self {
+        Interp {
+            doc,
+            budget,
+            tape: Tape::default(),
+            gs: GState::new(base),
+            base,
+            layers: layers::State::default(),
+            text: text::Text::default(),
+            type3: text::CharProc::default(),
+            missed: 0,
+            stack: Vec::new(),
+            kept: 0,
+            canvas: None,
+            target: None,
+            floor: 0,
+            path: Path::new(),
+            grown: 0,
+            dots: Vec::new(),
+            start: Point::default(),
+            cur: None,
+            clip: None,
+            running: HashSet::new(),
+            stack_at: (here(), STACK.0),
+            colors: Default::default(),
+            shadings: Default::default(),
+            images: Default::default(),
+            fx: Default::default(),
+            pure: None,
+            peak: 0,
+        }
+    }
+
+    /// Ejecuta /Contents: un flujo o una lista, que vale por la concatenación de todos con un blanco en medio.
+    pub fn page(&mut self, contents: &Obj, res: &'a Dict) -> Result<()> {
+        self.type3.page = Some(res);
+        let list = match self.doc.resolve(contents)? {
+            Obj::Array(a) => a.to_vec(),
+            o => vec![o],
+        };
+        let mut rd = epochs::Reader::default();
+        for group in list.chunks(epochs::TOGETHER) {
+            let mut streams = Vec::new();
+            for item in group {
+                if let Obj::Stream(s) = self.doc.resolve(item)? {
+                    streams.push(s);
+                }
+            }
+            // Si son varios, los pequeños se inflan a la vez, y así se sabe antes de empezar qué fuentes van a pedir entre todos.
+            let doc = self.doc;
+            let ready =
+                pool::map(streams.len(), |i| if streams.len() > 1 { epochs::small(doc, &streams[i]) } else { None });
+            self.open_fonts(&ready.iter().flatten().map(|d| &*d.data).collect::<Vec<_>>(), res);
+            for (s, data) in streams.iter().zip(ready) {
+                self.stream(s, data, res, &mut rd)?;
+            }
+        }
+        self.finish_reading(&mut rd, res)
+    }
+
+    /// Interpreta `content` hasta donde se pueda y devuelve cuántos bytes ha consumido. Si no es lo `last`
+    /// que hay, se para tras el último operador que esté entero: lo que sigue puede estar cortado.
+    fn run(&mut self, content: &[u8], res: &Dict, ops: &mut Vec<Obj>, last: bool) -> Result<usize> {
+        let mut lx = Lexer::new(content, 0);
+        let (mut safe, mut kept) = (0, ops.len());
+        loop {
+            let from = lx.pos;
+            let token = lx.token();
+            // Un token pegado al final puede seguir en el trozo que viene; los blancos, no.
+            if !last && lx.pos == content.len() {
+                if matches!(token, Token::Eof) && content[from..].iter().all(|&c| is_space(c)) {
+                    return Ok(content.len());
+                }
+                ops.truncate(kept);
+                return Ok(safe);
+            }
+            match token {
+                Token::Eof => return Ok(content.len()),
+                Token::Keyword(b"true") => ops.push(Obj::Bool(true)),
+                Token::Keyword(b"false") => ops.push(Obj::Bool(false)),
+                Token::Keyword(b"null") => ops.push(Obj::Null),
+                Token::Keyword(op) => {
+                    self.budget.work(1)?;
+                    if op == b"BI" {
+                        self.pure = None;
+                        if !self.inline_image(&mut lx, res, last)? {
+                            ops.truncate(kept);
+                            return Ok(safe);
+                        }
+                    } else {
+                        self.op(op, ops, res)?;
+                    }
+                    ops.clear();
+                    (safe, kept) = (lx.pos, 0);
+                    if self.epoch_full() {
+                        self.cut()?;
+                    }
+                }
+                first => {
+                    match lx.object_from(first, false) {
+                        Ok(o) => ops.push(o),
+                        Err(Error::Syntax(_)) => {} // cierre suelto: se ignora
+                        Err(e) => return Err(e),
+                    }
+                    if !last && lx.pos == content.len() {
+                        ops.truncate(kept);
+                        return Ok(safe);
+                    }
+                    if ops.len() > MAX_OPERANDS {
+                        ops.clear();
+                        (safe, kept) = (lx.pos, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn op(&mut self, op: &[u8], ops: &[Obj], res: &Dict) -> Result<()> {
+        if self.fx.uncolored && crate::tile::sets_color(op) {
+            return Ok(()); // celda de un mosaico sin color propio
+        }
+        if self.type3.active && self.char_op(op, ops) {
+            return Ok(());
+        }
+        if let Some(own) = self.pure
+            && !crate::repeat::pure(op, ops, res, own)
+        {
+            self.pure = None;
+        }
+        match op {
+            // Construcción del trazado.
+            b"m" => {
+                if let Some([x, y]) = nums(ops) {
+                    self.grow()?;
+                    self.path.move_to(pt(x, y));
+                    (self.start, self.cur) = (pt(x, y), Some(pt(x, y)));
+                }
+            }
+            b"l" => {
+                if let (Some([x, y]), Some(_)) = (nums(ops), self.cur) {
+                    self.grow()?;
+                    self.path.line_to(pt(x, y));
+                    self.cur = Some(pt(x, y));
+                }
+            }
+            b"c" | b"v" | b"y" => {
+                let Some(p0) = self.cur else { return Ok(()) };
+                let c = match op {
+                    b"c" => nums(ops),
+                    b"v" => nums(ops).map(|[b, c, d, e]: [f64; 4]| [p0.x, p0.y, b, c, d, e]),
+                    _ => nums(ops).map(|[a, b, d, e]: [f64; 4]| [a, b, d, e, d, e]),
+                };
+                if let Some([a, b, c, d, e, f]) = c {
+                    self.grow()?;
+                    self.path.curve_to(pt(a, b), pt(c, d), pt(e, f));
+                    self.cur = Some(pt(e, f));
+                }
+            }
+            b"h" => {
+                if self.cur.is_some() {
+                    self.grow()?;
+                    self.path.close();
+                    self.cur = Some(self.start);
+                }
+            }
+            b"re" => {
+                if let Some([x, y, w, h]) = nums(ops) {
+                    self.grow()?;
+                    self.path.rect(x, y, w, h);
+                    (self.start, self.cur) = (pt(x, y), Some(pt(x, y)));
+                }
+            }
+            // Pintado.
+            b"S" => self.paint(None, true, false)?,
+            b"s" => self.paint(None, true, true)?,
+            b"f" | b"F" => self.paint(Some(FillRule::NonZero), false, false)?,
+            b"f*" => self.paint(Some(FillRule::EvenOdd), false, false)?,
+            b"B" => self.paint(Some(FillRule::NonZero), true, false)?,
+            b"B*" => self.paint(Some(FillRule::EvenOdd), true, false)?,
+            b"b" => self.paint(Some(FillRule::NonZero), true, true)?,
+            b"b*" => self.paint(Some(FillRule::EvenOdd), true, true)?,
+            b"n" => self.paint(None, false, false)?,
+            b"W" => self.clip = Some(FillRule::NonZero),
+            b"W*" => self.clip = Some(FillRule::EvenOdd),
+            // Estado.
+            b"q" => {
+                self.keep(size_of::<GState>() as u64)?;
+                self.stack.push(self.gs.clone());
+            }
+            b"Q" => {
+                if self.stack.len() > self.floor
+                    && let Some(gs) = self.stack.pop()
+                {
+                    self.gs = gs;
+                    self.unkeep(size_of::<GState>() as u64);
+                }
+            }
+            b"cm" => {
+                if let Some(m) = nums(ops) {
+                    let ctm = matrix(m).then(&self.gs.ctm);
+                    // Una matriz que desborda deja la anterior: nada de infinitos en la CTM.
+                    if [ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f].iter().all(|v| v.is_finite()) {
+                        self.gs.ctm = ctm;
+                    }
+                }
+            }
+            b"w" => self.gs.line_width = nums(ops).map_or(self.gs.line_width, |[w]| w.max(0.0)),
+            b"J" => self.gs.cap = nums(ops).map_or(self.gs.cap, |[v]| cap(v)),
+            b"j" => self.gs.join = nums(ops).map_or(self.gs.join, |[v]| join(v)),
+            b"M" => self.gs.miter = nums(ops).map_or(self.gs.miter, |[v]| v),
+            b"d" => {
+                if let [.., Obj::Array(a), phase] = ops {
+                    self.dash(a, phase)?;
+                }
+            }
+            b"i" => self.gs.flatness = nums(ops).map_or(self.gs.flatness, |[v]| v),
+            b"ri" => {
+                if let Some(Obj::Name(n)) = ops.last() {
+                    self.gs.intent = n.clone();
+                }
+            }
+            b"gs" => {
+                if let Some(Obj::Dict(d)) = self.resource(res, b"ExtGState", ops)? {
+                    self.ext_gstate(&d)?;
+                    self.pure = self.pure.filter(|_| self.gs.smask.is_none());
+                }
+            }
+            // Color.
+            b"g" | b"rg" | b"k" | b"G" | b"RG" | b"K" | b"cs" | b"CS" => self.color_op(op, ops, res)?,
+            b"sc" | b"scn" | b"SC" | b"SCN" => {
+                // Un nombre al final (`/P1 scn`) elige un patrón de /Pattern: mosaico (tile.rs) o sombreado.
+                if !self.pattern(op, ops, res)? && !self.shading_pattern(op, ops, res)? {
+                    self.color_op(op, ops, res)?;
+                }
+            }
+            // Objetos externos.
+            b"Do" => {
+                if let Some(Obj::Stream(s)) = self.resource(res, b"XObject", ops)? {
+                    let visible = self.xobject_visible(&s.dict);
+                    match s.dict.name(b"Subtype") {
+                        Some(b"Form") if visible => {
+                            let saved = self.layers_marked_save();
+                            let r =
+                                if self.type3.active || !self.nested(&s, res)? { self.form(&s, res) } else { Ok(()) };
+                            self.layers_marked_restore(saved);
+                            r?;
+                        }
+                        Some(b"Image") if visible => self.image_op(&s, res)?,
+                        _ => {}
+                    }
+                }
+            }
+            b"BMC" => self.marked_begin(ops, res, false),
+            b"BDC" => self.marked_begin(ops, res, true),
+            b"EMC" => self.marked_end(),
+            b"BT" | b"ET" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" => {
+                let mode = self.gs.text.mode;
+                if self.layers_hidden() {
+                    self.gs.text.mode = if mode >= 4 { 7 } else { 3 };
+                }
+                if matches!(op, b"Tj" | b"TJ" | b"'" | b"\"") && self.gs.text.mode != 3 {
+                    self.ready()?;
+                }
+                let r = self.text_op(op, ops, res);
+                self.gs.text.mode = mode;
+                r?
+            }
+            b"Tc" => self.gs.text.char_space = nums(ops).map_or(self.gs.text.char_space, |[v]| v),
+            b"Tw" => self.gs.text.word_space = nums(ops).map_or(self.gs.text.word_space, |[v]| v),
+            b"Tz" => self.gs.text.scale = nums(ops).map_or(self.gs.text.scale, |[v]| v / 100.0),
+            b"TL" => self.gs.text.leading = nums(ops).map_or(self.gs.text.leading, |[v]| v),
+            b"Tr" => self.gs.text.mode = nums(ops).map_or(self.gs.text.mode, |[v]| v.clamp(0.0, 7.0) as u8),
+            b"Ts" => self.gs.text.rise = nums(ops).map_or(self.gs.text.rise, |[v]| v),
+            b"Tf" => {
+                if let ([.., name @ Obj::Name(_), _], Some([size])) = (ops, nums(ops)) {
+                    self.gs.text.font =
+                        self.resource(res, b"Font", std::slice::from_ref(name)).ok().flatten().unwrap_or_default();
+                    self.gs.text.size = size;
+                }
+            }
+            b"sh" => self.shade_op(ops, res)?,
+            // Lo demás (contenido marcado, BX/EX, operadores desconocidos) no dibuja nada.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn type3_active(&self) -> bool {
+        self.type3.active
+    }
+
+    /// Memoria que no es de la cinta: sigue ocupada al empezar otra época.
+    pub(crate) fn keep(&mut self, bytes: u64) -> Result<()> {
+        self.budget.take(bytes)?;
+        self.kept += bytes;
+        self.peak = self.peak.max(self.budget.used().0);
+        Ok(())
+    }
+
+    fn unkeep(&mut self, bytes: u64) {
+        self.peak = self.peak.max(self.budget.used().0);
+        self.budget.give(bytes);
+        self.kept -= bytes;
+    }
+
+    /// Cobra la memoria de un tramo más de trazado.
+    fn grow(&mut self) -> Result<()> {
+        self.grown += 1;
+        self.keep(SEGMENT)
+    }
+
+    /// Formularios antiguos con recursos parciales: solo si falta toda
+    /// la categoría se consulta el diccionario de la página.
+    pub(crate) fn resource_category<'r>(&'r self, res: &'r Dict, category: &[u8]) -> &'r Dict {
+        if res.get(category).is_none() { self.type3.page.unwrap_or(res) } else { res }
+    }
+
+    /// Entrada de `res[category]` nombrada por el último operando, resuelta.
+    pub(crate) fn resource(&self, res: &Dict, category: &[u8], ops: &[Obj]) -> Result<Option<Obj>> {
+        let Some(Obj::Name(name)) = ops.last() else { return Ok(None) };
+        let Obj::Dict(c) = self.doc.at(self.resource_category(res, category), category)? else { return Ok(None) };
+        Ok(Some(self.doc.at(&c, name)?).filter(|o| !o.is_null()))
+    }
+
+    fn dash(&mut self, array: &[Obj], phase: &Obj) -> Result<()> {
+        let v: Vec<f64> = array.iter().filter_map(Obj::as_f64).collect();
+        // Un patrón con negativos, no finitos o todo ceros no es un patrón: línea continua.
+        let ok = v.len() == array.len() && v.iter().all(|d| d.is_finite() && *d >= 0.0) && v.iter().any(|d| *d > 0.0);
+        self.gs.dash = if ok { v.into() } else { Arc::new([]) };
+        self.gs.dash_phase = phase.as_f64().filter(|p| p.is_finite()).unwrap_or(0.0);
+        // La comparten todos los trazos que la usen; una corta cabe de sobra en lo que ya cobra cada uno.
+        let long = if array.len() > MAX_DASH { size_of_val(&self.gs.dash[..]) } else { 0 };
+        // Vive en el estado y en la pila de `q`, no en la cinta: cortar la época no la suelta.
+        self.keep(long as u64)
+    }
+
+    /// Pinta el trazado (relleno, trazo o ambos), aplica el recorte pendiente y lo vacía.
+    fn paint(&mut self, fill: Option<FillRule>, stroke: bool, close: bool) -> Result<()> {
+        if close && self.cur.is_some() {
+            self.path.close();
+        }
+        let ops = std::mem::take(&mut self.grown);
+        self.kept -= SEGMENT * ops; // el trazado pasa a ser de la cinta
+        let path = Arc::new(std::mem::take(&mut self.path));
+        (self.cur, self.start) = (None, Point::default());
+        let clip = self.clip.take();
+        if path.is_empty() {
+            return Ok(());
+        }
+        if self.layers_hidden() {
+            if let Some(rule) = clip {
+                self.push_clip(path, rule)?;
+            }
+            return Ok(());
+        }
+        if fill.is_some() != stroke && clip.is_none() && self.speck(&path, ops, fill)? {
+            return Ok(());
+        }
+        let group = self.stroke_group(fill.is_some() && stroke)?;
+        let fill = match fill {
+            Some(rule) if self.tile_fill(&path, rule)? => None, // mosaico de pocas casillas: ya pintado
+            fill => fill,
+        };
+        let gs = &self.gs;
+        let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
+        if let Some(rule) = fill {
+            self.budget.take(size_of::<Order>() as u64)?;
+            self.tape.orders.push(Order {
+                path: path.clone(),
+                shape: Shape::Fill(rule),
+                ctm: gs.ctm,
+                paint: gs.fill.paint.clone(),
+                blend: blend(gs.alpha_fill),
+                clip: gs.clip,
+            });
+        }
+        if stroke {
+            let style = StrokeStyle {
+                width: gs.line_width,
+                cap: gs.cap,
+                join: gs.join,
+                miter: gs.miter,
+                dash: gs.dash.clone(),
+                phase: gs.dash_phase,
+            };
+            let outline = if gs.dash.is_empty() { outline_size(path.len()) } else { 512 * path.len() as u64 };
+            let wide = gr_raster::wide_outline(&path, &style, &gs.ctm);
+            self.budget.take(size_of::<Order>() as u64 + outline + wide)?;
+            let order = Order {
+                path: path.clone(),
+                ctm: gs.ctm,
+                paint: gs.stroke.paint.clone(),
+                blend: blend(gs.alpha_stroke),
+                clip: gs.clip,
+                shape: Shape::Stroke(style.clone()),
+            };
+            if !self.tile_stroke(&path, &style)? {
+                self.tape.orders.push(order);
+            }
+        }
+        self.end_group(group);
+        if let Some(rule) = clip {
+            self.push_clip(path, rule)?;
+        }
+        Ok(())
+    }
+
+    /// El color de `ink` si con él las figuras diminutas pueden ir por lotes: opaco y Normal, y a escala 1, que es
+    /// en la que se mide su tamaño.
+    fn speck_ink(&self, ink: &crate::Ink, alpha: f32) -> Option<gr_base::Rgba> {
+        let ok = self.tape.direct
+            && self.target.is_some_and(|t| t.2.is_none_or(|k| k == 1))
+            && !self.fx.knockout
+            && alpha >= 1.0
+            && self.gs.blend == gr_comp::Mode::Normal
+            && self.gs.smask.is_none();
+        ink.paint.solid().filter(|c| ok && c[3] >= 1.0)
+    }
+
+    /// Si es una figura opaca que no llega al píxel, la añade al lote que esté abierto (specks.rs).
+    fn speck(&mut self, path: &Path, ops: u64, fill: Option<FillRule>) -> Result<bool> {
+        let gs = &self.gs;
+        let (kind, ink, alpha) = match fill {
+            Some(rule) => (Kind::Fill(rule), &gs.fill, gs.alpha_fill),
+            None => (Kind::Line { width: gs.line_width, cap: gs.cap }, &gs.stroke, gs.alpha_stroke),
+        };
+        let b = path.bounds();
+        if !specks::fits(kind, &gs.ctm, b.x1 - b.x0, b.y1 - b.y0) || (fill.is_none() && !gs.dash.is_empty()) {
+            return Ok(false);
+        }
+        let Some(ink) = self.speck_ink(ink, alpha) else { return Ok(false) };
+        // Antes de pedir el lote: uno nuevo que se quede vacío se cobraría, y si hace falta uno nuevo depende del reparto.
+        self.dots.clear();
+        let ok = match fill {
+            Some(_) => specks::outline(path, &mut self.dots),
+            None => specks::segment(path).map(|pts| self.dots.extend(pts)).is_some(),
+        };
+        if ok {
+            let specks = self.tape.specks(kind, gs.ctm, gs.clip, None, self.budget)?;
+            specks.pts.extend_from_slice(&self.dots);
+            specks.finish(ink);
+            self.budget.take(self.dots.len() as u64 * SPECK.0 + SPECK.1)?;
+            self.budget.give(SEGMENT * ops); // el trazado no llega a la cinta
+        }
+        Ok(ok)
+    }
+
+    pub(crate) fn push_clip(&mut self, path: Arc<Path>, rule: FillRule) -> Result<()> {
+        self.budget.take(size_of::<Clip>() as u64)?;
+        let id = u32::try_from(self.tape.clips.len()).map_err(|_| Error::Limit("recortes"))?;
+        self.tape.clips.push(Clip { path, rule, ctm: self.gs.ctm, parent: self.gs.clip });
+        self.gs.clip = Some(id);
+        Ok(())
+    }
+
+    /// Parámetros de un diccionario /ExtGState (tabla 58).
+    fn ext_gstate(&mut self, d: &Dict) -> Result<()> {
+        for (key, value) in d.iter() {
+            let v = self.doc.resolve(value)?;
+            let (num, flag) = (v.as_f64().filter(|n| n.is_finite()), v.as_bool());
+            let gs = &mut self.gs;
+            match key {
+                b"LW" => gs.line_width = num.map_or(gs.line_width, |w| w.max(0.0)),
+                b"LC" => gs.cap = num.map_or(gs.cap, cap),
+                b"LJ" => gs.join = num.map_or(gs.join, join),
+                b"ML" => gs.miter = num.unwrap_or(gs.miter),
+                b"D" => {
+                    if let Some([Obj::Array(a), phase]) = v.as_array() {
+                        self.dash(a, phase)?;
+                    }
+                }
+                b"RI" => gs.intent = v.as_name().map_or(gs.intent.clone(), Into::into),
+                b"OP" => {
+                    gs.overprint_stroke = flag.unwrap_or(gs.overprint_stroke);
+                    // Sin `op`, `OP` vale para los dos.
+                    if d.get(b"op").is_none() {
+                        gs.overprint_fill = gs.overprint_stroke;
+                    }
+                }
+                b"op" => gs.overprint_fill = flag.unwrap_or(gs.overprint_fill),
+                b"OPM" => gs.overprint_mode = num.map_or(gs.overprint_mode, |n| n.clamp(0.0, 1.0) as u8),
+                b"Font" => {
+                    if let Some([font, size]) = v.as_array() {
+                        gs.text.font = self.doc.resolve(font).unwrap_or_default();
+                        self.gs.text.size = size.as_f64().unwrap_or(0.0);
+                    }
+                }
+                // Las variantes «2» mandan sobre las viejas (y `d.iter()` las entrega después).
+                b"BG" | b"BG2" => gs.black_generation = v,
+                b"UCR" | b"UCR2" => gs.undercolor_removal = v,
+                b"TR" | b"TR2" => gs.transfer = v,
+                b"HT" => gs.halftone = v,
+                b"FL" => gs.flatness = num.unwrap_or(gs.flatness),
+                b"SM" => gs.smoothness = num.unwrap_or(gs.smoothness),
+                b"SA" => gs.stroke_adjust = flag.unwrap_or(gs.stroke_adjust),
+                b"BM" => {
+                    // Un nombre, o una lista de la que vale el primero que se conozca.
+                    let names = v.as_array().unwrap_or(std::slice::from_ref(&v));
+                    gs.blend = names.iter().filter_map(Obj::as_name).find_map(blend_mode).unwrap_or_default();
+                }
+                b"SMask" => self.gs.smask = self.soft_mask(&v)?,
+                b"CA" => gs.alpha_stroke = num.map_or(gs.alpha_stroke, |a| a.clamp(0.0, 1.0) as f32),
+                b"ca" => gs.alpha_fill = num.map_or(gs.alpha_fill, |a| a.clamp(0.0, 1.0) as f32),
+                b"AIS" => gs.alpha_is_shape = flag.unwrap_or(gs.alpha_is_shape),
+                b"TK" => gs.text_knockout = flag.unwrap_or(gs.text_knockout),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `Do` de un formulario: su contenido con /Matrix delante de la CTM, recortado a /BBox y con sus
+    /// /Resources (o, si no trae, los de quien lo invoca). Público dentro del crate: las anotaciones y los
+    /// patrones entran por aquí.
+    pub(crate) fn form(&mut self, s: &Arc<Stream>, res: &Dict) -> Result<()> {
+        self.form_on(s, res, None)
+    }
+
+    /// Como `form`; con `place`, esa es la CTM de su contenido, sin contar /Matrix.
+    pub(crate) fn form_on(&mut self, s: &Arc<Stream>, res: &Dict, place: Option<Matrix>) -> Result<()> {
+        if !self.running.insert(s.id.num) {
+            return Ok(()); // se contiene a sí mismo: se omite
+        }
+        let r = self.deeper(|it| it.form_body(s, res, place));
+        self.running.remove(&s.id.num);
+        r
+    }
+
+    /// Ejecuta `f` con pila de sobra: cuando la de este hilo va llena, en otro, que se espera. Así la
+    /// anidación la limita la memoria de la página y no un número.
+    fn deeper(&mut self, f: impl FnOnce(&mut Self) -> Result<()> + Send) -> Result<()> {
+        if self.stack_at.0.abs_diff(here()) < self.stack_at.1 {
+            return f(self);
+        }
+        self.keep(STACK.1 as u64)?; // no es de la cinta: si dentro se corta la época, sigue ocupada
+        let outer = self.stack_at;
+        let r = std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK.1).spawn_scoped(scope, || {
+                self.stack_at = (here(), STACK.1 - STACK_SPARE);
+                f(self)
+            });
+            thread.map_err(|_| Error::Limit("pila"))?.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        });
+        self.stack_at = outer;
+        self.unkeep(STACK.1 as u64);
+        r
+    }
+
+    fn form_body(&mut self, s: &Arc<Stream>, res: &Dict, place: Option<Matrix>) -> Result<()> {
+        self.budget.work(16)?;
+        let head = self.head(s)?;
+        let res = head.res.as_dict().unwrap_or(res);
+        // Estado y trazado de quien invoca, a salvo de lo que haga el formulario.
+        // El estado va en la pila, donde `cut` encuentra los recortes que siguen en uso.
+        self.keep(size_of::<GState>() as u64)?;
+        self.stack.push(self.gs.clone());
+        let saved = (
+            std::mem::take(&mut self.path),
+            std::mem::take(&mut self.grown),
+            self.start,
+            self.cur.take(),
+            self.clip.take(),
+        );
+        let floor = std::mem::replace(&mut self.floor, self.stack.len());
+        match (place, &head.matrix) {
+            (Some(m), _) => self.gs.ctm = m,
+            (None, Some(m)) => self.gs.ctm = m.then(&self.gs.ctm),
+            _ => {}
+        }
+        self.gs.home = self.gs.ctm;
+        let r = self.form_run(s, &head, res);
+        self.pure = None;
+        self.unkeep(((self.stack.len() + 1 - self.floor) * size_of::<GState>()) as u64);
+        self.stack.truncate(self.floor);
+        if let Some(gs) = self.stack.pop() {
+            self.gs = gs;
+        }
+        self.floor = floor;
+        self.unkeep(SEGMENT * self.grown);
+        (self.path, self.grown, self.start, self.cur, self.clip) = saved;
+        r
+    }
+
+    /// El contenido de un formulario, con el estado ya puesto: lo que dejó otra vez que heredó lo mismo o, si no se
+    /// sabe, ejecutado.
+    fn form_run(&mut self, s: &Arc<Stream>, head: &crate::group::Head, res: &Dict) -> Result<()> {
+        let start = match self.seed(head, res)? {
+            Some(seed) if self.recall(s, &seed)? => return Ok(()),
+            Some(seed) => Some(self.watch(seed, head.res.as_dict().is_some())),
+            None => None,
+        };
+        let g = self.form_group(&s.dict)?;
+        let r = self.clip_to(head).and_then(|()| {
+            let r = match &head.content {
+                Some(c) => self.run(c, res, &mut Vec::new(), true).map(|_| ()),
+                None => {
+                    let mut rd = epochs::Reader::default();
+                    self.stream(s, None, res, &mut rd).and_then(|()| self.finish_reading(&mut rd, res))
+                }
+            };
+            self.end_group(g);
+            r
+        });
+        if let (Ok(()), Some(start)) = (&r, start) {
+            self.store(s, start);
+        }
+        r
+    }
+}
+
+fn cap(v: f64) -> Cap {
+    match v as i64 {
+        1 => Cap::Round,
+        2 => Cap::Square,
+        _ => Cap::Butt,
+    }
+}
+
+fn join(v: f64) -> Join {
+    match v as i64 {
+        1 => Join::Round,
+        2 => Join::Bevel,
+        _ => Join::Miter,
+    }
+}

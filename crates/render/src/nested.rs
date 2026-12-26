@@ -1,0 +1,402 @@
+//! Formularios que se repiten dentro de otros que se repiten: 11 pisos con cinco `Do` cada uno son 48
+//! millones de hojas, y se escriben con 55 `Do`.
+//!
+//! Al llegar a un `Do` se cuenta, sin dibujar nada, a cuántas invocaciones llevaría (`Plan`). Si expandirlo
+//! cuesta mucho más que lo que está escrito, cada formulario que se usa más de una vez se dibuja aparte, una
+//! vez por tamaño (en potencias de dos) y estado heredado, y cada uso es una orden más de la cinta con esa
+//! textura como pintura. Lo que se necesita de dentro se dibuja antes, así que no se expande nunca.
+//!
+//! Solo se hace si da lo mismo que ejecutarlo:
+//! - Un grupo cuyo resultado no depende del fondo (aislado, o sin más modos que Normal) y sin knockout es una
+//!   capa, que se funde como dice el estado del `Do`.
+//! - Un formulario sin /Group no es un grupo: cada orden suya se funde por su cuenta con lo de debajo. Con
+//!   modo Normal y sin máscara eso es asociativo y vuelve a ser una capa; si no, es una capa por orden.
+//!
+//! En cualquier otro caso, y si haría falta ampliar la textura, se ejecuta orden a orden.
+use crate::interp::Interp;
+use crate::state::{GState, MAX_DASH};
+use crate::tape::{Blend, Mark, Order, Shape, Tape};
+use crate::texture::{Placed, Texture, exact_side, side};
+use crate::tile::texture_work;
+use gr_base::{Error, FillRule, Matrix, Path, Point, Rect, Result};
+use gr_comp::Mode;
+use gr_doc::{Dict, Lexer, Obj, Stream, Token};
+use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
+
+/// Contenido de un formulario que se lee solo para contar sus `Do`. Uno mayor se da por hoja.
+const MAX_SCAN: usize = 1 << 20;
+/// Expandir tiene que costar estas veces lo escrito, y pasar de tantas invocaciones; con modos de fusión que
+/// no son lineales basta con menos, porque ahí la resolución a la que se funde cambia el color.
+const TIMES: u64 = 8;
+const MANY: (u64, u64) = (50_000, 256);
+/// Muestras por píxel y eje a las que se funde un grupo: dentro de otra textura, un píxel ya es una muestra.
+/// Los modos no lineales no convergen al afinar, así que hay que elegir una; es la de ARCHITECTURE.md.
+const DENSITY: usize = 4;
+const MAX_SIDE: f64 = 4096.0;
+/// Muestras por eje con las que se integra cada una de la textura de un formulario que no invoca a otros: su
+/// sombreado puede oscilar varias veces dentro de una. Con 8 no cambia nada. Y cuántas en total: 32 MB.
+const FINE: usize = 4;
+const MAX_FINE: usize = 1 << 22;
+/// Capas de un formulario sin /Group, y estados heredados distintos que se recuerdan de cada uno.
+const MAX_LAYERS: usize = 8;
+const MAX_STATES: usize = 16;
+
+/// Cuántas veces se acaba usando cada formulario, por número de objeto, si pasan de una. Vacío: se ejecuta.
+pub(crate) type Plan = HashMap<u32, u64>;
+
+/// Formulario, recursos de quien lo invoca (si no trae) lados y si se funde en una sola capa.
+type Key = (u32, usize, usize, usize, bool);
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    calls: HashMap<u32, Arc<Calls>>,
+    plans: HashMap<u32, Arc<Plan>>,
+    /// Por estado heredado; `None` si hay que ejecutarlo.
+    drawn: HashMap<Key, Vec<State>>,
+}
+
+type State = (GState, Option<Arc<Drawn>>);
+
+/// Lo que invoca un formulario.
+struct Calls {
+    forms: Vec<(Arc<Stream>, u64)>,
+    /// Tiene a mano algún modo de fusión distinto de Normal.
+    blends: bool,
+}
+
+/// Un formulario dibujado: sus capas, de abajo arriba. Las de un formulario sin grupo traen su fusión.
+struct Drawn {
+    layers: Vec<(Arc<Texture>, Option<Blend>)>,
+    /// Espacio del formulario → muestras de la textura.
+    grid: Matrix,
+}
+
+/// Lo que un formulario hereda y puede cambiar su dibujo. Las tintas, solo si son lisas.
+fn same(a: &GState, b: &GState) -> bool {
+    same_look(a, b) && a.text == b.text
+}
+
+/// Como [`same`], si no escribe texto.
+pub(crate) fn same_look(a: &GState, b: &GState) -> bool {
+    a.fill.space.same(&b.fill.space)
+        && a.stroke.space.same(&b.stroke.space)
+        && a.fill.paint.solid() == b.fill.paint.solid()
+        && a.stroke.paint.solid() == b.stroke.paint.solid()
+        && (a.line_width, a.miter, a.dash_phase) == (b.line_width, b.miter, b.dash_phase)
+        && (a.cap, a.join) == (b.cap, b.join)
+        // Una lista larga no se compara en cada `Do`: o es la misma, o cuenta como otra.
+        && (Arc::ptr_eq(&a.dash, &b.dash) || (a.dash.len() <= MAX_DASH && a.dash == b.dash))
+        && (a.blend, a.alpha_fill, a.alpha_stroke, a.alpha_is_shape)
+            == (b.blend, b.alpha_fill, b.alpha_stroke, b.alpha_is_shape)
+        && (a.text_knockout, a.stroke_adjust) == (b.text_knockout, b.stroke_adjust)
+}
+
+impl Interp<'_> {
+    /// `Do` de un formulario por la vía de las texturas: `false` si hay que ejecutarlo.
+    pub(crate) fn nested(&mut self, s: &Arc<Stream>, res: &Dict) -> Result<bool> {
+        let Some(plan) = self.fx.plan.clone() else {
+            let plan = self.plan(s)?;
+            let root = !plan.is_empty();
+            self.fx.plan = Some(plan);
+            let r = if root && self.place(s, res)? { Ok(()) } else { self.form(s, res) };
+            self.fx.plan = None;
+            return r.map(|()| true);
+        };
+        Ok(plan.contains_key(&s.id.num) && self.place(s, res)?)
+    }
+
+    pub(crate) fn cell_blends(&mut self, stream: &Stream) -> Result<bool> {
+        Ok(self.calls(stream)?.blends)
+    }
+
+    /// Los `Do` de formularios que hay en el contenido de `s`, contados.
+    fn calls(&mut self, s: &Stream) -> Result<Arc<Calls>> {
+        if let Some(c) = self.fx.nest.calls.get(&s.id.num) {
+            return Ok(c.clone());
+        }
+        let res = self.doc.at(&s.dict, b"Resources")?;
+        let category = |key: &[u8]| res.as_dict().map_or(Ok(Obj::Null), |r| self.doc.at(r, key));
+        let mut forms: Vec<(&[u8], Arc<Stream>, u64)> = Vec::new();
+        let objects = category(b"XObject")?;
+        for (name, o) in objects.as_dict().into_iter().flat_map(Dict::iter) {
+            self.budget.work(1)?;
+            if let Obj::Stream(f) = self.doc.resolve(o)?
+                && f.dict.name(b"Subtype") == Some(b"Form")
+            {
+                forms.push((name, f, 0));
+            }
+        }
+        // Lo corriente es que no invoque a nadie: entonces no hay nada que leer.
+        if !forms.is_empty() {
+            let data = self.doc.stream(s, MAX_SCAN)?;
+            self.budget.work(data.data.len() as u64 / 8)?;
+            let mut lx = Lexer::new(if data.codec.is_none() { &data.data } else { &[] }, 0);
+            let mut last = None;
+            loop {
+                match lx.token() {
+                    Token::Eof => break,
+                    Token::Value(Obj::Name(n)) => last = Some(n),
+                    Token::Keyword(b"Do") => {
+                        // Los nombres de un diccionario van en orden.
+                        let at = last.take().and_then(|n| forms.binary_search_by(|f| f.0.cmp(&n)).ok());
+                        if let Some(i) = at {
+                            forms[i].2 += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut blends = false;
+        for (_, o) in category(b"ExtGState")?.as_dict().into_iter().flat_map(Dict::iter) {
+            self.budget.work(1)?;
+            let mode = self.doc.resolve(o)?.as_dict().map_or(Ok(Obj::Null), |g| self.doc.at(g, b"BM"))?;
+            blends |= !mode.is_null() && !matches!(mode.as_name(), Some(b"Normal" | b"Compatible"));
+        }
+        let forms: Vec<_> = forms.into_iter().filter(|f| f.2 > 0).map(|(_, f, n)| (f, n)).collect();
+        self.budget.take(256 + 64 * forms.len() as u64)?;
+        let calls = Arc::new(Calls { forms, blends });
+        self.fx.nest.calls.insert(s.id.num, calls.clone());
+        Ok(calls)
+    }
+
+    /// El plan del formulario `s`. Se recorre el grafo entero sin recursión. Quien se invoca a sí mismo no
+    /// cuenta, igual que no se dibuja; en un ciclo más largo lo que se dibuja depende de por dónde se entre y
+    /// no hay cuenta que valga: si además se ramifica (más `Do` que formularios) se da por enorme, y cada
+    /// formulario se dibuja una sola vez.
+    fn plan(&mut self, s: &Arc<Stream>) -> Result<Arc<Plan>> {
+        if let Some(p) = self.fx.nest.plans.get(&s.id.num) {
+            return Ok(p.clone());
+        }
+        let root = self.calls(s)?;
+        // Por formulario, a cuántas invocaciones lleva una suya. 0: aún abierto.
+        let mut total: HashMap<u32, u64> = HashMap::from([(s.id.num, 0)]);
+        let mut cycle = false;
+        let mut done: Vec<(u32, Arc<Calls>)> = Vec::new();
+        let mut open = vec![(s.id.num, root, 0)];
+        while let Some((num, calls, next)) = open.last_mut() {
+            self.budget.work(1)?;
+            if let Some((child, _)) = calls.forms.get(*next).cloned() {
+                *next += 1;
+                match total.entry(child.id.num) {
+                    Entry::Vacant(e) => {
+                        e.insert(0);
+                        let c = self.calls(&child)?;
+                        open.push((child.id.num, c, 0));
+                    }
+                    Entry::Occupied(e) => cycle |= *e.get() == 0 && child.id.num != *num,
+                }
+                continue;
+            }
+            let below = calls.forms.iter().map(|(f, n)| total[&f.id.num].saturating_mul(*n));
+            let sum = below.fold(1u64, u64::saturating_add);
+            total.insert(*num, sum);
+            done.push((*num, calls.clone()));
+            open.pop();
+        }
+        let written: u64 = done.iter().flat_map(|(_, c)| &c.forms).fold(0, |n, f| n.saturating_add(f.1));
+        let own =
+            |(num, c): &(u32, Arc<Calls>)| c.forms.iter().filter(|f| f.0.id.num == *num).map(|f| f.1).sum::<u64>();
+        cycle &= written - done.iter().map(own).sum::<u64>() > done.len() as u64;
+        let many = if done.iter().any(|(_, c)| c.blends) { MANY.1 } else { MANY.0 };
+        let mut uses = Plan::new();
+        if cycle || total[&s.id.num] >= many.max(written.saturating_mul(TIMES)) {
+            // Cada uno va después de todos a los que invoca: al revés, sus usos ya están completos.
+            uses.insert(s.id.num, 1);
+            for (num, calls) in done.iter().rev() {
+                let n = uses.get(num).copied().unwrap_or(0);
+                for (f, k) in &calls.forms {
+                    let u = uses.entry(f.id.num).or_insert(0);
+                    *u = u.saturating_add(n.saturating_mul(*k));
+                }
+            }
+            uses.retain(|_, n| *n > 1 || cycle);
+        }
+        let plan = Arc::new(uses);
+        self.fx.nest.plans.insert(s.id.num, plan.clone());
+        Ok(plan)
+    }
+
+    /// Pone el formulario como textura, dibujándola si es la primera vez. `false`: no se puede.
+    fn place(&mut self, s: &Arc<Stream>, res: &Dict) -> Result<bool> {
+        if self.fx.knockout || self.fx.uncolored || self.layers_hidden() {
+            return Ok(false);
+        }
+        if self.running.contains(&s.id.num) {
+            return Ok(true); // se contiene a sí mismo: se omite
+        }
+        let head = self.head(s)?;
+        let Some(bbox) = head.bbox.as_ref().map(|p| p.bounds()).filter(|b| !b.is_empty()) else { return Ok(false) };
+        let ctm = head.matrix.map_or(self.gs.ctm, |m| m.then(&self.gs.ctm));
+        if bbox.transform(&ctm).pixels(self.visible()).is_empty() {
+            return Ok(true);
+        }
+        let (bw, bh) = (bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+        let long = |x: f64, y: f64| {
+            let v = ctm.apply_vec(Point { x, y });
+            v.x.hypot(v.y)
+        };
+        let (pw, ph) = (long(bw, 0.0), long(0.0, bh));
+        // Una textura no se amplía: si no llega ni a una muestra por píxel, se dibuja desde el vector.
+        if pw.max(ph).partial_cmp(&MAX_SIDE).is_none_or(|o| o.is_gt()) || ctm.invert().is_none() {
+            return Ok(false);
+        }
+        let density = if self.fx.inside { 1 } else { DENSITY };
+        // Potencia de dos para que la compartan muchos usos. Con uno solo y sin giro, las muestras justas: cada
+        // una cae en su sitio y colocarla no la emborrona.
+        let uses = self.fx.plan.as_ref().and_then(|p| p.get(&s.id.num)).copied().unwrap_or(1);
+        // Si hay pocos usos, conservamos el detalle del vector antes que rebajar la densidad.
+        if pw.max(ph) * density as f64 > MAX_SIDE && uses <= MANY.0 {
+            return Ok(false);
+        }
+        let lone = uses == 1 && ctm.b == 0.0 && ctm.c == 0.0;
+        let pick = if lone { exact_side } else { side };
+        let (w, h) = (pick(pw * density as f64, MAX_SIDE), pick(ph * density as f64, MAX_SIDE));
+        let group = self.group_attributes(&s.dict)?;
+        // Lo que hereda: un grupo empieza con la fusión inicial, y nadie ve la máscara de fuera.
+        let mut state = self.gs.clone();
+        let outer = Blend {
+            mode: state.blend,
+            alpha: state.alpha_fill,
+            shape_alpha: state.alpha_is_shape,
+            smask: state.smask.take(),
+        };
+        if group.is_some() {
+            (state.blend, state.alpha_fill, state.alpha_stroke) = (Mode::Normal, 1.0, 1.0);
+        }
+        if state.fill.paint.solid().is_none() || state.stroke.paint.solid().is_none() {
+            return Ok(false);
+        }
+        let own = head.res.as_dict().is_some();
+        let single = group.is_some() || (outer.mode == Mode::Normal && outer.smask.is_none());
+        let key = (s.id.num, if own { 0 } else { std::ptr::from_ref(res) as usize }, w, h, single);
+        let known = self.fx.nest.drawn.get(&key).map_or(&[][..], |v| v);
+        let drawn = match known.iter().find(|(g, _)| same(g, &state)) {
+            Some((_, d)) => d.clone(),
+            None if known.len() >= MAX_STATES => return Ok(false),
+            None => {
+                let (kx, ky) = (w as f64 / bw, h as f64 / bh);
+                let grid = Matrix::new(kx, 0.0, 0.0, ky, -bbox.x0 * kx, -bbox.y0 * ky);
+                let d = match group {
+                    Some((true, ..)) => None, // knockout
+                    _ => self.compile(s, res, &state, group, single, &grid, (w, h))?.map(Arc::new),
+                };
+                self.budget.take(size_of::<GState>() as u64 + 256)?;
+                self.fx.nest.drawn.entry(key).or_default().push((state, d.clone()));
+                d
+            }
+        };
+        let Some(drawn) = drawn else { return Ok(false) };
+        let Some(inv) = ctm.invert().map(|m| m.then(&drawn.grid)) else { return Ok(false) };
+        for (texture, blend) in &drawn.layers {
+            let b = texture.bounds;
+            if b.is_empty() {
+                continue;
+            }
+            let paint = Placed::new(texture.clone(), &inv, false, density, false);
+            // Una muestra de margen para la reducción y el filtro bilineal.
+            let (tx, ty) = paint.texel();
+            let mut path = Path::new();
+            path.rect(
+                (b.x0 as f64 - tx - drawn.grid.e) / drawn.grid.a,
+                (b.y0 as f64 - ty - drawn.grid.f) / drawn.grid.d,
+                (b.width() as f64 + 2.0 * tx) / drawn.grid.a,
+                (b.height() as f64 + 2.0 * ty) / drawn.grid.d,
+            );
+            let blend = match blend {
+                Some(b) => Blend { smask: outer.smask.clone(), ..b.clone() },
+                None if group.is_some() => outer.clone(),
+                None => Blend::NORMAL,
+            };
+            self.budget.take(size_of::<Order>() as u64 + 256)?;
+            self.tape.orders.push(Order {
+                path: Arc::new(path),
+                shape: Shape::Fill(FillRule::NonZero),
+                ctm,
+                paint: Arc::new(paint),
+                blend,
+                clip: self.gs.clip,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Interpreta el formulario en la rejilla de su textura y lo dibuja. `None`: su resultado depende de lo
+    /// que tenga debajo, o no cabe.
+    #[allow(clippy::too_many_arguments)]
+    fn compile(
+        &mut self,
+        s: &Arc<Stream>,
+        res: &Dict,
+        state: &GState,
+        group: Option<(bool, bool, bool)>,
+        single: bool,
+        grid: &Matrix,
+        size: (usize, usize),
+    ) -> Result<Option<Drawn>> {
+        let plan = self.fx.plan.clone();
+        // Sin modos no lineales dentro, lo que vale una muestra es una integral: afinar acerca al valor exacto.
+        let calls = self.calls(s)?;
+        let mut fine = if calls.forms.is_empty() && !(single && calls.blends) { FINE } else { 1 };
+        while fine > 1 && size.0 * size.1 * fine * fine > MAX_FINE {
+            fine /= 2;
+        }
+        let (own, k) = (*grid, fine as f64);
+        let grid = &own.then(&Matrix::new(k, 0.0, 0.0, k, 0.0, 0.0));
+        let area = Rect { x0: 0.0, y0: 0.0, x1: (size.0 * fine) as f64, y1: (size.1 * fine) as f64 };
+        // La textura se comparte entre escalas próximas: vale la del primer uso.
+        let zoom = (grid.det() / state.ctm.det()).abs().sqrt();
+        let mut tape = self.aside(*grid, Some(area), |it| {
+            it.tape.pixel = Some(it.tape.pixel.unwrap_or(1.) * zoom);
+            it.fx.plan = plan;
+            it.gs = GState { ctm: *grid, home: *grid, clip: None, ..state.clone() };
+            it.form_on(s, res, Some(*grid))
+        })?;
+        // La textura ya es la capa del grupo: sus propias marcas, la primera y la última, sobran.
+        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some() && !g.cmyk) {
+            tape.marks[0].1 = Mark::Skip;
+            tape.marks.pop();
+        }
+        let blends = || tape.blends().any(|b| b.mode != Mode::Normal);
+        let isolated = group.is_some_and(|g| g.1);
+        let mut layers = Vec::new();
+        let mut draw = |tape: &Tape, blend| match Texture::draw(
+            tape,
+            size,
+            &[Matrix::IDENTITY],
+            fine,
+            None,
+            &self.fx.shared.mem,
+            &texture_work(),
+        ) {
+            Ok(t) => {
+                layers.push((Arc::new(t), blend));
+                Ok(true)
+            }
+            Err(Error::Limit(_)) => Ok(false),
+            Err(e) => Err(e),
+        };
+        if single {
+            if !isolated && blends() {
+                return Ok(None);
+            }
+            if !draw(&tape, None)? {
+                return Ok(None);
+            }
+        } else {
+            let grouped = tape.marks.iter().any(|m| !matches!(m.1, Mark::Skip));
+            if grouped || tape.orders.len() > MAX_LAYERS || tape.orders.iter().any(|o| o.blend.smask.is_some()) {
+                return Ok(None);
+            }
+            for o in &tape.orders {
+                let order = Order { blend: Blend::NORMAL, ..o.clone() };
+                let one = Tape { orders: vec![order], clips: tape.clips.clone(), pixel: tape.pixel, ..Tape::default() };
+                if !draw(&one, Some(o.blend.clone()))? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(Drawn { layers, grid: own }))
+    }
+}

@@ -1,0 +1,1349 @@
+//! Cinta de órdenes: lo que el intérprete decide pintar, sin píxeles todavía. Se reproduce por bandas, en
+//! paralelo, a escala `k` por eje, y se promedia al final.
+//!
+//! Los grupos de transparencia no cambian las órdenes: son marcas intercaladas (`Tape::marks`). Cada banda
+//! lleva una pila de capas, una por profundidad, que se reutilizan de un grupo al siguiente.
+use crate::interp::Tiny;
+use crate::onion::Onion;
+use crate::specks::{BATCH, Dabs, Kind, Pending, Specks};
+use crate::state::SoftMask;
+use gr_base::{
+    Budget, Coverage, Error, FULL, FillRule, IRect, Matrix, Paint, Path, Point, Result, Rgba, Solid, Span, pool,
+};
+use gr_comp::{Layer, Mode};
+use gr_raster::{Step, StrokeStyle};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+#[path = "samples.rs"]
+mod samples;
+
+/// Recortes distintos que una banda recuerda a la vez; al pasarse, se olvidan todos.
+const MAX_CLIPS_CACHED: usize = 256;
+/// Máscaras suaves que una banda recuerda a la vez. ponytail: al pasarse se olvidan todas y la siguiente
+/// que se use se vuelve a dibujar; si un PDF alterna más de estas, tocará una caché por uso reciente.
+const MAX_MASKS_CACHED: usize = 8;
+
+/// Estado de fusión de una orden.
+#[derive(Clone)]
+pub struct Blend {
+    pub mode: Mode,
+    /// `ca` o `CA`, según sea relleno o trazo.
+    pub alpha: f32,
+    /// `AIS`.
+    pub shape_alpha: bool,
+    /// Máscara suave vigente: modula la opacidad (o la forma, con `shape_alpha`) píxel a píxel.
+    pub smask: Option<Arc<SoftMask>>,
+}
+
+/// Pintura vista desde otra rejilla: `self.1` lleva los píxeles de la superficie en la que se dibuja a los
+/// de la página, que es donde está definida la pintura. Cada muestra es la del píxel de página en el que cae
+/// el centro. Al componer a escala `k` eso repite cada muestra en sus `k × k` subpíxeles.
+pub(crate) struct Warp<'a>(pub &'a dyn Paint, pub &'a Matrix);
+
+impl Paint for Warp<'_> {
+    fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+        let m = self.1;
+        if m.b != 0.0 || m.c != 0.0 || m.a <= 0.0 {
+            // Con giro o cizalla, cada píxel cae en una fila distinta de la pintura.
+            for (i, o) in out.iter_mut().enumerate() {
+                let p = m.apply(Point { x: (x + i as i32) as f64 + 0.5, y: y as f64 + 0.5 });
+                self.0.row(p.x.floor() as i32, p.y.floor() as i32, std::slice::from_mut(o));
+            }
+            return;
+        }
+        let v = (m.d * (y as f64 + 0.5) + m.f).floor() as i32;
+        let at = |i: usize| (m.a * ((x + i as i32) as f64 + 0.5) + m.e).floor() as i64;
+        let mut buf = [[0.0; 4]; 64];
+        let mut i = 0;
+        while i < out.len() {
+            let first = at(i);
+            let n = (at(out.len() - 1) - first + 1).clamp(1, buf.len() as i64) as usize;
+            self.0.row(first as i32, v, &mut buf[..n]);
+            while i < out.len() && ((at(i) - first) as usize) < n {
+                out[i] = buf[(at(i) - first) as usize];
+                i += 1;
+            }
+        }
+    }
+
+    fn solid(&self) -> Option<Rgba> {
+        self.0.solid()
+    }
+
+    fn opaque(&self) -> bool {
+        self.0.opaque()
+    }
+}
+
+#[derive(Clone)]
+pub enum Shape {
+    Fill(FillRule),
+    Stroke(StrokeStyle),
+    /// Muchas figuras diminutas de una vez: `Order::path` va vacío, y la pintura y la fusión no cuentan.
+    Specks(Box<Specks>),
+}
+
+/// Una figura pintada. `path` está en espacio de usuario y `ctm` lo lleva a píxeles de la página (escala 1).
+#[derive(Clone)]
+pub struct Order {
+    pub path: Arc<Path>,
+    pub shape: Shape,
+    pub ctm: Matrix,
+    /// Color por píxel final, en espacio de dispositivo. La opacidad va en `blend`.
+    pub paint: Arc<dyn Paint>,
+    pub blend: Blend,
+    /// Nodo de `Tape::clips`; `None` es la página entera.
+    pub clip: Option<u32>,
+}
+
+impl Order {
+    /// El contorno de su relleno o de su trazo sin guiones, con `m` detrás de su matriz: el que no guarda `How::Flat`.
+    pub(crate) fn placed(&self, m: &Matrix, area: IRect) -> Result<Path> {
+        let m = self.ctm.then(m);
+        match &self.shape {
+            Shape::Stroke(style) => gr_raster::stroke_outline(&self.path, style, &m, area),
+            _ => Ok(self.path.transform(&m)),
+        }
+    }
+}
+
+/// Recorte: su figura intersecada con la de `parent`. Los nodos forman un árbol dentro de un vector, así
+/// que 200.000 recortes anidados no son 200.000 punteros encadenados que soltar.
+#[derive(Clone)]
+pub struct Clip {
+    pub path: Arc<Path>,
+    pub rule: FillRule,
+    pub ctm: Matrix,
+    pub parent: Option<u32>,
+}
+
+/// Grupo de transparencia (§11.4): lo que va entre su marca de inicio y la de fin se compone aparte y se
+/// devuelve al padre de una vez, con `blend`. Dentro, las órdenes llevan su propio estado, ya reiniciado.
+#[derive(Clone)]
+pub struct Group {
+    pub isolated: bool,
+    pub knockout: bool,
+    /// /CS DeviceCMYK en un grupo aislado: se fusiona por tintas. Cualquier otro espacio se compone en RGB.
+    pub cmyk: bool,
+    /// Todo lo que lleva dentro es Normal: no hace falta saber qué hay debajo.
+    pub blind: bool,
+    pub blend: Blend,
+}
+
+#[derive(Clone)]
+pub enum Mark {
+    Begin(Group),
+    End,
+    /// Un grupo que resultó no necesitar capa: su inicio se queda en nada y no tiene fin.
+    Skip,
+}
+
+#[derive(Default)]
+pub struct Tape {
+    pub orders: Vec<Order>,
+    pub clips: Vec<Clip>,
+    /// Marcas de grupo, en orden: cada una va delante de la orden cuyo índice la acompaña.
+    pub marks: Vec<(u32, Mark)>,
+    /// Lo que comparten los mosaicos de la página (tile.rs).
+    pub(crate) shared: Option<Arc<crate::tile::Shared>>,
+    /// Es la cinta de la página, no la de una celda o una máscara: se puede vaciar a medias.
+    pub(crate) direct: bool,
+    /// Veces que se ha vaciado.
+    pub(crate) epoch: u32,
+    /// Trazado y pintura de las órdenes que no usan los suyos.
+    pub(crate) no_path: Arc<Path>,
+    pub(crate) no_paint: Option<Arc<dyn Paint>>,
+    /// A escala 1, repasar por muestras los píxeles donde coinciden bordes de varias figuras (samples.rs).
+    pub fine: bool,
+    /// Trazados que han venido de un formulario guardado (repeat.rs), por su dirección. Ejecutarlo habría hecho uno
+    /// nuevo cada vez: aunque se compartan, cada figura cuenta como única.
+    pub(crate) single: HashSet<usize>,
+    /// Muestras de esta superficie por píxel final. En la página vale uno.
+    pub(crate) pixel: Option<f64>,
+}
+
+/// Figura lista para una escala: contorno en píxeles de esa escala, regla, caja y cómo se rasteriza.
+pub(crate) type Ready = Result<(Path, FillRule, IRect, How)>;
+
+pub(crate) enum How {
+    Fill,
+    /// Relleno de una banda muy cargada, calculado por adelantado con el mismo corte.
+    Filled(Box<[Coverage]>),
+    /// Lo mismo, con el contorno partido porque es largo.
+    Split(gr_raster::Split),
+    /// Trazo con guiones: cada banda lo rasteriza con `gr_raster::stroke`, que integra los guiones menores
+    /// que el píxel en vez de dibujarlos uno a uno; su contorno es el del trazo continuo y solo sirve de caja.
+    Dashed(Box<(StrokeStyle, Matrix, Mutex<()>)>),
+    /// Relleno que tapa entero su recorte, muy anidado (onion.rs).
+    Cover(Rgba),
+    /// Trazo finísimo de miles de segmentos: su tinta por píxel.
+    Ink(gr_raster::Ink),
+    /// Lote de figuras diminutas: ya son píxeles.
+    Dabs(Arc<Dabs>),
+    /// Figura pequeña y sencilla (una letra) ya aplanada, y dónde va: su contorno no se transforma ni se guarda, y las
+    /// que se repiten comparten aristas.
+    Flat(Arc<gr_raster::Flat>, f64, f64),
+}
+
+impl How {
+    fn fill(path: &Path) -> How {
+        gr_raster::Split::new(path).map_or(How::Fill, How::Split)
+    }
+}
+
+/// La cinta lista para dibujarse con una matriz: se calcula una vez y la comparten todas las bandas.
+pub(crate) struct Prepared {
+    shapes: Vec<Ready>,
+    /// ¿Es opaca la pintura de cada orden? Para saberlo una imagen se recorre entera, así que se pregunta una vez.
+    opaque: Vec<OnceLock<bool>>,
+    pub(crate) clips: Vec<Ready>,
+    /// Por marca: la caja de lo que pinta el grupo que abre.
+    groups: Vec<IRect>,
+    /// Caja de todo lo que pinta la cinta.
+    pub(crate) bounds: IRect,
+    /// Las cintas de las máscaras suaves que usa esta, por la dirección de cada `SoftMask`.
+    masks: HashMap<usize, Prepared>,
+    /// Órdenes de fuera de los grupos que tapan un rectángulo grande si su pintura es opaca, y cuál.
+    hiders: Vec<(u32, IRect)>,
+    /// La matriz con la que se preparó.
+    pub(crate) m: Matrix,
+    /// Las órdenes que tocan cada banda, y las filas de una; vacío si no se ha repartido.
+    bands: (i32, Vec<Vec<u32>>),
+}
+
+/// Operadores del trazado de una figura que se guarda aplanada (`How::Flat`): menos es un rectángulo y más no es
+/// una letra.
+pub(crate) const FLAT: std::ops::RangeInclusive<usize> = 6..=512;
+
+/// Una pintura de la que se recuerda si es opaca.
+struct Known<'a>(&'a dyn Paint, &'a OnceLock<bool>);
+
+impl Paint for Known<'_> {
+    fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+        self.0.row(x, y, out)
+    }
+    fn solid(&self) -> Option<Rgba> {
+        self.0.solid()
+    }
+    fn opaque(&self) -> bool {
+        *self.1.get_or_init(|| self.0.opaque())
+    }
+}
+
+thread_local! {
+    /// Las capas de la última banda de este hilo: pedir su memoria otra vez cuesta más que muchas bandas.
+    static LAYERS: Cell<Vec<Layer>> = const { Cell::new(Vec::new()) };
+}
+
+pub(crate) const NOWHERE: IRect = IRect::new(0, 0, 0, 0);
+
+/// Órdenes por banda hasta las que se mira cuáles están solas (`Tape::lone`).
+const LONE: usize = 4096;
+
+/// Píxeles enteros dentro de un trazado que es un rectángulo recto: ahí su cobertura es 1 sin más.
+fn inner(path: &Path) -> Option<IRect> {
+    let (a, b) = gr_raster::as_rect(path)?;
+    // Las esquinas son finitas, y `as i32` satura.
+    let r = IRect::new(
+        a.x.min(b.x).ceil() as i32,
+        a.y.min(b.y).ceil() as i32,
+        a.x.max(b.x).floor() as i32,
+        a.y.max(b.y).floor() as i32,
+    );
+    (!r.is_empty()).then_some(r)
+}
+
+/// Píxeles que tiene que tapar un rectángulo opaco para mirar qué deja debajo, y cuántos se recuerdan.
+const HIDER: usize = 1 << 14;
+const MAX_HIDERS: usize = 32;
+
+/// `cov` sin lo que tiene dentro de `hole`.
+fn carve(cov: &Coverage, hole: IRect) -> Coverage {
+    let mut out = Coverage { area: cov.area, rows: vec![0], spans: Vec::new(), values: cov.values.clone() };
+    for y in cov.area.y0..cov.area.y1 {
+        for s in cov.row(y) {
+            let end = s.x + s.len as i32;
+            let (a, b) = if (hole.y0..hole.y1).contains(&y) { (hole.x0, hole.x1) } else { (end, end) };
+            for (x0, x1) in [(s.x, end.min(a)), (s.x.max(b), end)] {
+                if x0 < x1 {
+                    let at = if s.at == FULL { FULL } else { s.at + (x0 - s.x) as u32 };
+                    out.spans.push(Span { x: x0, len: (x1 - x0) as u32, at });
+                }
+            }
+        }
+        out.rows.push(out.spans.len() as u32);
+    }
+    out
+}
+
+fn union(a: IRect, b: IRect) -> IRect {
+    if a.is_empty() {
+        b
+    } else if b.is_empty() {
+        a
+    } else {
+        IRect::new(a.x0.min(b.x0), a.y0.min(b.y0), a.x1.max(b.x1), a.y1.max(b.y1))
+    }
+}
+
+// §10.3.5 sin perfil, con BG(k) = UCR(k) = k: las conversiones de un grupo DeviceCMYK.
+const CMYK: gr_comp::Cmyk = gr_comp::Cmyk {
+    from_rgb: |[r, g, b]| {
+        let k = 1.0 - r.max(g).max(b);
+        [1.0 - r - k, 1.0 - g - k, 1.0 - b - k, k]
+    },
+    to_rgb: |[c, m, y, k]| [c, m, y].map(|v| 1.0 - (v + k).min(1.0)),
+};
+
+/// Matriz de los píxeles de una superficie a escala `k` a los de la página.
+fn shrink(k: usize) -> Matrix {
+    Matrix::new(1.0 / k as f64, 0.0, 0.0, 1.0 / k as f64, 0.0, 0.0)
+}
+
+/// Filas de salida por banda: unos 2 MB de lienzo, que caben en la caché y reparten bien el trabajo.
+pub(crate) fn band_rows(w: usize, k: usize) -> usize {
+    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 64)
+}
+
+impl Prepared {
+    /// Apunta qué órdenes toca cada banda de `step` filas, para que ninguna las recorra todas. Con figuras que tocan
+    /// demasiadas no se hace: las listas ocuparían más que la cinta.
+    fn index(&mut self, step: i32, height: i32) {
+        let mut lists = vec![Vec::new(); height.div_euclid(step) as usize + 1];
+        let mut room = 8 * self.shapes.len() + 4096;
+        for (i, shape) in self.shapes.iter().enumerate() {
+            let touched = match shape {
+                Ok((_, _, b, how)) if !matches!(how, How::Dabs(_)) => {
+                    if b.is_empty() {
+                        continue;
+                    }
+                    (b.y0 / step) as usize..((b.y1 - 1) / step) as usize + 1
+                }
+                // Un error es de todas, y un lote cierra en cada banda lo que hubiera a medias.
+                _ => 0..lists.len(),
+            };
+            let Some(left) = room.checked_sub(touched.len()) else { return };
+            room = left;
+            lists[touched].iter_mut().for_each(|l| l.push(i as u32));
+        }
+        self.bands = (step, lists);
+    }
+
+    /// Las órdenes que hay que mirar en `area`, si es una de las bandas de [`Prepared::index`].
+    fn within(&self, area: IRect) -> Option<&[u32]> {
+        let (step, lists) = &self.bands;
+        let one = *step > 0 && area.y0 % step == 0 && area.height() <= *step as usize;
+        one.then(|| lists.get((area.y0 / step) as usize)).flatten().map(|l| &l[..])
+    }
+
+    /// Si una sola banda concentra una parte grande del trazado, repartir sus figuras
+    /// entre los hilos antes de componer. Cada cobertura conserva la caja y los cortes
+    /// exactos de la banda. Limitar la memoria por el área, incluso si todo son bordes.
+    fn distribute(&mut self, step: i32, height: i32) {
+        if !(1024..=16384).contains(&self.shapes.len()) || height > 64 * step {
+            return;
+        }
+        let bands = |b: IRect| (b.y0 / step) as usize..=((b.y1 - 1) / step) as usize;
+        let mut load = [0usize; 64];
+        let mut sum = 0;
+        for (path, _, b, how) in self.shapes.iter().flatten() {
+            if !b.is_empty() && matches!(how, How::Fill) {
+                for j in bands(*b) {
+                    load[j] += path.len();
+                    sum += path.len();
+                }
+            }
+        }
+        let limit = (sum / 5).max(8192);
+        if load.iter().all(|n| *n < limit) {
+            return;
+        }
+        let mut room = 1 << 20;
+        let mut jobs = Vec::new();
+        for (i, shape) in self.shapes.iter().enumerate() {
+            let Ok((path, _, b, How::Fill)) = shape else { continue };
+            if b.is_empty() || !(5..=1024).contains(&path.len()) {
+                continue;
+            }
+            // Además de los píxeles, contar la cabecera y las reservas de cada trozo.
+            let size = b.width() * b.height() + 16 * bands(*b).count();
+            if size <= room.min(16384) && bands(*b).any(|j| load[j] >= limit) {
+                jobs.push(i);
+                room -= size;
+            }
+        }
+        let covers = pool::map(jobs.len(), |j| {
+            let (path, rule, b, _) = self.shapes[jobs[j]].as_ref().ok()?;
+            bands(*b)
+                .map(|k| {
+                    let top = k as i32 * step;
+                    let part = b.intersect(IRect::new(b.x0, top, b.x1, top + step));
+                    gr_raster::fill(path, *rule, part).ok()
+                })
+                .collect::<Option<Box<[_]>>>()
+        });
+        for (i, cover) in jobs.into_iter().zip(covers) {
+            if let (Ok((_, _, _, how)), Some(c)) = (&mut self.shapes[i], cover) {
+                *how = How::Filled(c);
+            }
+        }
+    }
+}
+
+/// Página a medio dibujar entre dos épocas: por banda, sus capas y los grupos que siguen abiertos.
+pub(crate) struct Canvas {
+    size: (usize, usize),
+    k: usize,
+    bands: Vec<Mutex<Band>>,
+}
+
+struct Band {
+    layers: Vec<Layer>,
+    open: Vec<Group>,
+    held: Held,
+}
+
+/// Lo que una banda ya sabe que pinta y aún no ha compuesto. Una de las dos cosas está siempre vacía.
+#[derive(Default)]
+pub(crate) struct Held {
+    dabs: Pending,
+    onion: Onion,
+}
+
+impl Held {
+    /// Lo compone. Hay que llamarla antes de pintar en la capa cualquier otra cosa.
+    pub(crate) fn flush(&mut self, layer: &mut Layer) -> Result<()> {
+        self.dabs.flush(layer);
+        self.onion.flush(layer)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Canvas {
+    pub(crate) fn new(w: usize, h: usize, k: usize) -> Result<Canvas> {
+        let rows = band_rows(w, k);
+        let band = |b: usize| {
+            let (y0, y1) = (b * rows * k, ((b + 1) * rows).min(h) * k);
+            let layer = Layer::new(IRect::new(0, y0 as i32, (w * k) as i32, y1 as i32))?;
+            Ok(Mutex::new(Band { layers: vec![layer], open: Vec::new(), held: Held::default() }))
+        };
+        Ok(Canvas { size: (w, h), k, bands: (0..h.div_ceil(rows)).map(band).collect::<Result<_>>()? })
+    }
+
+    /// Dibuja una época encima de lo que haya.
+    pub(crate) fn replay(&mut self, tape: &Tape, budget: &Budget) -> Result<()> {
+        let k = self.k;
+        let page = IRect::new(0, 0, (self.size.0 * k) as i32, (self.size.1 * k) as i32);
+        let m = Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0);
+        let mut pre = tape.prepare(&m, page);
+        // Los grupos abiertos en otra época pueden cerrarse en esta, y su máscara no está en la cinta.
+        if let Some(band) = self.bands.first() {
+            for sm in lock(band).open.iter().filter_map(|g| g.blend.smask.as_ref()) {
+                pre.masks.entry(Arc::as_ptr(sm) as usize).or_insert_with(|| sm.tape.prepare(&m, page));
+            }
+        }
+        let done = pool::map(self.bands.len(), |b| {
+            let Band { layers, open, held } = &mut *lock(&self.bands[b]);
+            let area = layers[0].area();
+            // Con un grupo abierto desde otra época no se puede volver a componer lo que ya hay en su capa.
+            let fine = tape.fine && k == 1 && open.is_empty();
+            if fine {
+                layers[0].track(true)?;
+            }
+            let masks = tape.draw(&pre, area, &shrink(k), layers, 0, (open, held, None), budget)?;
+            if fine {
+                samples::refine(tape, &pre, layers, &masks)?;
+            }
+            Ok(())
+        });
+        done.into_iter().collect()
+    }
+
+    /// La cinta ha renumerado sus recortes (ver `Tape::restart`).
+    pub(crate) fn renumber(&mut self, moved: &[Option<u32>]) {
+        for b in &self.bands {
+            let held = &mut lock(b).held;
+            held.dabs.renumber(moved);
+            held.onion.renumber(moved);
+        }
+    }
+
+    /// La página en RGB8. Un grupo sin cerrar se cierra solo.
+    pub(crate) fn finish(self) -> Result<Vec<u8>> {
+        let (w, h) = self.size;
+        let mut out = gr_base::try_vec(w * h * 3, 0)?;
+        let parts: Vec<_> = out.chunks_mut(band_rows(w, self.k) * w * 3).map(Mutex::new).collect();
+        let done = pool::map(parts.len(), |b| {
+            let Band { layers, open, held } = &mut *lock(&self.bands[b]);
+            held.flush(&mut layers[open.len()])?;
+            gr_comp::resolve_into(&layers[0], self.k, &mut lock(&parts[b]))
+        });
+        done.into_iter().collect::<Result<()>>()?;
+        Ok(out)
+    }
+}
+
+impl Tape {
+    /// Empieza otra época. De los recortes solo quedan los que usa alguno de `states` y sus antepasados;
+    /// devuelve el número nuevo de cada uno.
+    pub(crate) fn restart<'s>(&mut self, states: impl Iterator<Item = &'s mut Option<u32>>) -> Vec<Option<u32>> {
+        self.orders.clear();
+        self.marks.clear();
+        self.single.clear();
+        self.epoch += 1;
+        let states: Vec<_> = states.filter(|c| c.is_some()).collect();
+        let mut used = vec![false; self.clips.len()];
+        for mut at in states.iter().map(|c| **c) {
+            while let Some(i) = at.filter(|&i| !used[i as usize]) {
+                used[i as usize] = true;
+                at = self.clips[i as usize].parent;
+            }
+        }
+        // Un padre va antes que sus hijos: al llegar a cada uno, el suyo ya tiene número nuevo.
+        let mut moved = vec![None; self.clips.len()];
+        let (mut n, mut i) = (0, 0);
+        self.clips.retain_mut(|c| {
+            let keep = used[i];
+            if keep {
+                moved[i] = Some(n);
+                n += 1;
+                c.parent = c.parent.and_then(|p| moved[p as usize]);
+            }
+            i += 1;
+            keep
+        });
+        for c in states {
+            *c = c.and_then(|i| moved[i as usize]);
+        }
+        moved
+    }
+
+    /// Lo que ocupa la orden de un lote de figuras diminutas.
+    pub(crate) const BATCH: u64 = (size_of::<Order>() + size_of::<Specks>()) as u64;
+
+    /// ¿Sigue ese lote a otro igual? Entonces lo son solo por cómo se ha repartido el contenido.
+    fn follows(&self, specks: &Specks, clip: Option<u32>) -> bool {
+        let font = |s: &Specks| s.font.as_ref().map(Arc::as_ptr);
+        self.marks.last().is_none_or(|m| (m.0 as usize) < self.orders.len())
+            && self.orders.last().is_some_and(|o| match &o.shape {
+                Shape::Specks(s) => {
+                    s.kind == specks.kind && s.ctm == specks.ctm && o.clip == clip && font(s) == font(specks)
+                }
+                _ => false,
+            })
+    }
+
+    /// Un lote de figuras diminutas ya hecho.
+    pub(crate) fn batch(&mut self, specks: Specks, clip: Option<u32>, budget: &Budget) -> Result<()> {
+        // Solo se cobra lo que no depende del reparto: con ello se decide dónde se cortan las épocas.
+        if !self.follows(&specks, clip) {
+            budget.take(Self::BATCH)?;
+        }
+        self.orders.push(Order {
+            path: self.no_path.clone(),
+            ctm: specks.ctm,
+            shape: Shape::Specks(Box::new(specks)),
+            paint: self.no_paint.get_or_insert_with(|| Arc::new(Solid([0.0; 4]))).clone(),
+            blend: Blend::NORMAL,
+            clip,
+        });
+        Ok(())
+    }
+
+    /// El lote de figuras diminutas en el que cabe una más de esta clase: el de la última orden o uno nuevo.
+    pub(crate) fn specks(
+        &mut self,
+        kind: Kind,
+        ctm: Matrix,
+        clip: Option<u32>,
+        font: Option<&Arc<Tiny>>,
+        budget: &Budget,
+    ) -> Result<&mut Specks> {
+        let new = Specks { font: font.cloned(), ..Specks::new(kind, ctm) };
+        let open = |o: &Order| matches!(&o.shape, Shape::Specks(s) if s.ends.len() < BATCH && s.done.is_none());
+        if !(self.follows(&new, clip) && self.orders.last().is_some_and(open)) {
+            self.batch(new, clip, budget)?;
+        }
+        match self.orders.last_mut().map(|o| &mut o.shape) {
+            Some(Shape::Specks(s)) => Ok(s),
+            _ => Err(Error::Limit("lote de figuras")),
+        }
+    }
+
+    /// Dibuja la cinta en `w × h` píxeles RGB8 componiendo a escala `k`. El resultado no depende de en
+    /// cuántas bandas ni entre cuántos hilos se reparta.
+    pub fn replay(&self, w: usize, h: usize, k: usize, budget: &Budget) -> Result<Vec<u8>> {
+        self.replay_on(Vec::new(), w, h, k, budget)
+    }
+
+    /// Como [`Tape::replay`], en la memoria de `out`, que llega vacío.
+    pub(crate) fn replay_on(&self, mut out: Vec<u8>, w: usize, h: usize, k: usize, budget: &Budget) -> Result<Vec<u8>> {
+        let page = IRect::new(0, 0, (w * k) as i32, (h * k) as i32);
+        let mut pre = self.prepare(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0), page);
+        let back = shrink(k);
+        let rows = band_rows(w, k);
+        pre.distribute((rows * k) as i32, page.y1);
+        pre.index((rows * k) as i32, page.y1);
+        // Cada banda es dueña de sus filas RGB. El cierre compartido del pool
+        // toma cada trozo una sola vez, sin copiar al reunir los resultados.
+        let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or(Error::Limit("tamaño de salida"))?;
+        out.try_reserve_exact(len).map_err(|_| Error::Limit("memoria"))?;
+        let parts: Vec<_> = out.spare_capacity_mut()[..len].chunks_mut((rows * w * 3).max(1)).map(Mutex::new).collect();
+        let bands = pool::map(parts.len(), |b| -> Result<()> {
+            let (y0, y1) = (b * rows, ((b + 1) * rows).min(h));
+            let area = IRect::new(0, (y0 * k) as i32, (w * k) as i32, (y1 * k) as i32);
+            let mut layers = LAYERS.take();
+            layers.resize_with(layers.len().max(1), Layer::default);
+            layers[0].reset(area)?;
+            let fine = self.fine && k == 1;
+            if fine {
+                layers[0].track(false)?;
+            }
+            let mut dst = lock(&parts[b]);
+            // A escala 1 el papel se pone ya, una vez: lo que nadie pinte no se vuelve a escribir.
+            dst.fill(std::mem::MaybeUninit::new(if k == 1 { 255 } else { 0 }));
+            // SAFETY: fill acaba de inicializar todos los bytes de estas filas.
+            let dst = unsafe { dst.assume_init_mut() };
+            let (mut open, mut held) = Default::default();
+            let to = (&mut open, &mut held, (k == 1).then_some(&mut *dst));
+            let masks = self.draw(&pre, area, &back, &mut layers, 0, to, budget)?;
+            held.flush(&mut layers[open.len()])?;
+            if fine {
+                samples::refine(self, &pre, &mut layers, &masks)?;
+            }
+            if k != 1 || !gr_comp::resolve_over_paper(&layers[0], dst)? {
+                gr_comp::resolve_into(&layers[0], k, dst)?;
+            }
+            layers.truncate(2);
+            LAYERS.set(layers);
+            Ok(())
+        });
+        bands.into_iter().collect::<Result<()>>()?;
+        // SAFETY: el pool terminó sin errores y cada banda inicializó con
+        // fill su trozo disjunto. Entre todas cubren 0..len.
+        unsafe { out.set_len(len) };
+        self.failed()?;
+        Ok(out)
+    }
+
+    /// Una textura de mosaico que no se pudo hacer es un error de la página, no un hueco.
+    pub(crate) fn failed(&self) -> Result<()> {
+        self.shared.as_ref().and_then(|s| s.failed.get()).map_or(Ok(()), |e| Err(e.clone()))
+    }
+
+    /// Contornos de figuras y recortes con `m` detrás de la matriz de cada orden, recortados a `page`.
+    pub(crate) fn prepare(&self, m: &Matrix, page: IRect) -> Prepared {
+        let flats = self.flats(m);
+        let ready = |path: &Path, shape: &Shape, ctm: &Matrix, flat: Option<&Arc<gr_raster::Flat>>| -> Ready {
+            let m = ctm.then(m);
+            if let Some(flat) = flat.filter(|_| m.e.is_finite() && m.f.is_finite()) {
+                let bounds = flat.bounds(m.e, m.f).pixels(page);
+                let rule = if let Shape::Fill(rule) = shape { *rule } else { FillRule::NonZero };
+                return Ok((Path::new(), rule, bounds, How::Flat(flat.clone(), m.e, m.f)));
+            }
+            let (path, rule, how) = match shape {
+                Shape::Fill(rule) => {
+                    let path = path.transform(&m);
+                    let how = How::fill(&path);
+                    (path, *rule, how)
+                }
+                Shape::Specks(s) => {
+                    // Lo ya hecho se hizo con esta matriz: los lotes solo existen a escala 1.
+                    let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.dabs(&m, page)));
+                    return Ok((Path::new(), FillRule::NonZero, dabs.bounds, How::Dabs(dabs)));
+                }
+                Shape::Stroke(style) => {
+                    // Grosor 0: un píxel de la imagen final, no una muestra de la rejilla k.
+                    let scale = ctm.det().abs().sqrt();
+                    let mut style = style.clone();
+                    if style.width <= 0.0 && scale.is_finite() && scale > 0.0 {
+                        style.width = self.pixel.unwrap_or(1.0) / scale;
+                    }
+                    let mut b = path.bounds().transform(&m);
+                    (b.x0, b.y0, b.x1, b.y1) = (b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
+                    let bounds = b.pixels(page);
+                    if let Some(ink) = gr_raster::Ink::new(path, &style, &m, bounds)? {
+                        return Ok((Path::new(), FillRule::NonZero, bounds, How::Ink(ink)));
+                    }
+                    let dash = std::mem::take(&mut style.dash);
+                    let outline = gr_raster::stroke_outline(path, &style, &m, page)?;
+                    style.dash = dash;
+                    let how = match style.dash.is_empty() {
+                        true => How::fill(&outline),
+                        false => How::Dashed(Box::new((style, m, Mutex::new(())))),
+                    };
+                    (outline, FillRule::NonZero, how)
+                }
+            };
+            let bounds = path.bounds().pixels(page);
+            Ok((path, rule, bounds, how))
+        };
+        let flat = |i: usize| flats.get(i).and_then(|f| f.as_ref());
+        let order = |i: usize| {
+            let o = &self.orders[i];
+            ready(&o.path, &o.shape, &o.ctm, flat(i))
+        };
+        // Colocar una letra ya aplanada cuesta menos que repartirla.
+        let rest: Vec<usize> = (0..self.orders.len()).filter(|&i| flat(i).is_none()).collect();
+        let mut made = pool::map(rest.len(), |j| order(rest[j])).into_iter();
+        let mut shapes: Vec<Ready> = (0..self.orders.len())
+            .map(|i| if flat(i).is_some() { order(i) } else { made.next().unwrap_or(Err(Error::Limit("figura"))) })
+            .collect();
+        // Cada trazo finísimo de miles de segmentos da trabajo a todos los hilos: van de uno en uno.
+        for (o, r) in self.orders.iter().zip(&shapes) {
+            if let (Ok((.., How::Ink(ink))), Shape::Stroke(style)) = (r, &o.shape) {
+                let n = o.path.len();
+                // Pocas tareas: cada una recorre el trazado desde el principio hasta llegar a lo suyo.
+                let tasks = n.div_ceil(1 << 16).min(16);
+                let m = o.ctm.then(m);
+                pool::run(tasks, |i| ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks));
+            }
+        }
+        let clips: Vec<Ready> = pool::map(self.clips.len(), |i| {
+            let c = &self.clips[i];
+            ready(&c.path, &Shape::Fill(c.rule), &c.ctm, None)
+        });
+        // Nada se pinta fuera de su recorte: la caja de cada orden se queda en la de su cadena de recortes
+        // (un padre va siempre antes que sus hijos). Así un sello pequeño solo cuenta en sus bandas, por
+        // grande que sea lo que dibuja, y la capa de un grupo recortado es del tamaño de su recorte.
+        let mut boxes: Vec<IRect> = Vec::with_capacity(clips.len());
+        for (i, c) in self.clips.iter().enumerate() {
+            let own = clips[i].as_ref().map_or(page, |r| r.2);
+            let up = c.parent.and_then(|p| boxes.get(p as usize)).map_or(page, |b| *b);
+            boxes.push(own.intersect(up));
+        }
+        crate::onion::covers(self, &mut shapes, &boxes, m);
+        for (shape, order) in shapes.iter_mut().zip(&self.orders) {
+            if let (Ok(shape), Some(b)) = (shape, order.clip.and_then(|c| boxes.get(c as usize))) {
+                shape.2 = shape.2.intersect(*b);
+            }
+        }
+        // La caja de un grupo es la de lo que pinta: fuera de ahí no aporta nada. Si sigue abierto al acabar
+        // la época, aún no se sabe.
+        let mut groups = vec![NOWHERE; self.marks.len()];
+        let mut bounds = NOWHERE;
+        let mut open: Vec<(usize, IRect)> = Vec::new();
+        let mut marks = self.marks.iter().enumerate().peekable();
+        for i in 0..=shapes.len() {
+            while let Some((at, (_, mark))) = marks.next_if(|(_, (at, _))| *at as usize <= i) {
+                match mark {
+                    Mark::Begin(_) => open.push((at, NOWHERE)),
+                    Mark::End => {
+                        if let Some((at, area)) = open.pop() {
+                            groups[at] = area;
+                            if let Some(up) = open.last_mut() {
+                                up.1 = union(up.1, area);
+                            }
+                        }
+                    }
+                    Mark::Skip => {}
+                }
+            }
+            if let Some(Ok(shape)) = shapes.get(i) {
+                bounds = union(bounds, shape.2);
+                if let Some(up) = open.last_mut() {
+                    up.1 = union(up.1, shape.2);
+                }
+            }
+        }
+        for (at, _) in open {
+            groups[at] = page;
+        }
+        // La anidación de máscaras está acotada por la del intérprete, que es quien las crea.
+        let mut masks = HashMap::new();
+        for sm in self.blends().filter_map(|b| b.smask.as_ref()) {
+            masks.entry(Arc::as_ptr(sm) as usize).or_insert_with(|| sm.tape.prepare(m, page));
+        }
+        let opaque = shapes.iter().map(|_| OnceLock::new()).collect();
+        let mut pre = Prepared {
+            shapes,
+            opaque,
+            clips,
+            groups,
+            bounds,
+            masks,
+            hiders: Vec::new(),
+            m: *m,
+            bands: (0, Vec::new()),
+        };
+        pre.hiders = self.hiders(&pre);
+        pre
+    }
+
+    /// Ver [`Prepared::hiders`]. Las últimas, que son las que más pueden tapar.
+    fn hiders(&self, pre: &Prepared) -> Vec<(u32, IRect)> {
+        let mut found = Vec::new();
+        // Se va hacia atrás, así que se empieza dentro de los grupos que siguen abiertos al cortar la época.
+        let mut depth = self.marks.iter().fold(0usize, |depth, (_, mark)| match mark {
+            Mark::Begin(_) => depth + 1,
+            Mark::End => depth.saturating_sub(1),
+            Mark::Skip => depth,
+        });
+        let mut marks = self.marks.iter().rev().peekable();
+        for i in (0..self.orders.len()).rev() {
+            while let Some((_, mark)) = marks.next_if(|(at, _)| *at as usize > i) {
+                match mark {
+                    Mark::End => depth += 1,
+                    Mark::Begin(_) => depth = depth.saturating_sub(1),
+                    Mark::Skip => {}
+                }
+            }
+            let b = &self.orders[i].blend;
+            let big = |r: IRect| r.width() * r.height() >= HIDER;
+            if depth == 0
+                && pre.shapes[i].as_ref().is_ok_and(|s| big(s.2))
+                && b.mode == Mode::Normal
+                && b.alpha == 1.0
+                && b.smask.is_none()
+                && let Some(r) = self.solid(pre, i).filter(|r| big(*r))
+            {
+                found.push((i as u32, r));
+                if found.len() == MAX_HIDERS {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// Quita de `cov`, que es de la orden `i`, lo que taparán enteras otras posteriores: pintarlo no se vería.
+    /// `None` si no hay nada que quitar.
+    fn visible(&self, pre: &Prepared, i: usize, cov: &Coverage) -> Option<Coverage> {
+        let mut left: Option<Coverage> = None;
+        for &(over, r) in pre.hiders.iter().take_while(|h| h.0 as usize > i) {
+            let hole = r.intersect(cov.area);
+            if hole.width() * hole.height() < 4096 {
+                continue;
+            }
+            let over = over as usize;
+            if Known(&*self.orders[over].paint, &pre.opaque[over]).opaque() {
+                left = Some(carve(left.as_ref().unwrap_or(cov), hole));
+            }
+        }
+        left
+    }
+
+    /// Por orden, el contorno ya aplanado de las figuras pequeñas (`How::Flat`). Las que comparten trazado y parte
+    /// lineal, como la misma letra de un texto, comparten también el resultado.
+    fn flats(&self, m: &Matrix) -> Vec<Option<Arc<gr_raster::Flat>>> {
+        let mut index: HashMap<crate::repeat::FlatKey, usize> = HashMap::new();
+        // De cada figura distinta, la primera orden que la usa; y de cada orden, su figura.
+        let (mut first, mut which): (Vec<(crate::repeat::FlatKey, _, _, _)>, _) = (Vec::new(), Vec::new());
+        // Por la dirección del trazado, la última figura vista: casi siempre es ella, y compararla cuesta menos que la tabla.
+        let mut recent = [0usize; 1024];
+        for (i, o) in self.orders.iter().enumerate() {
+            let ink = match &o.shape {
+                Shape::Fill(rule) => [(*rule == FillRule::NonZero) as u64, 0, 0],
+                Shape::Stroke(s) if s.dash.is_empty() && s.width > 0.0 => {
+                    [2 + 3 * s.cap as u64 + s.join as u64, s.width.to_bits(), s.miter.to_bits()]
+                }
+                _ => continue,
+            };
+            if !FLAT.contains(&o.path.len()) {
+                continue;
+            }
+            let l = o.ctm.then(m);
+            let key = (Arc::as_ptr(&o.path) as usize, [l.a, l.b, l.c, l.d].map(f64::to_bits), ink);
+            let n = first.len();
+            let guess = &mut recent[(key.0 >> 4 ^ key.0 >> 14) % 1024];
+            if first.get(*guess).is_none_or(|f| f.0 != key) {
+                *guess = *index.entry(key).or_insert_with(|| {
+                    first.push((key, o, l, 0));
+                    n
+                });
+            }
+            let at = *guess;
+            first[at].3 += 1;
+            which.resize(i, usize::MAX);
+            which.push(at);
+        }
+        let made = crate::repeat::flats(&first, &self.single);
+        which.iter().map(|&at| made.get(at).cloned().flatten()).collect()
+    }
+
+    /// Estados de fusión de las órdenes y de los grupos.
+    pub(crate) fn blends(&self) -> impl Iterator<Item = &Blend> {
+        let groups = self.marks.iter().filter_map(|(_, m)| if let Mark::Begin(g) = m { Some(&g.blend) } else { None });
+        self.orders.iter().map(|o| &o.blend).chain(groups)
+    }
+
+    /// Como [`Tape::draw`], sin nada a medias ni antes ni después.
+    pub(crate) fn draw_whole(
+        &self,
+        pre: &Prepared,
+        area: IRect,
+        back: &Matrix,
+        layers: &mut Vec<Layer>,
+        depth: usize,
+        budget: &Budget,
+    ) -> Result<HashMap<usize, gr_comp::Mask>> {
+        let (mut open, mut held) = Default::default();
+        let masks = self.draw(pre, area, back, layers, depth, (&mut open, &mut held, None), budget)?;
+        held.flush(&mut layers[depth + open.len()])?;
+        Ok(masks)
+    }
+
+    /// Dibuja la parte de la cinta que cae en `area` sobre `layers[depth]`, que ya tiene que cubrirla. Las
+    /// capas siguientes son de los grupos y de las máscaras: una por profundidad, se crean según hacen
+    /// falta. `back` lleva los píxeles de esta superficie a los de la página (ver `Warp`). `open` son los
+    /// grupos que ya estaban abiertos, y al volver, los que quedan; `held`, lo que quien llama tiene que acabar
+    /// componiendo en la última capa. Con `out` (el RGB8 de `area`, con el papel en blanco), las figuras que están
+    /// solas van directamente a él, y al final hay que resolver con `gr_comp::resolve_over_paper`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(
+        &self,
+        pre: &Prepared,
+        area: IRect,
+        back: &Matrix,
+        layers: &mut Vec<Layer>,
+        depth: usize,
+        (open, held, mut out): (&mut Vec<Group>, &mut Held, Option<&mut [u8]>),
+        budget: &Budget,
+    ) -> Result<HashMap<usize, gr_comp::Mask>> {
+        budget.work((area.width() * area.height()) as u64)?;
+        let lone = if out.is_some() { self.lone(pre, area) } else { Vec::new() };
+        let mut cache: HashMap<u32, Arc<Coverage>> = HashMap::new();
+        let mut masks: HashMap<usize, gr_comp::Mask> = HashMap::new();
+        // La cobertura de las figuras aplanadas, una tras otra en la misma memoria.
+        let mut spare = Coverage::empty(NOWHERE);
+        // La máscara de un estado de fusión, dibujada la primera vez que hace falta en esta banda.
+        let mask = |b: &Blend, masks: &mut HashMap<usize, gr_comp::Mask>, layers: &mut Vec<Layer>, free: usize| {
+            let Some(sm) = &b.smask else { return Ok(None) };
+            let key = Arc::as_ptr(sm) as usize;
+            if !masks.contains_key(&key) {
+                if masks.len() >= MAX_MASKS_CACHED {
+                    masks.clear();
+                }
+                let pre = pre.masks.get(&key).ok_or(Error::Limit("máscara"))?;
+                masks.insert(key, sm.render(pre, area, back, layers, free, budget)?);
+            }
+            Ok::<_, Error>(Some(key))
+        };
+        let mut marks = self.marks.iter().enumerate().peekable();
+        // Fuera de las bandas de la página, y si no se pudieron repartir, se recorren todas y se descarta por caja.
+        let mine = pre.within(area);
+        let count = mine.map_or(self.orders.len(), <[u32]>::len);
+        for at in 0..=count {
+            let i = if at == count { self.orders.len() } else { mine.map_or(at, |m| m[at] as usize) };
+            while let Some((at, (_, mark))) = marks.next_if(|(_, (at, _))| *at as usize <= i) {
+                let top = depth + open.len();
+                held.flush(&mut layers[top])?;
+                match mark {
+                    Mark::Begin(group) => {
+                        if layers.len() < top + 2 {
+                            layers.push(Layer::default());
+                        }
+                        let (parents, children) = layers.split_at_mut(top + 1);
+                        let part = pre.groups[at].intersect(area);
+                        budget.work((part.width() * part.height()) as u64)?;
+                        let space = if group.cmyk { gr_comp::Space::Cmyk(CMYK) } else { gr_comp::Space::Rgb };
+                        let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
+                        let spec = gr_comp::Group { isolated, knockout, space, blind };
+                        children[0].begin_group(&parents[top], part, spec)?;
+                        open.push(group.clone());
+                    }
+                    Mark::End => {
+                        if let Some(group) = open.pop() {
+                            let b = &group.blend;
+                            let key = mask(b, &mut masks, layers, top + 1)?;
+                            let blend = gr_comp::Blend {
+                                mode: b.mode,
+                                alpha: b.alpha,
+                                shape_alpha: b.shape_alpha,
+                                soft_mask: key.map(|k| &masks[&k]),
+                            };
+                            let (parents, children) = layers.split_at_mut(top);
+                            parents[top - 1].end_group(&children[0], &blend)?;
+                        }
+                    }
+                    Mark::Skip => {}
+                }
+            }
+            let Some(order) = self.orders.get(i) else { break };
+            let top = depth + open.len();
+            let (path, rule, bounds, how) = pre.shapes[i].as_ref().map_err(Clone::clone)?;
+            let part = bounds.intersect(layers[top].area());
+            if let (How::Dabs(d), Shape::Specks(s)) = (how, &order.shape) {
+                let clip = match order.clip {
+                    Some(c) if !part.is_empty() => Some(self.clip(c, &pre.clips, area, &mut cache)?),
+                    _ => None,
+                };
+                budget.work((s.ends.len() + d.size() / 16) as u64 / 8)?;
+                held.onion.flush(&mut layers[top])?;
+                held.dabs.apply(d, &s.inks, &mut layers[top], (order.clip, clip));
+                continue;
+            }
+            if part.is_empty() {
+                continue;
+            }
+            if let (How::Cover(color), Some(c)) = (how, order.clip) {
+                held.dabs.flush(&mut layers[top]);
+                let cov = || self.clip(c, &pre.clips, area, &mut cache);
+                held.onion.fill(self, pre, (i as u32, c), *color, &mut layers[top], budget, cov)?;
+                continue;
+            }
+            held.flush(&mut layers[top])?;
+            let b = &order.blend;
+            // Sola, de un color y con el recorte entero encima: no necesita ni recorte ni capa.
+            let last = lone.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+                && open.is_empty()
+                && b.mode == Mode::Normal
+                && b.smask.is_none()
+                && order
+                    .clip
+                    .is_none_or(|c| self.clip_inner(pre, c).is_some_and(|inner| inner.intersect(part) == part));
+            let clip = match order.clip {
+                Some(c) if !last => Some(self.clip(c, &pre.clips, area, &mut cache)?),
+                _ => None,
+            };
+            if clip.as_ref().is_some_and(|c| c.is_empty()) {
+                continue;
+            }
+            // Cada banda recorre también la lista de guiones entera.
+            let dash = if let How::Dashed(d) = how { d.0.dash.len() } else { 0 };
+            budget.work((path.len().max(order.path.len()) + dash) as u64)?;
+            if last
+                && let (How::Flat(f, dx, dy), Some(out), Some(color)) = (how, out.as_deref_mut(), order.paint.solid())
+                && let Some(mut direct) = gr_comp::Direct::new(&mut layers[top], out, part, color, b.alpha)?
+                && f.each(*dx, *dy, part, |step| match step {
+                    Step::Run { y, x, len, v } => direct.run(y, x, len, v),
+                    Step::Same { y } => direct.same(y),
+                })?
+            {
+                continue;
+            }
+            let saved = match how {
+                How::Filled(c) => c.iter().find(|c| c.area == part),
+                _ => None,
+            };
+            let mut local = None;
+            let cov = if let Some(c) = saved {
+                c
+            } else if let How::Flat(f, dx, dy) = how
+                && f.fill(*dx, *dy, part, &mut spare)?
+            {
+                &spare
+            } else {
+                local.insert(match how {
+                    How::Dashed(d) => {
+                        // Cada banda descompone todo el trazo. Para los enormes basta una copia simultánea.
+                        let _guard = (order.path.len() >= 1 << 16).then(|| lock(&d.2));
+                        gr_raster::stroke(&order.path, &d.0, &d.1, part)?
+                    }
+                    How::Ink(ink) => ink.coverage(part)?,
+                    How::Split(s) => s.fill(*rule, part)?,
+                    // El área la corta por un lado: como cualquier otra figura.
+                    How::Flat(..) => gr_raster::fill(&order.placed(&pre.m, part)?, *rule, part)?,
+                    _ => gr_raster::fill(path, *rule, part)?,
+                })
+            };
+            if last
+                && let (Some(out), Some(color)) = (out.as_deref_mut(), order.paint.solid())
+                && gr_comp::paint_last(&mut layers[top], out, cov, color, b.alpha)?
+            {
+                if let Some(cov) = local {
+                    gr_raster::recycle(cov);
+                }
+                continue;
+            }
+            // Un color plano cuesta menos que mirar si se ve.
+            let seen = match order.paint.solid() {
+                None if open.is_empty() => self.visible(pre, i, cov),
+                _ => None,
+            };
+            let cov = seen.as_ref().unwrap_or(cov);
+            let key = mask(b, &mut masks, layers, top + 1)?;
+            let soft_mask = key.map(|k| &masks[&k]);
+            let blend = gr_comp::Blend { mode: b.mode, alpha: b.alpha, shape_alpha: b.shape_alpha, soft_mask };
+            let layer = &mut layers[top];
+            layer.label(i, matches!(how, How::Dashed(_)));
+            if *back == Matrix::IDENTITY || order.paint.solid().is_some() {
+                let source = Known(&*order.paint, &pre.opaque[i]);
+                gr_comp::paint(layer, cov, clip.as_deref(), &source, &blend)?;
+            } else {
+                gr_comp::paint(layer, cov, clip.as_deref(), &Warp(&*order.paint, back), &blend)?;
+            }
+            if let Some(cov) = local {
+                gr_raster::recycle(cov);
+            }
+        }
+        Ok(masks)
+    }
+
+    /// Las órdenes que en `area` están solas, un bit por orden: ninguna otra pinta en su caja, salvo antes y
+    /// cubriéndola entera (un fondo). Lo que pinte una así queda encima de todo y sus bordes no coinciden con los
+    /// de nadie, así que puede ir ya a la salida (`gr_comp::paint_last`). Vacío si en la banda hay tantas órdenes,
+    /// o tan montadas, que averiguarlo costaría más de lo que ahorra.
+    fn lone(&self, pre: &Prepared, area: IRect) -> Vec<u64> {
+        let mut boxes: Vec<(IRect, u32)> = Vec::new();
+        let mine = pre.within(area);
+        for at in 0..mine.map_or(pre.shapes.len(), <[u32]>::len) {
+            let i = mine.map_or(at, |m| m[at] as usize);
+            let Ok(shape) = &pre.shapes[i] else { return Vec::new() };
+            let b = shape.2.intersect(area);
+            if !b.is_empty() {
+                if boxes.len() == LONE {
+                    return Vec::new();
+                }
+                boxes.push((b, i as u32));
+            }
+        }
+        // De izquierda a derecha, cada una solo se compara con las que empiezan antes de que acabe.
+        boxes.sort_unstable_by_key(|b| b.0.x0);
+        let mut taken = vec![false; boxes.len()];
+        let mut work = 0;
+        let mut solid = (u32::MAX, None);
+        for (a, &(ra, ia)) in boxes.iter().enumerate() {
+            for (b, &(rb, ib)) in boxes.iter().enumerate().skip(a + 1) {
+                if rb.x0 >= ra.x1 {
+                    break;
+                }
+                work += 1;
+                if work > 16 * boxes.len() + 256 {
+                    return Vec::new();
+                }
+                if rb.y0 >= ra.y1 || ra.y0 >= rb.y1 {
+                    continue;
+                }
+                let ((under, i), (over, r)) = if ia < ib { ((a, ia), (b, rb)) } else { ((b, ib), (a, ra)) };
+                taken[under] = true;
+                if !taken[over] {
+                    if solid.0 != i {
+                        solid = (i, self.solid(pre, i as usize));
+                    }
+                    taken[over] = !solid.1.is_some_and(|inner: IRect| inner.intersect(r) == r);
+                }
+            }
+        }
+        let mut lone = vec![0u64; self.orders.len().div_ceil(64)];
+        for (_, &(_, i)) in taken.iter().zip(&boxes).filter(|t| !t.0) {
+            lone[i as usize / 64] |= 1 << (i % 64);
+        }
+        lone
+    }
+
+    /// Píxeles que la orden `i` cubre enteros con seguridad, sin bordes suyos ni de su recorte dentro: los de un
+    /// rectángulo recto.
+    fn solid(&self, pre: &Prepared, i: usize) -> Option<IRect> {
+        let Ok((path, _, _, How::Fill)) = &pre.shapes[i] else { return None };
+        let own = inner(path)?;
+        match self.orders[i].clip {
+            Some(c) => Some(own.intersect(self.clip_inner(pre, c)?)),
+            None => Some(own),
+        }
+    }
+
+    /// Píxeles que el recorte `c` deja pasar enteros: los de dentro de todos sus rectángulos. `None` si él o alguno
+    /// de sus antepasados no es un rectángulo recto, o si son muchos.
+    fn clip_inner(&self, pre: &Prepared, mut c: u32) -> Option<IRect> {
+        let mut all: Option<IRect> = None;
+        for _ in 0..8 {
+            let Ok((path, _, _, How::Fill)) = pre.clips.get(c as usize)? else { return None };
+            let own = inner(path)?;
+            all = Some(all.map_or(own, |a| a.intersect(own)));
+            match self.clips.get(c as usize)?.parent {
+                Some(up) => c = up,
+                None => return all,
+            }
+        }
+        None
+    }
+
+    /// Cobertura del recorte `id` en `area`: la suya intersecada con la de sus antepasados. Se sube hasta
+    /// el primero ya calculado en esta banda y se baja intersecando: sin recursión. Solo se recuerda el
+    /// nodo pedido, no los intermedios: una cadena de 200.000 recortes ocupa lo que uno.
+    fn clip(
+        &self,
+        id: u32,
+        ready: &[Ready],
+        area: IRect,
+        cache: &mut HashMap<u32, Arc<Coverage>>,
+    ) -> Result<Arc<Coverage>> {
+        let mut chain = Vec::new();
+        let mut at = Some(id);
+        let mut cov = None;
+        while let Some(i) = at {
+            if let Some(c) = cache.get(&i) {
+                cov = Some(c.clone());
+                break;
+            }
+            chain.push(i);
+            at = self.clips[i as usize].parent;
+        }
+        for &i in chain.iter().rev() {
+            let (path, rule, bounds, how) = ready[i as usize].as_ref().map_err(Clone::clone)?;
+            let part = match &cov {
+                Some(up) => bounds.intersect(up.area),
+                None => bounds.intersect(area),
+            };
+            // Con el antepasado ya vacío no hay nada que calcular.
+            let own = if cov.as_ref().is_some_and(|c| c.is_empty()) {
+                Coverage::empty(part)
+            } else if let How::Split(s) = how {
+                s.fill(*rule, part)?
+            } else {
+                gr_raster::fill(path, *rule, part)?
+            };
+            cov = Some(Arc::new(match &cov {
+                Some(up) => gr_comp::product(up, &own)?,
+                None => own,
+            }));
+        }
+        let cov = cov.ok_or(Error::Limit("recorte"))?;
+        if cache.len() >= MAX_CLIPS_CACHED {
+            cache.clear();
+        }
+        cache.insert(id, cov.clone());
+        Ok(cov)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Quitar el hueco deja lo demás igual, también dentro de un tramo con valores.
+    #[test]
+    fn carved_coverage() {
+        let area = IRect::new(2, 3, 12, 6);
+        let mut cov = Coverage::full(area);
+        cov.spans[1].at = 0;
+        cov.values = (1..=10).map(|v| v as f32 / 16.0).collect();
+        for hole in [IRect::new(5, 4, 8, 6), IRect::new(0, 3, 20, 5), IRect::new(2, 0, 4, 9), IRect::new(12, 3, 14, 6)]
+        {
+            let cut = carve(&cov, hole);
+            for y in 3..6 {
+                let (mut a, mut b) = ([0.0; 14], [0.0; 14]);
+                cov.dense_row(y, 0, &mut a);
+                cut.dense_row(y, 0, &mut b);
+                (hole.x0..hole.x1.min(14))
+                    .filter(|_| (hole.y0..hole.y1).contains(&y))
+                    .for_each(|x| a[x as usize] = 0.0);
+                assert_eq!(a, b, "{hole:?} {y}");
+            }
+        }
+    }
+
+    /// Lo que hay dentro de un grupo no tapa lo de fuera, tampoco si la época se corta con el grupo abierto.
+    #[test]
+    fn open_groups_hide_nothing_outside() {
+        let mut square = Path::new();
+        square.rect(0.0, 0.0, 200.0, 200.0);
+        let order = Order {
+            path: Arc::new(square),
+            shape: Shape::Fill(FillRule::NonZero),
+            ctm: Matrix::IDENTITY,
+            paint: Arc::new(Solid([1.0; 4])),
+            blend: Blend::NORMAL,
+            clip: None,
+        };
+        let blend = Blend { alpha: 0.5, ..Blend::NORMAL };
+        let group =
+            || Mark::Begin(Group { isolated: true, knockout: false, cmyk: false, blind: true, blend: blend.clone() });
+        let hiders = |marks: Vec<(u32, Mark)>| {
+            let tape = Tape { orders: vec![order.clone(); 3], marks, ..Tape::default() };
+            tape.prepare(&Matrix::IDENTITY, IRect::new(0, 0, 200, 200)).hiders.iter().map(|h| h.0).collect::<Vec<_>>()
+        };
+        assert_eq!(hiders(vec![]), [2, 1, 0]);
+        assert_eq!(hiders(vec![(1, group())]), [0]);
+        assert_eq!(hiders(vec![(1, group()), (2, Mark::End)]), [2, 0]);
+        // El grupo que se cierra aquí viene de la época anterior.
+        assert_eq!(hiders(vec![(1, Mark::End), (2, group())]), [1]);
+        assert_eq!(hiders(vec![(0, group()), (1, group()), (2, Mark::End)]), [0u32; 0]);
+    }
+
+    /// Las figuras solas van directamente a la salida: tiene que salir lo mismo que componiéndolas en la capa.
+    #[test]
+    fn lone_figures_straight_to_the_output() {
+        let (w, h) = (300usize, 150usize);
+        let blob = |x: f64, y: f64, s: f64| {
+            let mut p = Path::new();
+            p.move_to(Point { x, y });
+            p.curve_to(
+                Point { x: x + s, y: y - s },
+                Point { x: x + 2.0 * s, y: y + s },
+                Point { x: x + s, y: y + 2.0 * s },
+            );
+            // Con bastantes puntos para que se guarde aplanada, y un lado recto de varias filas.
+            for (dx, dy) in [(-0.3, 1.1), (-0.3, 0.4), (-0.2, 0.3)] {
+                p.line_to(Point { x: x + dx * s, y: y + dy * s });
+            }
+            p.close();
+            p
+        };
+        let rect = |x: f64, y: f64, w: f64, h: f64| {
+            let mut p = Path::new();
+            p.rect(x, y, w, h);
+            p
+        };
+        let mut tape = Tape { fine: true, ..Tape::default() };
+        tape.clips.push(Clip {
+            path: Arc::new(rect(150.5, 20.0, 100.0, 100.0)),
+            rule: FillRule::NonZero,
+            ctm: Matrix::IDENTITY,
+            parent: None,
+        });
+        let mut add = |path: Path, color: Rgba, alpha: f32, clip: Option<u32>| {
+            tape.orders.push(Order {
+                path: Arc::new(path),
+                shape: Shape::Fill(FillRule::NonZero),
+                ctm: Matrix::IDENTITY,
+                paint: Arc::new(Solid(color)),
+                blend: Blend { alpha, ..Blend::NORMAL },
+                clip,
+            });
+        };
+        // Un fondo que no llega a todo, letras sobre él y sobre el papel, dos que se pisan, una a caballo del
+        // borde del fondo, una dentro de un recorte y otra cortada por él.
+        add(rect(10.3, 10.6, 120.0, 130.0), [0.9, 0.8, 0.2, 1.0], 1.0, None);
+        for i in 0..12 {
+            add(blob(20.0 + 23.7 * i as f64, 30.3 + 6.1 * i as f64, 7.0), [0.1, 0.0, 0.3, 1.0], 1.0, None);
+        }
+        add(blob(40.0, 100.0, 9.0), [0.0, 0.5, 0.0, 1.0], 0.5, None);
+        add(blob(46.0, 104.0, 9.0), [0.5, 0.0, 0.0, 1.0], 1.0, None);
+        add(blob(125.0, 60.2, 6.0), [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        add(blob(190.0, 50.0, 8.0), [0.0, 0.2, 0.9, 1.0], 1.0, Some(0));
+        add(blob(245.0, 80.0, 8.0), [0.0, 0.2, 0.9, 1.0], 0.7, Some(0));
+        let budget = Budget::new(1 << 30, 1 << 40);
+        let got = tape.replay(w, h, 1, &budget).unwrap();
+        // Lo mismo, todo por la capa.
+        let page = IRect::new(0, 0, w as i32, h as i32);
+        let pre = tape.prepare(&Matrix::IDENTITY, page);
+        assert!(tape.lone(&pre, page).iter().any(|&w| w != 0));
+        assert!(pre.shapes.iter().filter(|s| matches!(s, Ok((.., How::Flat(..))))).count() > 10);
+        let mut want = Vec::new();
+        let rows = band_rows(w, 1);
+        for y0 in (0..h).step_by(rows) {
+            let area = IRect::new(0, y0 as i32, w as i32, (y0 + rows).min(h) as i32);
+            let mut layers = vec![Layer::new(area).unwrap()];
+            layers[0].track(false).unwrap();
+            let masks = tape.draw_whole(&pre, area, &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
+            samples::refine(&tape, &pre, &mut layers, &masks).unwrap();
+            want.extend(gr_comp::resolve(&layers[0], 1).unwrap());
+        }
+        assert!(got == want);
+        assert!(got.iter().any(|&v| v != 255));
+    }
+
+    #[test]
+    fn distributed_fills_keep_band_cuts() {
+        let mut path = Path::new();
+        path.rect(1.7, 61.2, 6.1, 9.5);
+        path.rect(2.4, 63.1, 2.3, 5.2);
+        let mut pre = Tape::default().prepare(&Matrix::IDENTITY, IRect::new(0, 0, 8, 128));
+        let b = IRect::new(1, 61, 8, 71);
+        pre.shapes = (0..1024).map(|_| Ok((path.clone(), FillRule::EvenOdd, b, How::Fill))).collect();
+        pre.distribute(64, 128);
+        let expected = [IRect::new(1, 61, 8, 64), IRect::new(1, 64, 8, 71)]
+            .map(|part| gr_raster::fill(&path, FillRule::EvenOdd, part).unwrap());
+        for shape in pre.shapes {
+            let Ok((_, _, _, How::Filled(c))) = shape else { panic!("faltan las coberturas") };
+            assert_eq!(c.as_ref(), expected);
+        }
+    }
+}

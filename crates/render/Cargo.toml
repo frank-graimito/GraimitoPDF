@@ -1,0 +1,18 @@
+[package]
+name = "gr-render"
+description = "Intérprete de contenido, color, sombreados, patrones, imágenes y anotaciones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }
+gr-filters = { workspace = true }
+gr-psfn = { workspace = true }
+gr-paint = { workspace = true }
+gr-raster = { workspace = true }
+gr-comp = { workspace = true }
+gr-codecs = { workspace = true }
+gr-font = { workspace = true }
+gr-doc = { workspace = true }

@@ -1,0 +1,10 @@
+[package]
+name = "gr-codecs"
+description = "Códecs de imagen: DCT, CCITT, JBIG2 y JPX"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

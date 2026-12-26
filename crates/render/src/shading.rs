@@ -1,0 +1,283 @@
+//! Sombreados: operador `sh` y patrones de tipo 2 (§8.7.4), de los objetos del fichero a `gr_paint`.
+use crate::color::{Ink, Space};
+use crate::group::numbers;
+use crate::interp::Interp;
+use crate::tape::{Blend, Order, Shape};
+use gr_base::{Error, FillRule, IRect, Matrix, Paint, Path, Rect, Result, Rgba};
+use gr_doc::{Dict, Obj};
+use gr_paint::{Geometry, Look, Mesh, MeshKind, MeshSpec, Shading};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Datos de una malla, descomprimidos.
+const MAX_MESH: usize = 512 << 20;
+/// Antepasados de un recorte que se miran para saber qué parte de la página se ve: con menos, la caja sale
+/// mayor de lo justo, nunca menor.
+const MAX_CLIPS: usize = 64;
+/// Patrones recordados.
+const MAX_CACHED: usize = 256;
+/// Dónde puede caer algo que no se dibuja sobre la página, sino en una celda.
+const FAR: i32 = 1 << 14;
+
+const BAD: Error = Error::Syntax("sombreado");
+
+/// Patrón, como objeto, y espacio en el que se usa.
+type Key = (u32, [u64; 6], [i32; 4]);
+
+/// Lo que recuerdan sombreados e imágenes.
+#[derive(Default)]
+pub(crate) struct Shadings {
+    patterns: HashMap<Key, Arc<dyn Paint>>,
+}
+
+pub(crate) fn matrix(v: &[f64]) -> Option<Matrix> {
+    match *v {
+        [a, b, c, d, e, f] if v.iter().all(|v| v.is_finite()) => Some(Matrix::new(a, b, c, d, e, f)),
+        _ => None,
+    }
+}
+
+/// `ca` del /ExtGState de un patrón. ponytail: es lo único que se aplica de él; modo y máscara tendrían que
+/// viajar en la orden, y en los corpus nadie los pone.
+struct Faded(Arc<dyn Paint>, f32);
+
+impl Paint for Faded {
+    fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+        self.0.row(x, y, out);
+        out.iter_mut().flatten().for_each(|v| *v *= self.1);
+    }
+}
+
+impl Interp<'_> {
+    /// Píxeles que deja ver el recorte vigente.
+    pub(crate) fn visible(&self) -> IRect {
+        let mut seen = self.fx.page.map_or(IRect::new(-FAR, -FAR, FAR, FAR), |p| {
+            IRect::new(p.x0.floor() as i32, p.y0.floor() as i32, p.x1.ceil() as i32, p.y1.ceil() as i32)
+        });
+        let mut at = self.gs.clip;
+        for _ in 0..MAX_CLIPS {
+            let Some(c) = at.and_then(|i| self.tape.clips.get(i as usize)) else { break };
+            seen = c.path.bounds().transform(&c.ctm).pixels(seen);
+            at = c.parent;
+        }
+        seen
+    }
+
+    /// Pinta `path` con `paint` y la opacidad y el modo de los rellenos.
+    pub(crate) fn fill_with(&mut self, path: Path, ctm: Matrix, paint: Arc<dyn Paint>) -> Result<()> {
+        if self.layers_hidden() {
+            return Ok(());
+        }
+        self.budget.take(size_of::<Order>() as u64)?;
+        let gs = &self.gs;
+        self.tape.orders.push(Order {
+            path: Arc::new(path),
+            shape: Shape::Fill(FillRule::NonZero),
+            ctm,
+            paint,
+            blend: Blend {
+                mode: gs.blend,
+                alpha: gs.alpha_fill,
+                shape_alpha: gs.alpha_is_shape,
+                smask: gs.smask.clone(),
+            },
+            clip: gs.clip,
+        });
+        Ok(())
+    }
+
+    /// `sh`: el sombreado en todo el recorte vigente. Uno roto no pinta nada.
+    pub(crate) fn shade_op(&mut self, ops: &[Obj], res: &Dict) -> Result<()> {
+        let Some(o) = self.resource(res, b"Shading", ops)? else { return Ok(()) };
+        let area = self.visible();
+        if area.is_empty() {
+            return Ok(());
+        }
+        let clip = self.gs.clip;
+        // /BBox recorta con su cobertura, como cualquier trazado.
+        if let Some(&[x0, y0, x1, y1]) = o.as_dict().map(|d| numbers(self.doc, d, b"BBox")).transpose()?.as_deref() {
+            let mut p = Path::new();
+            p.rect(x0, y0, x1 - x0, y1 - y0);
+            self.push_clip(Arc::new(p), FillRule::NonZero)?;
+        }
+        if let Some(paint) = self.shading(&o, res, &self.gs.ctm.clone(), area, false)? {
+            let mut p = Path::new();
+            p.rect(area.x0 as f64, area.y0 as f64, area.width() as f64, area.height() as f64);
+            self.fill_with(p, Matrix::IDENTITY, paint)?;
+        }
+        self.gs.clip = clip;
+        Ok(())
+    }
+
+    /// `scn`/`SCN` con el nombre de un patrón de tipo 2: queda como tinta y devuelve `true`.
+    pub(crate) fn shading_pattern(&mut self, op: &[u8], ops: &[Obj], res: &Dict) -> Result<bool> {
+        let Some(Obj::Name(name)) = ops.last() else { return Ok(false) };
+        let Obj::Dict(patterns) = self.doc.at(self.resource_category(res, b"Pattern"), b"Pattern")? else {
+            return Ok(false);
+        };
+        let Some(entry) = patterns.get(name) else { return Ok(false) };
+        let Obj::Dict(d) = self.doc.resolve(entry)? else { return Ok(false) };
+        if self.doc.at(&d, b"PatternType")?.as_int() != Some(2) {
+            return Ok(false);
+        }
+        let home = self.gs.home;
+        // La textura trae su propia caja en fx.page. Al repetir la celda
+        // directamente, su /BBox viaja en el recorte de cada copia.
+        let clip = self.gs.clip;
+        if !self.fx.tiled {
+            self.gs.clip = None;
+        }
+        let area = self.visible();
+        self.gs.clip = clip;
+        let key = entry.as_ref().map(|r| {
+            (
+                r.num,
+                [home.a, home.b, home.c, home.d, home.e, home.f].map(f64::to_bits),
+                [area.x0, area.y0, area.x1, area.y1],
+            )
+        });
+        let paint = match key.and_then(|k| self.shadings.patterns.get(&k)) {
+            Some(p) => p.clone(),
+            None => {
+                let m = matrix(&numbers(self.doc, &d, b"Matrix")?).unwrap_or(Matrix::IDENTITY).then(&home);
+                let o = self.doc.at(&d, b"Shading")?;
+                let Some(mut paint) = self.shading(&o, res, &m, area, true)? else { return Ok(false) };
+                if let Some(ca) = self.doc.at(&d, b"ExtGState")?.as_dict().and_then(|g| g.get(b"ca")?.as_f64()) {
+                    paint = Arc::new(Faded(paint, ca.clamp(0.0, 1.0) as f32));
+                }
+                if let Some(k) = key {
+                    if self.shadings.patterns.len() >= MAX_CACHED {
+                        self.shadings.patterns.clear();
+                    }
+                    self.shadings.patterns.insert(k, paint.clone());
+                }
+                paint
+            }
+        };
+        let ink = if op[0] == b's' { &mut self.gs.fill } else { &mut self.gs.stroke };
+        *ink = Ink { paint, ..ink.clone() };
+        Ok(true)
+    }
+
+    /// Pintura de un diccionario de sombreado, con `m` de su espacio a píxeles. `None` si está roto.
+    fn shading(
+        &mut self,
+        o: &Obj,
+        res: &Dict,
+        m: &Matrix,
+        area: IRect,
+        pattern: bool,
+    ) -> Result<Option<Arc<dyn Paint>>> {
+        self.budget.work(100)?;
+        let Some(d) = o.as_dict() else { return Ok(None) };
+        let Space::Color(space) = self.space(d.get(b"ColorSpace").unwrap_or(&Obj::Null), res)? else {
+            return Ok(None);
+        };
+        if !space.marks() {
+            return Ok(None);
+        }
+        match self.build_shading(o, d, space, m, area, pattern) {
+            Ok(p) => Ok(Some(p)),
+            Err(e @ Error::Limit(_)) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn build_shading(
+        &mut self,
+        o: &Obj,
+        d: &Dict,
+        space: gr_paint::ColorSpace,
+        m: &Matrix,
+        area: IRect,
+        pattern: bool,
+    ) -> Result<Arc<dyn Paint>> {
+        let doc = self.doc;
+        let numbers = |key: &[u8]| numbers(doc, d, key);
+        let int = |key: &[u8]| doc.at(d, key).map(|v| v.as_f64().unwrap_or(0.0) as i64);
+        let shading_type = int(b"ShadingType")?;
+        let inputs = if shading_type == 1 { 2 } else { 1 };
+        let raw = d.get(b"Function").unwrap_or(&Obj::Null);
+        // Rechazar dominios incompatibles antes de reservar las muestras.
+        let mut function = |o: &Obj| {
+            let f = doc.resolve(o)?;
+            let domain = doc.at(f.as_dict().ok_or(BAD)?, b"Domain")?;
+            if !domain.as_array().is_some_and(|a| a.len() == 2 * inputs) {
+                return Err(BAD);
+            }
+            self.colors.function(doc, self.budget, o)
+        };
+        let functions = match doc.resolve(raw)? {
+            Obj::Null => Vec::new(),
+            Obj::Array(a) if a.len() <= 32 => a.iter().map(function).collect::<Result<_>>()?,
+            _ => vec![function(raw)?],
+        };
+        let charge = |area: IRect, cost: u64| {
+            self.budget.work(cost.saturating_mul(area.width() as u64).saturating_mul(area.height() as u64).div_ceil(16))
+        };
+        let background = Some(numbers(b"Background")?).filter(|b| pattern && b.len() == space.comps());
+        // Con `sh` la caja ya va en el recorte.
+        let bbox = match numbers(b"BBox")?[..] {
+            [a, b, c, d] if pattern => Some(Rect { x0: a.min(c), y0: b.min(d), x1: a.max(c), y1: b.max(d) }),
+            _ => None,
+        };
+        let look = Look { space, functions, background, bbox };
+        let domain = || Ok::<_, Error>(numbers(b"Domain")?.try_into().unwrap_or([0.0, 1.0]));
+        let extend = || -> Result<[bool; 2]> {
+            let e = doc.at(d, b"Extend")?;
+            let at = |i: usize| -> Result<bool> {
+                let o = e.as_array().and_then(|a| a.get(i)).unwrap_or(&Obj::Null);
+                Ok(doc.resolve(o)?.as_bool().unwrap_or(false))
+            };
+            Ok([at(0)?, at(1)?])
+        };
+        let geometry = match shading_type {
+            1 => Geometry::Function {
+                domain: numbers(b"Domain")?.try_into().unwrap_or([0.0, 1.0, 0.0, 1.0]),
+                matrix: matrix(&numbers(b"Matrix")?).unwrap_or(Matrix::IDENTITY),
+            },
+            2 => Geometry::Axial {
+                coords: numbers(b"Coords")?.try_into().map_err(|_| BAD)?,
+                domain: domain()?,
+                extend: extend()?,
+            },
+            3 => Geometry::Radial {
+                coords: numbers(b"Coords")?.try_into().map_err(|_| BAD)?,
+                domain: domain()?,
+                extend: extend()?,
+            },
+            kind @ 4..=7 => {
+                let bits = |key: &[u8]| Ok::<_, Error>(u8::try_from(int(key)?).unwrap_or(0));
+                let kind = match kind {
+                    4 => MeshKind::Free { flag_bits: bits(b"BitsPerFlag")? },
+                    5 => MeshKind::Lattice { columns: usize::try_from(int(b"VerticesPerRow")?).unwrap_or(0) },
+                    6 => MeshKind::Coons { flag_bits: bits(b"BitsPerFlag")? },
+                    _ => MeshKind::Tensor { flag_bits: bits(b"BitsPerFlag")? },
+                };
+                let data = doc.stream(o.as_stream().ok_or(BAD)?, MAX_MESH)?.data.into_owned();
+                let len = data.len() as u64;
+                self.budget.work(len)?;
+                let spec = MeshSpec {
+                    kind,
+                    coord_bits: bits(b"BitsPerCoordinate")?,
+                    comp_bits: bits(b"BitsPerComponent")?,
+                    decode: numbers(b"Decode")?,
+                    data,
+                };
+                let mesh = Mesh::new(&look, spec, &Matrix::IDENTITY, m)?;
+                let area = mesh.bounds().intersect(area);
+                charge(area, mesh.cost())?;
+                let size = (area.width() as u64).saturating_mul(area.height() as u64).saturating_mul(8);
+                self.budget.take(len.saturating_add(size))?;
+                let paint = mesh.raster(area, self.budget);
+                self.budget.give(if paint.is_err() { len + size } else { len });
+                return Ok(Arc::new(paint?));
+            }
+            _ => return Err(BAD),
+        };
+        let shading = Shading::new(&look, &geometry, &Matrix::IDENTITY, m)?;
+        charge(area, shading.cost())?;
+        self.budget.take(shading.compiled_bytes())?;
+        Ok(Arc::new(shading))
+    }
+}

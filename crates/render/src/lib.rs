@@ -1,0 +1,201 @@
+//! Intérprete de contenido y cinta de órdenes. COSTURAS: dónde se engancha cada carril.
+//!
+//! El camino de una página: `render` → `Interp` (interp.rs) lee operadores y escribe una `Tape` (tape.rs) de
+//! `Order { path, shape, ctm, paint, blend, clip }` → `Tape::replay` la dibuja por bandas en paralelo a
+//! escala `k` (1, 2 o 4 subpíxeles por eje) con `gr_raster::fill` + `gr_comp::paint` y promedia con
+//! `gr_comp::resolve`. Nada de lo que sigue obliga a tocar ese esqueleto.
+//!
+//! - **Rasterizador** (`gr-raster`, ya enlazado): `fill` y `stroke_outline` en `Tape::replay`; los trazos con
+//!   guiones van por `stroke`, banda a banda, para que los guiones menores que el píxel se integren.
+//! - **Transparencia** (group.rs, mask.rs): un grupo son dos marcas en la cinta (`tape::Mark`) alrededor
+//!   de sus órdenes; `Interp::begin_group` / `end_group` las ponen y las quitan si la capa no hace falta.
+//!   `stroke_group` junta relleno y trazo de un `B` (el texto en modo 2 puede usarlo igual). La máscara
+//!   suave viaja interpretada en `tape::Blend::smask` y cada banda la dibuja una vez.
+//! - **Color** (color.rs): `Interp::color_op` atiende todos los operadores y `Interp::space` da el espacio de un
+//!   objeto, con Default* y caché. `color::function` es el único sitio que convierte una función PDF para
+//!   `gr-psfn`. El resultado siempre es una `Arc<dyn Paint>` en `GState::fill` / `stroke`; la opacidad (`ca`,
+//!   `CA`) no va en la pintura.
+//! - **Sombreados** (shading.rs): `sh` y patrones de tipo 2. Un sombreado es una `Paint` en espacio de
+//!   dispositivo a escala 1 (`tape::Zoom` la adapta a `k`); `sh` emite una orden cuyo trazado es la caja del
+//!   recorte vigente.
+//! - **Mosaicos** (tile.rs): `scn` con el nombre de un patrón de tipo 1. No se interpreta hasta que una figura lo
+//!   enseña: o se ejecuta la celda en cada casilla, o se dibuja un periodo como textura (texture.rs).
+//! - **Formularios** (nested.rs): si un `Do` llevaría a muchísimas invocaciones, cada formulario que se repite se
+//!   dibuja una vez como textura. Si no, `Interp::form` lo ejecuta, o repite lo que dejó en otra página (repeat.rs).
+//! - **Imágenes** (image.rs): `Do` y `BI`. Lo grande que acabe en Flate se lee por filas; los códecs se enganchan
+//!   en `image::codec`, y su error omite la imagen, no la página. La imagen es una `Paint` y su orden, el
+//!   cuadrado unidad con la CTM.
+//! - **Texto**: `BT ET Td TD Tm T* Tj TJ ' "` caen hoy en el `_ => {}` de `Interp::op`. El estado de texto
+//!   (`GState::text`: Tc Tw Tz TL Tf Tr Ts) ya se guarda y restaura con `q`/`Q`. Cada glifo es una orden
+//!   `Shape::Fill` con el contorno de `gr-font`; Type 3 ejecuta su CharProc con `Interp::form`.
+//! - **Anotaciones**: tras `Interp::page`, en `render`: por cada /Annots visible, `Interp::form` con su
+//!   flujo /AP /N y la matriz que encaja /BBox en /Rect.
+//! - **Épocas** (epochs.rs): el contenido se infla y se interpreta por trozos. Entre dos operadores, si la
+//!   cinta de la página ya es grande, `Interp::cut` la dibuja sobre un `tape::Canvas` que persiste y la vacía.
+//! - **Elección de `k`**: 1 salvo que se fuerce (`pick_k`), y entonces los píxeles donde coinciden bordes
+//!   de varias figuras se repasan con 8 × 8 muestras (samples.rs). Forzar `k` deja la página sin repaso.
+//! - **Límites**: `MAX_WORK` y `MAX_MEM` (un `Budget` por página) y `MAX_MASKS` en group.rs. Pasarse es
+//!   un `Error::Limit`, nunca un dibujo a medias.
+mod color;
+mod group;
+mod image;
+mod interp;
+mod mask;
+mod nested;
+mod onion;
+mod repeat;
+mod shading;
+mod specks;
+mod state;
+mod tape;
+mod texture;
+mod tile;
+
+use interp::epochs_limit;
+
+pub use color::{Ink, Space};
+pub use gr_raster::StrokeStyle;
+pub use state::{Cap, GState, Join, SoftMask, TextState};
+pub use tape::{Blend, Clip, Group, Mark, Order, Shape, Tape};
+
+use gr_base::{Budget, Error, Matrix, Result};
+use gr_doc::{Doc, Page};
+
+/// Trabajo por página: operadores, invocaciones y subpíxeles compuestos. Por calibrar con los corpus.
+const MAX_WORK: u64 = 4_000_000_000;
+/// Memoria retenida por página (contenido inflado, cinta, pila de estados).
+const MAX_MEM: u64 = 1 << 30;
+/// Lado máximo en píxeles.
+const MAX_SIDE: usize = 1 << 16;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Fuerza la escala de composición (1, 2 o 4), sin repaso por muestras; `None`: la de `pick_k`, con él.
+    pub k: Option<usize>,
+}
+
+/// Tamaño de la página tal como se ve, en puntos: con /Rotate y /UserUnit aplicados.
+pub fn page_size(page: &Page) -> (f64, f64) {
+    let (w, h) = ((page.bbox.x1 - page.bbox.x0) * page.user_unit, (page.bbox.y1 - page.bbox.y0) * page.user_unit);
+    if page.rotate % 180 == 0 { (w, h) } else { (h, w) }
+}
+
+/// Matriz que lleva el espacio de usuario de la página a `w × h` píxeles, con `y` hacia abajo y la esquina
+/// superior izquierda de lo que se ve en el origen. Si al lado menor le falta o le sobra menos de un píxel para
+/// ser proporcional, es que viene redondeado, y la escala es la del mayor en los dos ejes: redondear el tamaño
+/// de la imagen no deforma la página. La última fila o columna puede quedar cubierta a medias.
+pub fn base_matrix(page: &Page, w: usize, h: usize) -> Matrix {
+    let b = page.bbox;
+    let (bw, bh, mut w, mut h) = (b.x1 - b.x0, b.y1 - b.y0, w as f64, h as f64);
+    let (pw, ph) = if page.rotate % 180 == 0 { (bw, bh) } else { (bh, bw) };
+    let (exact_w, exact_h) = (h * pw / ph, w * ph / pw);
+    if pw >= ph && (exact_h - h).abs() < 1.0 {
+        h = exact_h;
+    } else if pw < ph && (exact_w - w).abs() < 1.0 {
+        w = exact_w;
+    }
+    match page.rotate {
+        90 => Matrix::new(0.0, h / bw, w / bh, 0.0, -b.y0 * (w / bh), -b.x0 * (h / bw)),
+        180 => Matrix::new(-w / bw, 0.0, 0.0, h / bh, b.x1 * (w / bw), -b.y0 * (h / bh)),
+        270 => Matrix::new(0.0, -h / bw, -w / bh, 0.0, b.y1 * (w / bh), b.x1 * (h / bw)),
+        _ => Matrix::new(w / bw, 0.0, 0.0, -h / bh, -b.x0 * (w / bw), b.y1 * (h / bh)),
+    }
+}
+
+/// Escala de composición cuando no se fuerza: 1. Lo que una escala mayor arreglaría, los píxeles donde
+/// coinciden bordes de varias figuras, se repasa solo en ellos (`Tape::fine`, samples.rs).
+fn pick_k(_tape: &Tape, _w: usize, _h: usize) -> usize {
+    1
+}
+
+/// Interpreta la página y devuelve su cinta, con las órdenes en píxeles de una página de `w × h`.
+pub fn interpret(doc: &Doc, page: &Page, w: usize, h: usize, budget: &Budget) -> Result<Tape> {
+    walk(doc, page, (w, h), None, budget).map(|(tape, _)| tape)
+}
+
+/// Lo que queda por dibujar al acabar de interpretar y, con `k`, la página con lo que ya se haya dibujado.
+fn walk(
+    doc: &Doc,
+    page: &Page,
+    (w, h): (usize, usize),
+    k: Option<Option<usize>>,
+    budget: &Budget,
+) -> Result<(Tape, Option<tape::Canvas>)> {
+    let mut it = interp::Interp::new(doc, budget, base_matrix(page, w, h));
+    it.fx.page = Some(gr_base::Rect { x0: 0.0, y0: 0.0, x1: w as f64, y1: h as f64 });
+    if let Some(k) = k {
+        it.target = Some((w, h, k));
+        it.tape.direct = true;
+        // Sin escala forzada, los píxeles donde coinciden bordes se repasan por muestras (samples.rs).
+        it.tape.fine = k.is_none();
+    }
+    let res = doc.resolve(&page.resources)?;
+    let empty = gr_doc::Dict::default();
+    it.layers_load();
+    let group = it.page_group(&page.dict)?;
+    it.page(page.dict.get(b"Contents").unwrap_or(&gr_doc::Obj::Null), res.as_dict().unwrap_or(&empty))?;
+    it.end_group(group);
+    // Un fallo del contenido es de la página; el de una anotación se queda en ella.
+    it.settle()?;
+    it.images.at_once = true;
+    it.annotations(page, res.as_dict().unwrap_or(&empty));
+    Ok(it.finish())
+}
+
+/// Bytes de una página cuya memoria se estrena mientras se interpreta.
+const PAPER: std::ops::RangeInclusive<usize> = 8 << 20..=64 << 20;
+
+/// Memoria para `len` bytes ya estrenada, en un hilo aparte: el intérprete trabaja solo y los demás están parados. Si la
+/// estrenan las bandas, ocho hilos se estorban en el sistema y tardan el doble que uno que la pide de una vez.
+fn paper(len: usize) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    if !PAPER.contains(&len) || gr_base::pool::threads() == 1 {
+        return None;
+    }
+    let make = move || {
+        let mut out = Vec::<u8>::new();
+        if out.try_reserve_exact(len).is_ok() {
+            warm(out.spare_capacity_mut());
+        }
+        out
+    };
+    std::thread::Builder::new().spawn(make).ok()
+}
+
+/// Pide al sistema las páginas de `m` de una vez. Es solo un aviso: si no lo atiende, llegan al escribirlas.
+fn warm(m: &mut [std::mem::MaybeUninit<u8>]) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const WILLNEED: i32 = 3;
+        let skip = m.as_ptr().align_offset(16 << 10).min(m.len());
+        let m = &mut m[skip..];
+        // SAFETY: es memoria nuestra y el aviso no cambia lo que contiene.
+        unsafe { madvise(m.as_mut_ptr().cast(), m.len(), WILLNEED) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = m;
+}
+
+/// Dibuja la página en `w × h` píxeles: RGB8, fila a fila, sobre blanco.
+pub fn render(doc: &Doc, page: &Page, w: usize, h: usize, opts: &Options) -> Result<Vec<u8>> {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return Err(Error::Limit("tamaño de salida"));
+    }
+    if opts.k.is_some_and(|k| !matches!(k, 1 | 2 | 4)) {
+        return Err(Error::Unsupported("escala de composición"));
+    }
+    let budget = Budget::new(MAX_MEM, MAX_WORK);
+    let paper = paper(3 * w * h);
+    let (tape, canvas) = walk(doc, page, (w, h), Some(opts.k), &budget)?;
+    let paper = paper.and_then(|p| p.join().ok()).unwrap_or_default();
+    match canvas {
+        None => tape.replay_on(paper, w, h, opts.k.unwrap_or_else(|| pick_k(&tape, w, h)), &budget),
+        Some(mut canvas) => {
+            canvas.replay(&tape, &budget)?;
+            tape.failed()?;
+            canvas.finish()
+        }
+    }
+}

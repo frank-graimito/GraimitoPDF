@@ -1,0 +1,1508 @@
+//! Imágenes: `Do` y `BI` (§8.9), de los objetos del fichero a `gr_paint`.
+//!
+//! Los datos llegan de dos maneras. Lo que ocupa poco se descomprime de una vez y se recuerda, porque suele
+//! repetirse. Lo grande que acabe en Flate pasa por filas hasta los píxeles que se ven, sin inflarse entero: en
+//! paralelo y leyendo el fichero por trozos ([`flow_ahead`]) si además se reduce, y si no, en serie ([`flow`]).
+//! Los códecs entregan la imagen completa. COSTURA códecs: [`codec`].
+use crate::color::{Space, optional};
+use crate::group::numbers;
+use crate::interp::Interp;
+use crate::state::SoftMask;
+use crate::tape::{Blend, Order, Shape, Tape};
+use crate::tile::same;
+use gr_base::{Budget, Error, FillRule, Matrix, Paint, Path, Rect, Result, Rgba, Solid, pool};
+use gr_codecs::{Limits, ccitt, dct, jbig2, jpx};
+use gr_doc::{Bytes, Dict, Doc, Lexer, Obj, Stream, Token, is_space};
+use gr_filters::{InflateReader, PredictorParams, inflate_ahead, png_row, png_rows, predictor, tiff_rows};
+use gr_paint::{ColorSpace, Image, ImageSpec, MaskKind, Place, Plane, Rows, Slab, Stencil};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+/// Una imagen con más bytes que estos pasa por filas si puede.
+const WHOLE: u64 = 16 << 20;
+/// Datos que se tienen de una vez, entre todos los filtros.
+const MAX_DATA: usize = 512 << 20;
+/// Lo que ocupan las imágenes recordadas.
+const MAX_CACHED: usize = 128 << 20;
+/// Imágenes pequeñas que se recuerdan convertidas: 32 KB cada una.
+const MAX_READY: usize = 256;
+/// Con más de esto por leer, se lee ya ([`Interp::late_limit`]).
+const MAX_LATE: u64 = 64 << 20;
+/// Trozo que se entrega de una vez: da trabajo a todos los hilos.
+const CHUNK: usize = 4 << 20;
+
+const BAD: Error = Error::Syntax("imagen");
+/// No cabe en la parte de memoria que le toca cuando se lee una por hilo.
+const ALONE: Error = Error::Limit("imagen que hay que leer sola");
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Imagen descomprimida: filas alineadas a byte.
+struct Raster {
+    width: usize,
+    height: usize,
+    bits: u8,
+    comps: usize,
+    data: Arc<Vec<u8>>,
+    /// Opacidad que traía dentro un JPX (/SMaskInData), un byte por píxel.
+    alpha: Option<Vec<u8>>,
+    /// Si el códec la dio ya reducida: cuántas veces, y el ancho y el alto de la imagen entera.
+    reduced: Option<(usize, [u32; 2])>,
+}
+
+impl Raster {
+    /// Dónde va: reducida, sus muestras cubren el cuadrado de la imagen entera y lo que sobre del último
+    /// cuadrado promediado, a la derecha y abajo.
+    fn place(&self, place: &Place) -> Place {
+        let Some((shrink, [w, h])) = self.reduced else { return *place };
+        let (over_x, over_y) = ((self.width * shrink) as f64 / w as f64, (self.height * shrink) as f64 / h as f64);
+        Place { ctm: Matrix::new(over_x, 0.0, 0.0, over_y, 0.0, 1.0 - over_y).then(&place.ctm), ..*place }
+    }
+}
+
+/// Muestras de [`gr_paint::converted`].
+type Ready = Option<Arc<Vec<u8>>>;
+
+/// Una imagen descomprimida: objeto, reducción JPEG (0 para los demás filtros), componentes, bits y si es una paleta.
+/// Lo que es imagen y además máscara de otra se lee de dos maneras.
+type Key = (u32, usize, usize, u8, bool);
+
+/// Imágenes descomprimidas de esta página.
+#[derive(Default)]
+struct Rasters {
+    done: HashMap<Key, Arc<Raster>>,
+    bytes: usize,
+    /// Las pequeñas que se repiten, ya convertidas de este espacio de color, si compensa. Como mucho [`MAX_READY`] en
+    /// toda la página, y ni se cambian ni se borran: así no hace falta cobrar su memoria, que dependería de qué hilo
+    /// llega antes.
+    ready: HashMap<u32, (ColorSpace, Ready)>,
+}
+
+impl Rasters {
+    fn get(&self, id: u32, head: &Head) -> Option<&Arc<Raster>> {
+        self.done.get(&head.key(id, head.shrink)).or_else(|| self.done.get(&head.key(id, 0)))
+    }
+}
+
+/// Las imágenes de la página: las descomprimidas y las que ya están en la cinta y faltan por leer. Leerlas según salen
+/// iría en serie; se dejan para antes de dibujar y se leen todas a la vez ([`Interp::settle`]).
+#[derive(Default)]
+pub(crate) struct Images {
+    rasters: Mutex<Rasters>,
+    late: Vec<(Plan<'static>, Arc<Late>)>,
+    /// Órdenes que había en la cinta antes de la primera de ellas.
+    from: usize,
+    /// Bytes que se espera que ocupen.
+    waiting: u64,
+    /// Se leen según salen: en una anotación, un error solo puede llevársela a ella.
+    pub(crate) at_once: bool,
+}
+
+/// La imagen de una orden que aún no se ha leído. Si no se puede, no pinta nada.
+#[derive(Default)]
+struct Late(OnceLock<Arc<dyn Paint>>);
+
+impl Paint for Late {
+    fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+        match self.0.get() {
+            Some(p) => p.row(x, y, out),
+            None => out.fill([0.0; 4]),
+        }
+    }
+
+    fn solid(&self) -> Option<Rgba> {
+        self.0.get()?.solid()
+    }
+
+    fn opaque(&self) -> bool {
+        self.0.get().is_some_and(|p| p.opaque())
+    }
+}
+
+/// De dónde salen los datos: un flujo del fichero, o los de una imagen en línea.
+#[derive(Clone)]
+enum Data<'a> {
+    File(Arc<Stream>),
+    Inline(&'a [u8]),
+}
+
+/// Todo lo que hay que saber de una imagen para leerla sin el intérprete.
+struct Plan<'a> {
+    dict: Arc<Dict>,
+    data: Data<'a>,
+    place: Place,
+    kind: Kind,
+}
+
+enum Kind {
+    Stencil(MaskPlan, Arc<dyn Paint>),
+    Color(Box<ColorPlan>),
+}
+
+struct ColorPlan {
+    head: Head,
+    space: Option<ColorSpace>,
+    decode: Option<Vec<f64>>,
+    interpolate: bool,
+    /// /Mask de colores.
+    key: Option<Vec<[u32; 2]>>,
+    matte: Option<Vec<f64>>,
+    alpha: Alpha,
+}
+
+enum Alpha {
+    None,
+    Mask(Arc<Stream>, MaskPlan),
+    /// Dentro del propio JPX; `true` si el color viene premultiplicado.
+    Inner(bool),
+}
+
+struct MaskPlan {
+    head: Head,
+    kind: MaskKind,
+    decode: Option<Vec<f64>>,
+    interpolate: bool,
+}
+
+/// Una imagen que ya se puede colocar: por filas (el flujo sin su Flate y el predictor de este) o descomprimida.
+enum Source {
+    Rows(Stream, Option<PredictorParams>),
+    Whole(Arc<Raster>),
+}
+
+/// Lo que hace falta para leer imágenes, desde cualquier hilo.
+struct Loader<'a> {
+    doc: &'a Doc,
+    budget: &'a Budget,
+    rasters: &'a Mutex<Rasters>,
+    /// Se lee una imagen en cada hilo. La que no quepa en su parte de la memoria da [`ALONE`], y sin haber cobrado nada:
+    /// lo que se cobra no depende de los hilos.
+    nested: bool,
+}
+
+/// Lo que dice el diccionario. `comps` es 0 si no se sabe hasta ver los datos.
+struct Head {
+    width: usize,
+    height: usize,
+    bits: u8,
+    comps: usize,
+    /// El espacio de color es una paleta: las muestras son índices y no se escalan.
+    indexed: bool,
+    /// Reducción que se le puede pedir al códec (1, 2, 4 u 8): la imagen se va a dibujar así de encogida.
+    shrink: usize,
+}
+
+impl Head {
+    fn key(&self, id: u32, shrink: usize) -> Key {
+        (id, shrink, self.comps, self.bits, self.indexed)
+    }
+
+    fn stride(&self, comps: usize) -> u64 {
+        (self.width as u64).saturating_mul((comps * self.bits as usize) as u64).div_ceil(8)
+    }
+
+    /// Bytes de la imagen descomprimida. Sin espacio de color conocido, como mucho CMYK.
+    fn size(&self) -> u64 {
+        self.stride(if self.comps == 0 { 4 } else { self.comps }).saturating_mul(self.height as u64)
+    }
+
+    /// La mayor reducción que aún deja muestra y media por píxel en el eje que menos se encoge: con menos, el
+    /// remuestreo de después emborrona los bordes finos (texto escaneado). Girada o inclinada se deja el doble,
+    /// que es lo que pide su remuestreo.
+    fn reduction(&self, place: &Place) -> usize {
+        let m = &place.ctm;
+        let Some(inv) = m.invert() else { return 1 };
+        let rate = (self.width as f64 * inv.a.hypot(inv.c)).min(self.height as f64 * inv.b.hypot(inv.d));
+        let spare = if (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0) { 1.5 } else { 3.0 };
+        [8, 4, 2].into_iter().find(|&s| rate >= spare * s as f64).unwrap_or(1)
+    }
+}
+
+/// Filtro que queda por deshacer tras los genéricos, y sus parámetros.
+type Codec = (Bytes, Obj);
+
+/// COSTURA códecs: del filtro de imagen a muestras. Un error omite la imagen, no la página.
+fn codec(doc: &Doc, (name, parms): &Codec, data: &[u8], head: &Head, nested: bool) -> Result<Raster> {
+    let empty = Dict::default();
+    let p = parms.as_dict().unwrap_or(&empty);
+    let int = |key: &[u8], default: i64| doc.at(p, key).map(|v| v.as_f64().map_or(default, |v| v as i64));
+    let flag = |key: &[u8], default: bool| doc.at(p, key).map(|v| v.as_bool().unwrap_or(default));
+    let limits = Limits { nested, ..Limits::default() };
+    let image = |i: gr_codecs::Image8| Raster {
+        width: i.width as usize,
+        height: i.height as usize,
+        bits: 8,
+        comps: i.components as usize,
+        data: Arc::new(i.data),
+        alpha: None,
+        reduced: None,
+    };
+    let bitmap = |b: gr_codecs::Bitmap| Raster {
+        width: b.width as usize,
+        height: b.height as usize,
+        bits: 1,
+        comps: 1,
+        data: Arc::new(b.data),
+        alpha: None,
+        reduced: None,
+    };
+    match &name[..] {
+        b"DCTDecode" | b"DCT" => {
+            let color_transform = u8::try_from(int(b"ColorTransform", -1)?).ok();
+            let limits = Limits { color_transform, ..limits };
+            let (i, full) = dct::decode_scaled(data, limits, head.shrink)?;
+            // La reducción se eligió con las medidas del diccionario: si el JPEG es menor, no vale.
+            if head.shrink > 1 && ((full[0] as usize) < head.width || (full[1] as usize) < head.height) {
+                return dct::decode(data, limits).map(image);
+            }
+            Ok(Raster { reduced: (head.shrink > 1).then_some((head.shrink, full)), ..image(i) })
+        }
+        b"CCITTFaxDecode" | b"CCF" => {
+            let size = |v: i64| u32::try_from(v).unwrap_or(0);
+            let rows = size(int(b"Rows", 0)?);
+            let height = size(head.height as i64);
+            let end_of_block = flag(b"EndOfBlock", true)?;
+            let params = ccitt::Params {
+                k: int(b"K", 0)?.clamp(-1, 1 << 20) as i32,
+                columns: size(int(b"Columns", 1728)?),
+                rows: if rows == 0 || end_of_block { height } else { rows.min(height) },
+                end_of_line: flag(b"EndOfLine", false)?,
+                encoded_byte_align: flag(b"EncodedByteAlign", false)?,
+                end_of_block,
+                black_is_1: flag(b"BlackIs1", false)?,
+                limits,
+            };
+            // Columns y Rows gobiernan el filtro. Los bytes se leen con el paso y alto de la imagen.
+            let decoded = ccitt::decode(data, &params)?;
+            Ok(Raster { width: head.width, height: head.height, ..bitmap(decoded) })
+        }
+        b"JBIG2Decode" => {
+            let globals = match doc.at(p, b"JBIG2Globals")? {
+                Obj::Stream(s) => Some(doc.stream(&s, MAX_DATA)?.data),
+                _ => None,
+            };
+            let mut b = jbig2::decode(data, globals.as_deref(), limits)?;
+            b.data.iter_mut().for_each(|v| *v = !*v); // en JBIG2 el 1 es negro; en el PDF, el 0
+            Ok(bitmap(b))
+        }
+        // El JPX trae su propio espacio de color y, a veces, paleta y opacidad: el del PDF manda (§7.4.9).
+        b"JPXDecode" => jpx::decode_with(data, head.comps, head.indexed, limits)
+            .map(|d| Raster { alpha: d.alpha, ..image(d.image) }),
+        _ => Err(Error::Unsupported("filtro de imagen")),
+    }
+}
+
+/// Filtros genéricos de una imagen en línea. ponytail: repite el bucle de `Doc::stream`, que solo sabe leer del
+/// fichero; sobra en cuanto gr-doc acepte bytes sueltos.
+fn unfilter<'a>(doc: &Doc, d: &Dict, data: &'a [u8], max: usize) -> Result<(Cow<'a, [u8]>, Option<Codec>)> {
+    let many = |key: &[u8]| {
+        Ok::<_, Error>(match doc.at(d, key)? {
+            Obj::Null => Vec::new(),
+            Obj::Array(a) => a.iter().take(8).cloned().collect(),
+            o => vec![o],
+        })
+    };
+    let (filters, parms) = (many(b"Filter")?, many(b"DecodeParms")?);
+    let mut out = Cow::Borrowed(data);
+    for (i, f) in filters.iter().enumerate() {
+        let f = doc.resolve(f)?;
+        let p = doc.resolve(parms.get(i).unwrap_or(&Obj::Null))?;
+        let mut v = match f.as_name().ok_or(BAD)? {
+            b"FlateDecode" | b"Fl" => gr_filters::inflate(&out, max),
+            b"LZWDecode" | b"LZW" => {
+                let early = p.as_dict().and_then(|p| p.int(b"EarlyChange")).unwrap_or(1);
+                gr_filters::lzw(&out, early.clamp(0, 1) as u8, max)
+            }
+            b"ASCII85Decode" | b"A85" => gr_filters::ascii85(&out, max),
+            b"ASCIIHexDecode" | b"AHx" => gr_filters::ascii_hex(&out, max),
+            b"RunLengthDecode" | b"RL" => gr_filters::run_length(&out, max),
+            name => return Ok((out, Some((name.into(), p)))),
+        };
+        if let Some(p) = predictor_params(doc, &p)? {
+            v = predictor(&v.data, p);
+        }
+        out = Cow::Owned(v.data);
+    }
+    Ok((out, None))
+}
+
+/// Predictor de unos /DecodeParms, si lo hay.
+fn predictor_params(doc: &Doc, p: &Obj) -> Result<Option<PredictorParams>> {
+    let Some(d) = p.as_dict() else { return Ok(None) };
+    let int = |key: &[u8], default: usize| {
+        doc.at(d, key).map(|v| v.as_int().map_or(default, |n| usize::try_from(n).unwrap_or(0)))
+    };
+    let p = PredictorParams {
+        predictor: u8::try_from(int(b"Predictor", 1)?).unwrap_or(0),
+        colors: int(b"Colors", 1)?,
+        bits_per_component: int(b"BitsPerComponent", 8)?,
+        columns: int(b"Columns", 1)?,
+    };
+    Ok((p.predictor > 1).then_some(p))
+}
+
+/// Flujo sin su último filtro, si es Flate, y el predictor de este.
+fn before_flate(doc: &Doc, s: &Arc<Stream>) -> Result<Option<(Stream, Option<PredictorParams>)>> {
+    let many = |key: &[u8]| {
+        Ok::<_, Error>(match doc.at(&s.dict, key)? {
+            Obj::Null => Vec::new(),
+            Obj::Array(a) => a.to_vec(),
+            o => vec![o],
+        })
+    };
+    let (mut filters, mut parms) = (many(b"Filter")?, many(b"DecodeParms")?);
+    let Some(last) = filters.pop() else { return Ok(None) };
+    if !matches!(doc.resolve(&last)?.as_name(), Some(b"FlateDecode" | b"Fl")) {
+        return Ok(None);
+    }
+    let predictor = predictor_params(doc, &doc.resolve(parms.get(filters.len()).unwrap_or(&Obj::Null))?)?;
+    parms.truncate(filters.len());
+    let own =
+        s.dict.iter().filter(|(k, _)| !matches!(*k, b"Filter" | b"DecodeParms")).map(|(k, v)| (k.into(), v.clone()));
+    let changed =
+        [(b"Filter"[..].into(), Obj::Array(filters.into())), (b"DecodeParms"[..].into(), Obj::Array(parms.into()))];
+    let mut out = (**s).clone();
+    out.dict = Arc::new(Dict::from_pairs(own.chain(changed).collect()));
+    Ok(Some((out, predictor)))
+}
+
+/// Infla `data` a trozos y los pasa a `rows`, hasta que no haga falta más.
+fn flow<const C: usize>(data: &[u8], max: u64, p: Option<PredictorParams>, rows: &mut Rows<C>) -> Result<()> {
+    let mut reader = InflateReader::new(data, usize::try_from(max).unwrap_or(usize::MAX));
+    let stop = (rows.needed().end as u64).saturating_mul(rows.stride() as u64);
+    // Fila del predictor: sus bytes, y si lleva delante el del tipo.
+    let (line, png, step) = match p {
+        Some(p) => {
+            let bits = p.colors.checked_mul(p.bits_per_component).ok_or(BAD)?;
+            let line = bits.checked_mul(p.columns).ok_or(BAD)?.div_ceil(8);
+            if line == 0 || line > MAX_DATA {
+                return Err(BAD);
+            }
+            (line, p.predictor >= 10, bits.div_ceil(8))
+        }
+        None => (1, false, 1),
+    };
+    let (mut pending, mut prev, mut pushed) = (Vec::with_capacity(CHUNK + (256 << 10)), Vec::new(), 0u64);
+    loop {
+        let more = reader.next_chunk();
+        let ended = more.is_none();
+        if let Some(bytes) = more {
+            pending.try_reserve(bytes.len()).map_err(|_| Error::Limit("memoria"))?;
+            pending.extend_from_slice(bytes);
+        }
+        if pending.len() < CHUNK && !ended {
+            continue;
+        }
+        let whole = pending.len() / (line + png as usize) * (line + png as usize);
+        match p {
+            Some(_) if png => {
+                // Se deshace en el sitio y se junta sin los bytes de tipo.
+                let mut out = 0;
+                for at in (0..whole).step_by(line + 1) {
+                    let kind = pending[at];
+                    pending.copy_within(at + 1..at + 1 + line, out);
+                    let (done, row) = pending.split_at_mut(out);
+                    let above = if out > 0 { &done[out - line..] } else { &prev[..] };
+                    png_row(kind, &mut row[..line], above, step);
+                    out += line;
+                }
+                if out > 0 {
+                    prev.clear();
+                    prev.extend_from_slice(&pending[out - line..out]);
+                }
+                rows.push(&pending[..out])?;
+                pushed += out as u64;
+            }
+            Some(p) => {
+                let out = predictor(&pending[..whole], p).data;
+                rows.push(&out)?;
+                pushed += out.len() as u64;
+            }
+            None => {
+                rows.push(&pending[..whole])?;
+                pushed += whole as u64;
+            }
+        }
+        pending.drain(..whole);
+        if ended || pushed >= stop {
+            return Ok(());
+        }
+    }
+}
+
+/// Entre un trozo y el siguiente: la fila que queda a medias y la de encima, ya deshecha.
+#[derive(Default)]
+struct Seam {
+    above: Vec<u8>,
+    partial: Vec<u8>,
+}
+
+/// Como [`flow`], con `read` en vez de los datos: cada trozo inflado se deshace y se reduce en el hilo que lo infló,
+/// desde su primera fila que no dependa de la de encima. Las de antes esperan al trozo anterior. `false`, sin haber
+/// tocado `rows`, si no se puede ir por aquí.
+fn flow_ahead<const C: usize>(
+    len: usize,
+    read: impl Fn(usize, &mut [u8]) + Sync,
+    max: u64,
+    p: Option<PredictorParams>,
+    rows: &Rows<C>,
+) -> Result<bool> {
+    let line = rows.stride();
+    // Sin predictor, TIFF (cada fila va por libre) o PNG, con filas iguales que las de la imagen.
+    let (png, step) = match p {
+        None => (false, 1),
+        Some(p) => {
+            let bits = p.colors.checked_mul(p.bits_per_component).ok_or(BAD)?;
+            if bits.checked_mul(p.columns).ok_or(BAD)?.div_ceil(8) != line {
+                return Ok(false);
+            }
+            match p.predictor {
+                2 if tiff_rows(&mut [], p) => (false, 1),
+                10.. => (true, bits.div_ceil(8)),
+                _ => return Ok(false),
+            }
+        }
+    };
+    if line == 0 || line > MAX_DATA {
+        return Ok(false);
+    }
+    let pitch = line + png as usize;
+    // Lo que falta del trozo que empieza en `offset` hasta la primera fila que empieza en él, y cuál es.
+    let first = |offset: u64| {
+        let y = offset.div_ceil(pitch as u64);
+        ((y * pitch as u64 - offset) as usize, y as usize)
+    };
+    // Deshace unas filas seguidas y las reduce, a partir de la fila `y`.
+    let reduce = |data: &mut [u8], above: &[u8], y: usize| {
+        match p {
+            Some(_) if png => _ = png_rows(data, line, step, above),
+            Some(p) => _ = tiff_rows(data, p),
+            None => {}
+        }
+        rows.slab(y, data.get(pitch - line..).unwrap_or(&[]), pitch)
+    };
+    let work = |offset: u64, data: &mut [u8]| {
+        let (from, y) = first(offset);
+        let Some(data) = data.get_mut(from..) else { return (0, None) };
+        // Los tipos None y Sub no miran arriba; en la primera fila, ninguno.
+        let alone = |r: &[u8]| !png || r[0] <= 1;
+        let skip = if y == 0 { 0 } else { data.chunks_exact(pitch).take_while(|r| !alone(r)).count() };
+        (skip, Some(reduce(&mut data[skip * pitch..], &[], y + skip)))
+    };
+    let mut seam = Seam::default();
+    let join = |offset: u64, data: &mut [u8], (skip, slab): (usize, Option<Slab>)| {
+        let (from, y) = first(offset);
+        let (head, data) = data.split_at_mut(from.min(data.len()));
+        seam.partial.extend_from_slice(head);
+        if seam.partial.len() == pitch {
+            rows.merge(reduce(&mut seam.partial, &seam.above, y - 1));
+            seam.above.clear();
+            seam.above.extend_from_slice(&seam.partial[pitch - line..]);
+            seam.partial.clear();
+        }
+        if skip > 0 {
+            rows.merge(reduce(&mut data[..skip * pitch], &seam.above, y));
+        }
+        slab.into_iter().for_each(|s| rows.merge(s));
+        let (whole, rest) = data.split_at(data.len() / pitch * pitch);
+        if !whole.is_empty() {
+            seam.above.clear();
+            seam.above.extend_from_slice(&whole[whole.len() - line..]);
+        }
+        seam.partial.extend_from_slice(rest);
+        true
+    };
+    let stop = (rows.needed().end as u64).saturating_mul(pitch as u64);
+    inflate_ahead(len, read, max.min(stop), work, join).map(|done| done.is_some())
+}
+
+/// Claves y valores abreviados de una imagen en línea (tablas 91 y 92). Los nombres de filtros y espacios se
+/// entienden abreviados allí donde se leen.
+fn full_key(key: &[u8]) -> &[u8] {
+    match key {
+        b"BPC" => b"BitsPerComponent",
+        b"CS" => b"ColorSpace",
+        b"D" => b"Decode",
+        b"DP" => b"DecodeParms",
+        b"F" => b"Filter",
+        b"H" => b"Height",
+        b"L" => b"Length",
+        b"IM" => b"ImageMask",
+        b"I" => b"Interpolate",
+        b"W" => b"Width",
+        k => k,
+    }
+}
+
+/// Fin preciso (longitud declarada o flujo completo) o, en su defecto, búsqueda acotada.
+fn inline_end(
+    d: &[u8],
+    dict: &Dict,
+    head: &Head,
+    budget: &gr_base::Budget,
+    last: bool,
+) -> Result<Option<(usize, usize)>> {
+    let ends = |i: usize| d[i..].starts_with(b"EI") && d.get(i + 2).is_none_or(|&b| is_space(b));
+    let check = |n: usize| -> Result<Option<(usize, usize)>> {
+        let Some(tail) = d.get(n..) else { return Ok(None) };
+        let blanks = tail.iter().take_while(|&&b| is_space(b)).count();
+        budget.work(blanks as u64)?;
+        let rest = &tail[blanks..];
+        if !last && (rest.is_empty() || rest == b"E") {
+            return Ok(Some((n, d.len())));
+        }
+        Ok(ends(n + blanks).then_some((n, n + blanks + 2)))
+    };
+    if let Some(n) = dict.int(b"Length").and_then(|n| usize::try_from(n).ok())
+        && let Some(end) = check(n)?
+    {
+        return Ok((last || end.1 < d.len()).then_some(end));
+    }
+
+    fn first(o: &Obj) -> &Obj {
+        o.as_array().and_then(|a| a.first()).unwrap_or(o)
+    }
+    let params = dict.get(b"DecodeParms").map(first).and_then(Obj::as_dict);
+    let png = params.and_then(|p| p.int(b"Predictor")).is_some_and(|p| p >= 10);
+    let size = head.stride(head.comps.max(1)).saturating_mul(head.height as u64);
+    let size = if png { size.saturating_mul(2) } else { size };
+    let limit = size.min(MAX_DATA as u64) as usize;
+    let filter = dict.get(b"Filter").map(first).and_then(Obj::as_name);
+    let mut exhausted = false;
+    let exact = match filter {
+        None => usize::try_from(size).ok(),
+        Some(b"DCTDecode" | b"DCT") => {
+            let mut used = 0;
+            let end = jpeg_end(d, &mut used);
+            budget.work(used as u64)?;
+            exhausted = used >= d.len();
+            end
+        }
+        Some(b"FlateDecode" | b"Fl") => {
+            let (complete, used, produced) = gr_filters::inflate_counted(d, limit);
+            budget.work((used + produced) as u64)?;
+            exhausted = used + 4 >= d.len();
+            complete.then_some(used)
+        }
+        Some(f) => {
+            let decoded = match f {
+                b"ASCIIHexDecode" | b"AHx" => Some(gr_filters::ascii_hex_counted(d, limit)),
+                b"ASCII85Decode" | b"A85" => Some(gr_filters::ascii85_counted(d, limit)),
+                b"RunLengthDecode" | b"RL" => Some(gr_filters::run_length_counted(d, limit)),
+                b"LZWDecode" | b"LZW" => {
+                    let early = params.and_then(|p| p.int(b"EarlyChange")).unwrap_or(1).clamp(0, 1);
+                    Some(gr_filters::lzw_counted(d, early as u8, limit))
+                }
+                _ => None,
+            };
+            if let Some((v, used)) = decoded {
+                budget.work((used + v.data.len()) as u64)?;
+                exhausted = used >= d.len();
+                v.complete.then_some(used)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(n) = exact
+        && let Some(end) = check(n)?
+    {
+        return Ok((last || end.1 < d.len()).then_some(end));
+    }
+    // Si se acabó la entrada, un EI incrustado no debe cerrar la imagen.
+    if !last
+        && (exhausted
+            || exact.is_some_and(|n| n >= d.len())
+            || dict.int(b"Length").is_some_and(|n| n >= d.len() as i64))
+    {
+        return Ok(None);
+    }
+    // No volver a recorrer el resto de la página por cada imagen truncada. Tras
+    // el primer candidato dudoso solo se mira un pequeño prefijo del contenido.
+    let mut found = None;
+    let mut scanned = 0;
+    for i in 0..d.len().saturating_sub(1) {
+        scanned += 1;
+        if found.is_some_and(|j| i - j > 256) {
+            break;
+        }
+        if ends(i) && (i == 0 || is_space(d[i - 1])) {
+            found.get_or_insert(i);
+            let tail = &d[i + 2..];
+            scanned += tail.len().min(12);
+            if tail.iter().take(12).all(|&b| is_space(b) || (32..127).contains(&b)) {
+                found = Some(i);
+                break;
+            }
+        }
+    }
+    budget.work(scanned as u64)?;
+    if !last && found.is_none_or(|i| i + 270 >= d.len()) {
+        return Ok(None);
+    }
+    Ok(Some(found.map_or((d.len(), d.len()), |i| (i, i + 2))))
+}
+
+/// En JPEG los segmentos tienen longitud propia. Solo en los datos de
+/// entropía se escapa FF con un cero y pueden aparecer reinicios.
+fn jpeg_end(d: &[u8], pos: &mut usize) -> Option<usize> {
+    if !d.starts_with(&[255, 216]) {
+        return None;
+    }
+    *pos = 2;
+    let mut scan = false;
+    loop {
+        if scan {
+            while *d.get(*pos)? != 255 {
+                *pos += 1;
+            }
+        }
+        if *d.get(*pos)? != 255 {
+            return None;
+        }
+        while *d.get(*pos)? == 255 {
+            *pos += 1;
+        }
+        let marker = *d.get(*pos)?;
+        *pos += 1;
+        match marker {
+            217 if scan => return Some(*pos),
+            0 | 208..=215 if scan => continue,
+            1 => continue,
+            0 | 208..=217 => return None,
+            _ => {
+                let len = u16::from_be_bytes(d.get(*pos..*pos + 2)?.try_into().ok()?) as usize;
+                if len < 2 {
+                    return None;
+                }
+                *pos += len;
+                scan = marker == 218;
+            }
+        }
+    }
+}
+
+impl Interp<'_> {
+    /// `Do` de un /Image. Si no se puede leer se omite; solo agotar los límites de la página es un error.
+    pub(crate) fn image_op(&mut self, s: &Arc<Stream>, res: &Dict) -> Result<()> {
+        self.draw_image(&s.dict, Data::File(s.clone()), res)
+    }
+
+    /// `BI ... ID datos EI`.
+    pub(crate) fn inline_image(&mut self, lx: &mut Lexer, res: &Dict, last: bool) -> Result<bool> {
+        let mut pairs: Vec<(Bytes, Obj)> = Vec::new();
+        let mut key: Option<Bytes> = None;
+        loop {
+            let value = match lx.token() {
+                Token::Keyword(b"ID") => break,
+                Token::Eof => return Ok(last),
+                Token::Keyword(b"true") => Obj::Bool(true),
+                Token::Keyword(b"false") => Obj::Bool(false),
+                Token::Keyword(_) => Obj::Null,
+                first => lx.object_from(first, false).unwrap_or_default(),
+            };
+            match (key.take(), value) {
+                (None, Obj::Name(k)) => key = Some(full_key(&k).into()),
+                (None, _) => {}
+                (Some(k), v) => pairs.push((k, v)),
+            }
+        }
+        let dict = Dict::from_pairs(pairs);
+        // Tras `ID` va un solo blanco (o CR LF).
+        let d = lx.data;
+        let blank = if d[lx.pos.min(d.len())..].starts_with(b"\r\n") { 2 } else { 1 };
+        let from = (lx.pos + blank).min(d.len());
+        let (head, _) = self.image_head(&dict, res)?;
+        let Some((end, next)) = inline_end(&d[from..], &dict, &head, self.budget, last)? else { return Ok(false) };
+        lx.pos = from + next;
+        self.draw_image(&Arc::new(dict), Data::Inline(&d[from..from + end]), res)?;
+        Ok(true)
+    }
+
+    fn draw_image(&mut self, dict: &Arc<Dict>, data: Data, res: &Dict) -> Result<()> {
+        self.budget.work(100)?;
+        let ctm = self.gs.ctm;
+        let unit = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+        let place = Place { ctm, area: self.visible() };
+        if self.layers_hidden() || unit.transform(&ctm).pixels(place.area).is_empty() {
+            return Ok(());
+        }
+        let mut square = Path::new();
+        square.rect(0.0, 0.0, 1.0, 1.0);
+        let stencil = self.doc.at(dict, b"ImageMask")?.as_bool() == Some(true);
+        if stencil {
+            if self.tile_stencil(dict, data.clone(), res, &place, &square)? {
+                return Ok(());
+            }
+            self.ready()?;
+        }
+        let Some(plan) = optional(self.plan_image(dict, data, res, &place))? else { return Ok(()) };
+        let paint = match plan {
+            // Solo en la cinta de la página: las demás se dibujan cuando les parece. Con un hilo, igual: el sitio en que
+            // se cobra cada una decide dónde se corta la época.
+            Plan { dict, data: Data::File(s), place, kind } if self.tape.direct && !self.images.at_once => {
+                let plan = Plan { dict, data: Data::File(s), place, kind };
+                let late = Arc::new(Late::default());
+                // Lo que ocupa apuntarla también cuenta: puede haber millones que no se vean.
+                self.images.waiting = self.images.waiting.saturating_add(plan.size(self.doc)).saturating_add(4096);
+                if self.images.late.is_empty() {
+                    self.images.from = self.tape.orders.len();
+                }
+                self.images.late.push((plan, late.clone()));
+                late
+            }
+            plan => match optional(self.loader().image(&plan))? {
+                Some(paint) => paint,
+                None => return Ok(()),
+            },
+        };
+        // La máscara suave de la imagen sustituye a la del estado gráfico (§11.6.5.3); no se multiplican.
+        let outer = self.gs.smask.take_if(|_| matches!(self.doc.at(dict, b"SMask"), Ok(Obj::Stream(_))));
+        let done = self.fill_with(square, ctm, paint);
+        self.gs.smask = outer.or(self.gs.smask.take());
+        done?;
+        if self.images.waiting > self.late_limit() { self.settle() } else { Ok(()) }
+    }
+
+    /// Lo que pueden ocupar las imágenes sin leer: leerlas puede cerrar la época, y una época cerrada pide una página
+    /// entera en coma flotante. Hasta lo que mide esa página no compensa.
+    fn late_limit(&self) -> u64 {
+        let page = self.target.map_or(0, |(w, h, k)| (w * h * k.unwrap_or(1).pow(2) * size_of::<Rgba>()) as u64);
+        page.clamp(MAX_LATE, crate::MAX_MEM / 4)
+    }
+
+    /// Estarcido con un mosaico de pocas casillas como tinta: se repiten bajo una máscara con su forma, y `true`.
+    /// Como `Paint`, el mosaico pediría la textura de un periodo entero, que puede ser mucho mayor que la celda.
+    fn tile_stencil(&mut self, dict: &Arc<Dict>, data: Data, res: &Dict, place: &Place, square: &Path) -> Result<bool> {
+        let gs = &self.gs;
+        if gs.smask.is_some() || !gs.fill_tiling.as_ref().is_some_and(|t| same(&gs.fill.paint, t)) {
+            return Ok(false);
+        }
+        let ink = std::mem::replace(&mut self.gs.fill.paint, Arc::new(Solid([0.0, 0.0, 0.0, 1.0])));
+        let shape = self.plan_image(dict, data, res, place).and_then(|p| self.loader().image(&p));
+        self.gs.fill.paint = ink;
+        let Some(paint) = optional(shape)? else { return Ok(false) };
+        let square = Arc::new(square.clone());
+        let order = Order {
+            path: square.clone(),
+            shape: Shape::Fill(FillRule::NonZero),
+            ctm: place.ctm,
+            paint,
+            blend: Blend::NORMAL,
+            clip: None,
+        };
+        self.gs.smask = Some(Arc::new(SoftMask {
+            dict: dict.clone(),
+            ctm: place.ctm,
+            tape: Tape { orders: vec![order], ..Tape::default() },
+            luminosity: false,
+            backdrop: [0.0; 3],
+            transfer: Vec::new(),
+        }));
+        let done = self.tile_fill(&square, FillRule::NonZero);
+        self.gs.smask = None;
+        done
+    }
+
+    fn loader(&self) -> Loader<'_> {
+        Loader { doc: self.doc, budget: self.budget, rasters: &self.images.rasters, nested: false }
+    }
+
+    /// Lee las imágenes que ya están en la cinta: las más costosas, de una en una y repartidas por dentro; las demás, una
+    /// por hilo. Se aparta el número de ellas con el que se acaba antes, según lo que se espera que cueste cada una.
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        self.images.waiting = 0;
+        let late = std::mem::take(&mut self.images.late);
+        let loader = self.loader();
+        let mut late: Vec<_> = late.into_iter().map(|(plan, late)| (plan.cost(self.doc), plan, late)).collect();
+        late.sort_by_key(|l| std::cmp::Reverse(l.0));
+        let (mut rest, mut before) = (late.iter().map(|l| l.0[0]).sum::<u64>(), 0);
+        let (mut best, mut first) = (u64::MAX, 0);
+        for i in 0..=late.len() {
+            let [cost, alone] = late.get(i).map_or([0; 2], |l| l.0);
+            let time = before + cost.max(rest / pool::threads() as u64);
+            if time < best {
+                (best, first) = (time, i);
+            }
+            (rest, before) = (rest - cost, before + alone);
+        }
+        let late: Vec<_> = late.into_iter().map(|(_, plan, late)| (plan, late)).collect();
+        let read = |loader: &Loader, (plan, late): &(Plan<'static>, Arc<Late>)| {
+            if let Some(paint) = optional(loader.image(plan))? {
+                _ = late.0.set(paint);
+            }
+            Ok(())
+        };
+        let (alone, shared) = late.split_at(first);
+        alone.iter().try_for_each(|l| read(&loader, l))?;
+        let nested = Loader { nested: true, ..loader };
+        // La segunda vez que sale una imagen, ya está descomprimida.
+        let mut seen = HashSet::new();
+        let (new, again): (Vec<_>, Vec<_>) = shared.iter().partition(|l| l.0.id().is_none_or(|id| seen.insert(id)));
+        let mut big = Vec::new();
+        for jobs in [new, again] {
+            for (job, done) in jobs.iter().zip(pool::map(jobs.len(), |i| read(&nested, jobs[i]))) {
+                match done {
+                    Err(ALONE) => big.push(*job),
+                    done => done?,
+                }
+            }
+        }
+        big.into_iter().try_for_each(|l| read(&loader, l))?;
+        // Una que no se puede leer no es una figura: sin trazado, sus bordes no cuentan para las de al lado.
+        let address = |p: *const Late| p as usize;
+        let failed: HashSet<_> =
+            late.iter().filter(|l| l.1.0.get().is_none()).map(|l| address(Arc::as_ptr(&l.1))).collect();
+        if !failed.is_empty() {
+            let failed = |o: &&mut Order| failed.contains(&address(Arc::as_ptr(&o.paint).cast()));
+            self.tape
+                .orders
+                .iter_mut()
+                .skip(self.images.from)
+                .filter(failed)
+                .for_each(|o| o.path = Arc::new(Path::new()));
+        }
+        Ok(())
+    }
+
+    /// Lo que dice el diccionario de una imagen y el de su máscara, sin leer sus datos.
+    fn plan_image<'d>(&mut self, dict: &Arc<Dict>, data: Data<'d>, res: &Dict, place: &Place) -> Result<Plan<'d>> {
+        let plan = |kind| Plan { dict: dict.clone(), data, place: *place, kind };
+        if self.doc.at(dict, b"ImageMask")?.as_bool() == Some(true) {
+            let mask = self.plan_mask(dict, res, MaskKind::Stencil, place)?;
+            return Ok(plan(Kind::Stencil(mask, self.gs.fill.paint.clone())));
+        }
+        let (mut head, space) = self.image_head(dict, res)?;
+        if space.as_ref().is_some_and(|c| !c.marks()) {
+            return Err(BAD);
+        }
+        // Una máscara que no se puede leer no se lleva la imagen por delante.
+        let (mut matte, mut key) = (None, None);
+        let mut mask = None;
+        let mut alpha = Alpha::None;
+        match (self.doc.at(dict, b"SMask")?, self.doc.at(dict, b"Mask")?) {
+            (Obj::Stream(m), _) => {
+                matte = Some(numbers(self.doc, &m.dict, b"Matte")?).filter(|m| !m.is_empty());
+                mask = Some((m, MaskKind::Soft));
+            }
+            (_, Obj::Stream(m)) => {
+                // Sin /ImageMask no es un estarcido sino un gris, y los jueces de D lo leen como opacidad.
+                let stencil = self.doc.at(&m.dict, b"ImageMask")?.as_bool() == Some(true);
+                mask = Some((m, if stencil { MaskKind::Stencil } else { MaskKind::Soft }));
+            }
+            (_, Obj::Array(_)) => {
+                let v: Vec<u32> = numbers(self.doc, dict, b"Mask")?.into_iter().map(|n| n as u32).collect();
+                key = Some(v.as_chunks::<2>().0.to_vec());
+            }
+            // Opacidad dentro del propio JPX; con 2 el color viene premultiplicado, que es un mate negro.
+            _ => {
+                if let Some(n @ (1 | 2)) = self.doc.at(dict, b"SMaskInData")?.as_int() {
+                    alpha = Alpha::Inner(n == 2);
+                }
+            }
+        }
+        if let Some((m, kind)) = mask
+            && let Some(plan) = optional(self.plan_mask(&m.dict, res, kind, place))?
+        {
+            alpha = Alpha::Mask(m, plan);
+        }
+        let decode = Some(numbers(self.doc, dict, b"Decode")?).filter(|d| !d.is_empty());
+        let interpolate = self.doc.at(dict, b"Interpolate")?.as_bool().unwrap_or(false);
+        // Con /Mask de colores o con paleta cuentan las muestras tal cual: promediadas serían otras.
+        if key.is_none() && !head.indexed {
+            head.shrink = head.reduction(place);
+        }
+        Ok(plan(Kind::Color(Box::new(ColorPlan { head, space, decode, interpolate, key, matte, alpha }))))
+    }
+
+    fn plan_mask(&mut self, dict: &Dict, res: &Dict, kind: MaskKind, place: &Place) -> Result<MaskPlan> {
+        let (mut head, _) = self.image_head(dict, res)?;
+        head.comps = 1;
+        if kind == MaskKind::Stencil {
+            head.bits = 1;
+        }
+        head.shrink = head.reduction(place);
+        let decode = Some(numbers(self.doc, dict, b"Decode")?).filter(|d| !d.is_empty());
+        let interpolate = self.doc.at(dict, b"Interpolate")?.as_bool().unwrap_or(false);
+        Ok(MaskPlan { head, kind, decode, interpolate })
+    }
+
+    /// Medidas y espacio de color que declara el diccionario.
+    fn image_head(&mut self, dict: &Dict, res: &Dict) -> Result<(Head, Option<ColorSpace>)> {
+        let size = |key: &[u8]| self.doc.at(dict, key).map(|v| v.as_f64().map_or(0, |v| v.max(0.0) as usize));
+        let (width, height) = (size(b"Width")?, size(b"Height")?);
+        let stencil = self.doc.at(dict, b"ImageMask")?.as_bool() == Some(true);
+        let bits = match size(b"BitsPerComponent")? {
+            _ if stencil => 1,
+            b @ (1 | 2 | 4 | 8 | 16) => b as u8,
+            _ => 8,
+        };
+        let space = match dict.get(b"ColorSpace") {
+            Some(o) if !stencil => match self.space(o, res)? {
+                Space::Color(cs) => Some(cs),
+                _ => None,
+            },
+            _ => None,
+        };
+        let comps = if stencil { 1 } else { space.as_ref().map_or(0, ColorSpace::comps) };
+        // Solo una paleta tiene por /Decode de 8 bits el intervalo [0, 255].
+        let indexed = space.as_ref().is_some_and(|cs| cs.decode(8) == [[0.0, 255.0]]);
+        Ok((Head { width, height, bits, comps, indexed, shrink: 1 }, space))
+    }
+}
+
+impl Plan<'_> {
+    fn head(&self) -> &Head {
+        match &self.kind {
+            Kind::Stencil(m, _) => &m.head,
+            Kind::Color(c) => &c.head,
+        }
+    }
+
+    /// El objeto del que salen sus datos.
+    fn id(&self) -> Option<u32> {
+        if let Data::File(s) = &self.data { Some(s.id.num) } else { None }
+    }
+
+    /// Bytes de la imagen y de su máscara, descomprimidas: lo que cuesta leerla.
+    fn work(&self) -> u64 {
+        let mask = match &self.kind {
+            Kind::Color(c) => {
+                if let Alpha::Mask(_, m) = &c.alpha {
+                    m.head.size()
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        self.head().size().saturating_add(mask)
+    }
+
+    /// Lo que se espera que cueste leerla, en nanosegundos más o menos: en un hilo y repartida entre todos.
+    fn cost(&self, doc: &Doc) -> [u64; 2] {
+        // Varias como estas no caben a la vez en la memoria: siempre solas.
+        if self.work() > MAX_LATE / 2 {
+            return [1 << 36, 0];
+        }
+        let coded = if let Data::File(s) = &self.data { doc.stream_raw(s).len() as u64 } else { 0 };
+        let [read, alone] = match self.filter(doc).as_ref().and_then(|f| f.as_name()) {
+            Some(b"JPXDecode") => [300 * coded, 75 * coded],
+            Some(b"DCTDecode" | b"DCT") => {
+                let cost = 26 * coded + self.work() / 2;
+                [cost, cost / 3]
+            }
+            _ => [self.work(), self.work() / 2],
+        };
+        // Convertir el color y sumar cada celda sí se reparte del todo.
+        let (head, area) = (self.head(), self.area());
+        let pixels = (head.width as u64).saturating_mul(head.height as u64) / (head.shrink * head.shrink) as u64;
+        let convert = match &self.kind {
+            Kind::Color(c) => c.space.as_ref().map_or(0, ColorSpace::pixel_time).saturating_mul(pixels),
+            _ => 0,
+        };
+        let place = convert.min(1 << 36) + if area < pixels { 4 * area } else { 0 };
+        [read + place, alone + place / pool::threads() as u64]
+    }
+
+    /// El último de sus filtros.
+    fn filter(&self, doc: &Doc) -> Option<Obj> {
+        match doc.at(&self.dict, b"Filter") {
+            Ok(Obj::Array(a)) => a.last().and_then(|f| doc.resolve(f).ok()),
+            f => f.ok(),
+        }
+    }
+
+    /// Celdas de lo que se ve, como mucho. Si está girada, en cada eje de la imagen cuenta el tramo que tocan las
+    /// esquinas de lo que se ve, a dos por píxel: de una tira en diagonal, mucho más que sus píxeles.
+    fn area(&self) -> u64 {
+        let m = &self.place.ctm;
+        let seen = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }.transform(m).pixels(self.place.area);
+        let (w, h) = (seen.width(), seen.height());
+        if (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0) {
+            return (w * h) as u64;
+        }
+        let Some(m) = m.invert() else { return 0 };
+        let axis = |a: f64, c: f64| {
+            let rate = a.hypot(c);
+            (2.0 * (a.abs() * w as f64 + c.abs() * h as f64) / rate + 5.0).min(2.0 / rate + 1.0)
+        };
+        (axis(m.a, m.c) * axis(m.b, m.d)) as u64
+    }
+
+    /// Lo que cobrará [`Loader::charge`], como mucho: las celdas de lo que se ve o las muestras de la imagen si son
+    /// menos. Un JPEG o un JPX puede tener más de las que dice el diccionario.
+    fn size(&self, doc: &Doc) -> u64 {
+        let area = self.area();
+        let head = self.head();
+        let cells = match self.filter(doc).as_ref().and_then(|f| f.as_name()) {
+            Some(b"JPXDecode" | b"DCTDecode" | b"DCT") => area,
+            _ => area.min((head.width as u64).saturating_mul(head.height as u64)),
+        };
+        match &self.kind {
+            Kind::Stencil(..) => 2 * cells,
+            Kind::Color(c) => 8 * cells + if matches!(c.alpha, Alpha::None) { 0 } else { 2 * area },
+        }
+    }
+}
+
+impl Loader<'_> {
+    fn image(&self, Plan { dict, data, place, kind }: &Plan) -> Result<Arc<dyn Paint>> {
+        let c = match kind {
+            Kind::Stencil(mask, ink) => {
+                let source = self.open(dict, data, &mask.head)?;
+                return Ok(Arc::new(Stencil::new(self.mask(source, mask, place)?, ink.clone())));
+            }
+            Kind::Color(c) => c,
+        };
+        // Primero se abre todo, que es donde puede salir [`ALONE`], y después se cobra.
+        let mask = match &c.alpha {
+            Alpha::Mask(m, plan) => optional(self.open(&m.dict, &Data::File(m.clone()), &plan.head))?.zip(Some(plan)),
+            _ => None,
+        };
+        let ready = match &c.space {
+            Some(cs) if c.key.is_none() && !matches!(c.alpha, Alpha::Inner(true)) => {
+                self.ready(data, &c.head, cs, &c.decode)?.zip(Some(cs))
+            }
+            _ => None,
+        };
+        let source = if ready.is_none() { Some(self.open(dict, data, &c.head)?) } else { None };
+        let (mut matte, mut premultiplied) = (c.matte.clone(), false);
+        let alpha = match (mask, &c.alpha) {
+            (Some((source, plan)), _) => optional(self.mask(source, plan, place))?,
+            (None, Alpha::Inner(times)) => {
+                let a = optional(self.inner_alpha(dict, data, &c.head, place))?.flatten();
+                premultiplied = *times && a.is_some();
+                a
+            }
+            _ => None,
+        };
+        let convert = |space: &ColorSpace, w: usize, h: usize| {
+            self.budget.work(space.batch_cost().saturating_mul(w as u64).saturating_mul(h as u64).div_ceil(16))
+        };
+        let Some(source) = source else {
+            let Some((data, cs)) = ready else { return Err(BAD) };
+            // Se cobra lo mismo que leyéndola del original: que ya esté convertida depende de los hilos.
+            let (width, height, interpolate) = (c.head.width, c.head.height, c.interpolate);
+            convert(cs, width, height)?;
+            let rows = Rows::done(&ImageSpec { width, height, bits: 8, decode: None, interpolate }, place)?;
+            self.charge(&rows, c.head.size())?;
+            let matte = matte.filter(|m| m.len() == cs.comps()).map(|m| cs.to_rgb(&m));
+            return Ok(Arc::new(Image::new(rows.whole(&data)?, alpha, matte)));
+        };
+        let mut used = None;
+        let color = self.feed(source, &c.head, place, |h, place| {
+            let space = match &c.space {
+                Some(cs) if cs.comps() == h.comps => cs.clone(),
+                _ => ColorSpace::device(h.comps)?,
+            };
+            let (decode, interpolate) = (c.decode.clone(), c.interpolate);
+            let spec = ImageSpec { width: h.width, height: h.height, bits: h.bits, decode, interpolate };
+            convert(&space, h.width, h.height)?;
+            let rows = Rows::color(&spec, &space, c.key.as_deref(), place);
+            used = Some(space);
+            rows
+        })?;
+        if premultiplied {
+            matte = used.as_ref().filter(|cs| cs.comps() != 4).map(|cs| vec![0.0; cs.comps()]);
+        }
+        let matte = matte.zip(used).filter(|(m, cs)| m.len() == cs.comps()).map(|(m, cs)| cs.to_rgb(&m));
+        Ok(Arc::new(Image::new(color, alpha, matte)))
+    }
+
+    /// Las muestras ya convertidas de una imagen pequeña del fichero que se repite, desde su segundo uso.
+    fn ready(&self, data: &Data, head: &Head, space: &ColorSpace, decode: &Option<Vec<f64>>) -> Result<Ready> {
+        // Un JPEG que aquí se lee reducido promedia antes de convertir: daría otros tonos.
+        let Data::File(s) = data else { return Ok(None) };
+        if head.shrink > 1 {
+            return Ok(None);
+        }
+        let id = s.id.num;
+        let raster = {
+            let kept = lock(self.rasters);
+            if let Some((known, px)) = kept.ready.get(&id) {
+                return Ok(px.clone().filter(|_| known.same(space)));
+            }
+            let Some(raster) = kept.get(id, head) else { return Ok(None) };
+            let same = (raster.width, raster.height, raster.comps) == (head.width, head.height, space.comps());
+            if !same || kept.ready.len() >= MAX_READY {
+                return Ok(None);
+            }
+            raster.clone()
+        };
+        let (width, height, bits) = (raster.width, raster.height, raster.bits);
+        let spec = ImageSpec { width, height, bits, decode: decode.clone(), interpolate: false };
+        let px = gr_paint::converted(&spec, space, &raster.data)?.map(Arc::new);
+        let mut kept = lock(self.rasters);
+        if kept.ready.len() < MAX_READY {
+            // Si otro hilo la ha convertido a la vez, con las suyas: solo se retienen unas.
+            let (known, first) = kept.ready.entry(id).or_insert_with(|| (space.clone(), px));
+            return Ok(first.clone().filter(|_| known.same(space)));
+        }
+        Ok(None)
+    }
+
+    /// La opacidad de un JPX sale de la misma decodificación que su color. ponytail: una imagen que no quepa
+    /// en la memoria de imágenes se decodifica dos veces; partir `feed` en cuanto eso pese.
+    fn inner_alpha(&self, dict: &Dict, data: &Data, head: &Head, place: &Place) -> Result<Option<Plane<1>>> {
+        let expected = head.stride(head.comps.max(1)).saturating_mul(head.height as u64);
+        let raster = self.raster(dict, data, head, expected)?;
+        let Some(alpha) = &raster.alpha else { return Ok(None) };
+        let spec = ImageSpec { width: raster.width, height: raster.height, bits: 8, decode: None, interpolate: false };
+        let mut rows = Rows::mask(&spec, MaskKind::Soft, place)?;
+        self.charge(&rows, alpha.len() as u64)?;
+        rows.push(alpha)?;
+        Ok(Some(rows.finish()))
+    }
+
+    fn mask(&self, source: Source, plan: &MaskPlan, place: &Place) -> Result<Plane<1>> {
+        self.feed(source, &plan.head, place, |h, place| {
+            if h.comps != 1 {
+                return Err(BAD);
+            }
+            let (decode, interpolate) = (plan.decode.clone(), plan.interpolate);
+            let spec = ImageSpec { width: h.width, height: h.height, bits: h.bits, decode, interpolate };
+            Rows::mask(&spec, plan.kind, place)
+        })
+    }
+
+    /// Elige cómo leer una imagen y, si no es por filas, la descomprime. No cobra nada.
+    fn open(&self, dict: &Dict, data: &Data, head: &Head) -> Result<Source> {
+        let expected = head.size();
+        if let Data::File(s) = data
+            && head.comps > 0
+            && expected > WHOLE
+            && let Some((before, predictor)) = before_flate(self.doc, s)?
+        {
+            return Ok(Source::Rows(before, predictor));
+        }
+        self.raster(dict, data, head, expected).map(Source::Whole)
+    }
+
+    /// Reparte la imagen sobre lo que pida `make`, que recibe las medidas definitivas y dónde va.
+    fn feed<const C: usize>(
+        &self,
+        source: Source,
+        head: &Head,
+        place: &Place,
+        make: impl FnOnce(&Head, &Place) -> Result<Rows<C>>,
+    ) -> Result<Plane<C>> {
+        let raster = match source {
+            Source::Whole(raster) => raster,
+            Source::Rows(before, predictor) => {
+                let expected = head.size();
+                let d = self.doc.stream(&before, MAX_DATA)?;
+                if d.codec.is_some() {
+                    return Err(BAD);
+                }
+                let mut rows = make(head, place)?;
+                self.charge(&rows, expected)?;
+                rows.reserve()?;
+                // En PNG cada fila del predictor (que puede ser de un solo byte) trae además el tipo.
+                let max = expected.saturating_mul(2).saturating_add(CHUNK as u64);
+                // Si se guarda menos de lo que se lee. Sin otros filtros ni cifrado, los datos no se tocan aquí: leerlos
+                // de la proyección dejaría en memoria el fichero entero.
+                let ahead = (rows.bytes() as u64) < expected
+                    && match &d.data {
+                        Cow::Borrowed(b) => flow_ahead(
+                            b.len(),
+                            |at, out| self.doc.stream_copy(&before, at, out),
+                            max,
+                            predictor,
+                            &rows,
+                        )?,
+                        Cow::Owned(v) => {
+                            let read = |at: usize, out: &mut [u8]| out.copy_from_slice(&v[at..at + out.len()]);
+                            flow_ahead(v.len(), read, max, predictor, &rows)?
+                        }
+                    };
+                if !ahead {
+                    flow(&d.data, max, predictor, &mut rows)?;
+                }
+                return Ok(rows.finish());
+            }
+        };
+        let h = Head { width: raster.width, height: raster.height, bits: raster.bits, comps: raster.comps, ..*head };
+        let rows = make(&h, &raster.place(place))?;
+        self.charge(&rows, raster.data.len() as u64)?;
+        rows.whole(&raster.data)
+    }
+
+    /// Cobra lo que retiene una imagen ya colocada y lo que cuesta leerla.
+    fn charge<const C: usize>(&self, rows: &Rows<C>, input: u64) -> Result<()> {
+        // Reducir cada fila tiene un coste fijo incluso si solo aporta un byte.
+        self.budget.work(input / 16 + 8 * rows.needed().len() as u64)?;
+        self.budget.take(rows.bytes() as u64)
+    }
+
+    fn raster(&self, dict: &Dict, data: &Data, head: &Head, expected: u64) -> Result<Arc<Raster>> {
+        let id = match data {
+            Data::File(s) => Some(s.id.num),
+            Data::Inline(_) => None,
+        };
+        // Promediar antes o después de convertir el color da tonos distintos: una copia mayor no sustituye
+        // a la pedida. Los demás filtros siempre devuelven las mismas muestras.
+        if let Some(r) = id.and_then(|id| lock(self.rasters).get(id, head).cloned()) {
+            return Ok(r);
+        }
+        let max = usize::try_from(expected).unwrap_or(usize::MAX).min(MAX_DATA);
+        // El límite del filtro se aplica antes de quitar los bytes de tipo del predictor PNG.
+        let limit = if dict.get(b"DecodeParms").is_some() { max.saturating_mul(2) } else { max }.max(CHUNK);
+        // Con un códec, `max` no dice nada de lo que ocupan sus datos.
+        let (bytes, pending) = match data {
+            Data::File(s) => {
+                let d = self.doc.stream(s, limit)?;
+                let d = if d.codec.is_some() && !d.complete { self.doc.stream(s, MAX_DATA)? } else { d };
+                (d.data, d.codec)
+            }
+            Data::Inline(b) => unfilter(self.doc, dict, b, limit)?,
+        };
+        let scale = match &pending {
+            Some((name, _)) if matches!(&name[..], b"DCTDecode" | b"DCT") => head.shrink,
+            _ => 0,
+        };
+        let raster = match pending {
+            // El tope local del decodificador solo invalida esta imagen. El de la página se cobra en charge.
+            Some(c) => codec(self.doc, &c, &bytes, head, self.nested).map_err(|e| match e {
+                Error::Limit(_) if self.nested => ALONE,
+                Error::Limit(_) => BAD,
+                _ => e,
+            })?,
+            None => {
+                let comps = match head.comps {
+                    // Sin espacio de color, se deduce de cuántos bytes hay.
+                    0 => [4, 3, 1]
+                        .into_iter()
+                        .find(|&n| head.stride(n).saturating_mul(head.height as u64) <= bytes.len() as u64)
+                        .unwrap_or(1),
+                    n => n,
+                };
+                let mut data = bytes.into_owned();
+                data.truncate(max);
+                Raster {
+                    width: head.width,
+                    height: head.height,
+                    bits: head.bits,
+                    comps,
+                    data: Arc::new(data),
+                    alpha: None,
+                    reduced: None,
+                }
+            }
+        };
+        let raster = Arc::new(raster);
+        if let Some(id) = id.filter(|_| raster.data.len() <= MAX_CACHED / 2) {
+            let mut kept = lock(self.rasters);
+            if kept.bytes + raster.data.len() > MAX_CACHED {
+                (kept.done, kept.bytes) = Default::default();
+            }
+            kept.bytes += raster.data.len();
+            kept.done.insert(head.key(id, scale), raster.clone());
+        }
+        Ok(raster)
+    }
+}
+
+#[test]
+fn inline_boundaries() {
+    let budget = gr_base::Budget::new(0, 2000);
+    let head = Head { width: 24, height: 1, bits: 8, comps: 1, indexed: false, shrink: 1 };
+    let check = |filter: &[u8], data: &[u8], len: i64| {
+        let d =
+            Dict::from_pairs(vec![(b"Filter"[..].into(), Obj::name(filter)), (full_key(b"L").into(), Obj::Int(len))]);
+        inline_end(data, &d, &head, &budget, true).unwrap().unwrap()
+    };
+    assert_eq!(check(b"AHx", b"ff>EI BT(\xff)Tj ET EI ", 4000), (3, 5));
+    assert_eq!(check(b"A85", b"!!~>EI Q EI ", 1), (4, 6));
+    assert_eq!(check(b"RL", b"\x0f EI Q q 12345678\x80EI Q", -1), (18, 20));
+    assert_eq!(check(b"Fl", b"\x01\x10\0\xef\xff EI Q q 12345678EI Q", -1), (21, 23));
+    assert_eq!(check(b"CCF", b" EI Q q 12345678EI Q", 16), (16, 18));
+    assert_eq!(check(b"DCT", b"\xff\xd8\xff\xe0\0\x04\xff\xd9\xff\xda\0\x02\xff\xd9EI Q", -1), (14, 16));
+    let partial = Dict::from_pairs(vec![(b"Filter"[..].into(), Obj::name(b"RL"))]);
+    assert!(inline_end(b"\x0f EI Q q 12345678", &partial, &head, &budget, false).unwrap().is_none());
+    let bad = b"ff EI \x80 ".repeat(10000);
+    assert_eq!(check(b"AHx", &bad, -1), (3, 5));
+    assert!(matches!(
+        inline_end(&bad, &Dict::default(), &head, &gr_base::Budget::new(0, 10), true),
+        Err(Error::Limit(_))
+    ));
+}
+
+/// Las dos vías dan lo mismo: cada formato y predictor, derecha, del revés, tumbada y recortada; con el flujo
+/// entero, cortado y con menos filas de las que dice. Los bytes son ruido: cualquiera vale como fila filtrada.
+#[test]
+fn ahead_matches_flow() {
+    use gr_base::{IRect, Matrix};
+    use gr_paint::ColorSpec;
+    // Bytes por fila, filas, tipos que se sortean y nivel de compresión.
+    let deflate = |pitch: usize, rows: usize, kinds: &str, level: u8| {
+        let code = format!(
+            "import random,sys,zlib\nr=random.Random({pitch})\nk={kinds}\nb=bytearray(r.randbytes({pitch}*{rows}).translate(\
+             bytes(i%7 for i in range(256))))\nif k:\n  b[::{pitch}]=bytes(r.choice(k) for _ in range({rows}))\n\
+             sys.stdout.buffer.write(zlib.compress(b,{level}))"
+        );
+        let out = std::process::Command::new("python3").arg("-c").arg(code).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let (upright, tumbled) =
+        (Matrix::new(61.3, 0.0, 0.0, -47.9, 3.2, 52.6), Matrix::new(0.0, 47.7, 61.1, 0.0, 2.9, 1.3));
+    let flipped = Matrix::new(-61.3, 0.0, 0.0, 47.9, 66.1, 1.4);
+    let gray = || ColorSpec::Gray;
+    let palette = || ColorSpec::Indexed {
+        base: Box::new(ColorSpec::Rgb),
+        hival: 255,
+        table: (0..768).map(|i| (i * 37 % 256) as u8).collect(),
+    };
+    let cases = [
+        (ColorSpec::Rgb, 8, 2001, 15, "[0,1,2,3,4]", upright, None),
+        (ColorSpec::Rgb, 8, 2001, 15, "[4]", flipped, None),
+        (ColorSpec::Rgb, 8, 2001, 12, "[2,3,4,9]", tumbled, None),
+        (ColorSpec::Cmyk, 8, 1500, 15, "[0,1,2,3,4]", upright, Some(vec![1.0, 0.0, 0.0, 1.0, 0.2, 0.8, 0.0, 1.0])),
+        (ColorSpec::Rgb, 16, 1001, 15, "[0,1,2,3,4]", tumbled, None),
+        (gray(), 1, 40_003, 15, "[0,1,2,3,4]", upright, Some(vec![1.0, 0.0])),
+        (gray(), 2, 16_001, 1, "[]", upright, None),
+        (gray(), 4, 9_001, 2, "[]", flipped, None),
+        (gray(), 16, 3_001, 2, "[]", upright, None),
+        (palette(), 8, 6_001, 15, "[0,1,2,3,4]", upright, None),
+        (ColorSpec::Rgb, 8, 2001, 2, "[]", tumbled, None),
+        (gray(), 8, 5_000_000, 15, "[0,3,4]", upright, None),
+    ];
+    for (n, (cs, bits, width, predictor, kinds, ctm, decode)) in cases.into_iter().enumerate() {
+        let space = ColorSpace::new(&cs, &Default::default()).unwrap();
+        let line = (width * space.comps() * bits as usize).div_ceil(8);
+        let pitch = line + (predictor > 9) as usize;
+        let height = 12_000_000 / pitch + 1;
+        let z = deflate(pitch, height, kinds, if n % 4 == 3 { 0 } else { 1 });
+        let p = (predictor > 1).then_some(PredictorParams {
+            predictor,
+            colors: space.comps(),
+            bits_per_component: bits as usize,
+            columns: width,
+        });
+        let spec = ImageSpec { width, height, bits, decode, interpolate: false };
+        for (data, area) in [
+            (&z[..], IRect { x0: 0, y0: 0, x1: 70, y1: 60 }),
+            (&z[..z.len() * 2 / 3], IRect { x0: 0, y0: 0, x1: 70, y1: 60 }),
+            (&z[..], IRect { x0: 11, y0: 20, x1: 40, y1: 33 }),
+        ] {
+            let place = Place { ctm, area };
+            let mut slow = Rows::color(&spec, &space, None, &place).unwrap();
+            let mut fast = Rows::color(&spec, &space, None, &place).unwrap();
+            fast.reserve().unwrap();
+            flow(data, u64::MAX, p, &mut slow).unwrap();
+            let read = |at: usize, out: &mut [u8]| out.copy_from_slice(&data[at..at + out.len()]);
+            assert!(flow_ahead(data.len(), read, u64::MAX, p, &fast).unwrap());
+            let [slow, fast] = [slow, fast].map(|r| Image::new(r.finish(), None, None));
+            assert_eq!(slow.opaque(), fast.opaque(), "caso {n}");
+            for y in area.y0..area.y1 {
+                let [mut a, mut b] = [[[0.0; 4]; 70]; 2];
+                slow.row(0, y, &mut a);
+                fast.row(0, y, &mut b);
+                assert_eq!(a, b, "caso {n}, fila {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reduced_raster_keeps_its_place() {
+    // Una imagen de 611×453 leída a 1/8 mide 77×57 y cubre 616×456: su esquina de arriba a la izquierda y el
+    // píxel (611, 453) de la entera tienen que caer donde caían.
+    let raster = Raster {
+        width: 77,
+        height: 57,
+        bits: 8,
+        comps: 3,
+        data: Arc::new(Vec::new()),
+        alpha: None,
+        reduced: Some((8, [611, 453])),
+    };
+    let ctm = Matrix::new(300.0, 20.0, -15.0, 220.0, 40.0, 60.0);
+    let placed = raster.place(&Place { ctm, area: gr_base::IRect::new(0, 0, 500, 500) }).ctm;
+    let near = |a: gr_base::Point, b: gr_base::Point| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9;
+    let point = |x: f64, y: f64| gr_base::Point { x, y };
+    assert!(near(placed.apply(point(0.0, 1.0)), ctm.apply(point(0.0, 1.0))));
+    assert!(near(placed.apply(point(611.0 / 616.0, 1.0 - 453.0 / 456.0)), ctm.apply(point(1.0, 0.0))));
+    // Se reduce solo si aún queda muestra y media por píxel en el eje que menos se encoge (aquí, el alto).
+    let head = Head { width: 611, height: 453, bits: 8, comps: 3, indexed: false, shrink: 1 };
+    let straight = |w: f64| Place { ctm: Matrix::new(w, 0.0, 0.0, w, 0.0, 0.0), area: gr_base::IRect::new(0, 0, 9, 9) };
+    assert_eq!([300.0, 150.0, 50.0, 30.0].map(|w| head.reduction(&straight(w))), [1, 2, 4, 8]);
+}
+
+/// Lo que se espera que ocupe una imagen sin leer no puede ser menos de lo que luego se cobra: si no, se juntan todas al
+/// final de la página y pasan de su tope. Y hasta leerlas no se cobra nada, haya los hilos que haya.
+#[test]
+fn late_images_expect_what_they_cost() {
+    use gr_base::Matrix;
+    // 500 × 500 de 1 bit: 63 bytes por fila, en tiras de 128 iguales.
+    let data = "817F".repeat(63 * 500 / 128 + 1);
+    let image = |id: usize, d: &str| {
+        let head = "/Subtype /Image /Width 500 /Height 500 /BitsPerComponent 1 /Filter [/AHx /RL]";
+        format!("{id} 0 obj << {head} {d} /Length {} >> stream\n{data}>\nendstream endobj\n", data.len() + 1)
+    };
+    let pdf = [
+        "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n",
+        &image(3, "/ColorSpace [/Indexed /DeviceRGB 1 <FF00000A141E>]"),
+        &image(4, "/ImageMask true"),
+        &image(5, "/ColorSpace /DeviceGray"),
+        &image(6, "/ColorSpace [/Indexed /DeviceRGB 1 <FF00000A141E>] /SMask 5 0 R"),
+        "7 0 obj << /XObject << /A 3 0 R /B 4 0 R /C 5 0 R /D 6 0 R >> >> endobj trailer << /Root 1 0 R >>",
+    ]
+    .concat();
+    let doc = Doc::from_bytes(pdf.into_bytes()).unwrap();
+    let res = doc.resolve(&Obj::Ref(gr_doc::Ref { num: 7, r#gen: 0 })).unwrap();
+    for name in ["A", "B", "C", "D"] {
+        for place in [
+            "400 0 0 400 0 0",
+            "900 0 0 900 50 50",
+            "0 300 -300 0 400 100",
+            "350 200 -200 350 300 90",
+            "9 200 m 991 200 l 991 206 l 9 206 l h W n 700 700 -700 700 500 -490",
+        ] {
+            let budget = Budget::new(1 << 30, 1 << 30);
+            let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+            it.fx.page = Some(Rect { x0: 0.0, y0: 0.0, x1: 1000.0, y1: 1000.0 });
+            (it.target, it.tape.direct) = (Some((1000, 1000, None)), true);
+            it.raw(format!("{place} cm /{name} Do").as_bytes(), res.as_dict().unwrap()).unwrap();
+            let (before, waiting) = (budget.used().0, it.images.waiting);
+            it.settle().unwrap();
+            let cost = budget.used().0 - before;
+            assert!(cost > 100_000 && cost <= waiting && waiting <= 8 * cost, "{name} {place}: {cost}, {waiting}");
+        }
+    }
+}
+
+/// Lo que cuesta convertir el color se reparte entero: una imagen con tintas compensa leerla sola.
+#[test]
+fn conversion_counts_when_sharing_images() {
+    let doc = Doc::from_bytes(
+        b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj \
+          trailer << /Root 1 0 R >>"
+            .to_vec(),
+    )
+    .unwrap();
+    let cost = |space: &gr_paint::ColorSpec| {
+        let head = Head { width: 1000, height: 1000, bits: 8, comps: 3, indexed: false, shrink: 1 };
+        let area = gr_base::IRect::new(0, 0, 500, 500);
+        let color = ColorPlan {
+            head,
+            space: Some(ColorSpace::new(space, &Default::default()).unwrap()),
+            decode: None,
+            interpolate: false,
+            key: None,
+            matte: None,
+            alpha: Alpha::None,
+        };
+        let place = Place { ctm: Matrix::new(500.0, 0.0, 0.0, 500.0, 0.0, 0.0), area };
+        let kind = Kind::Color(Box::new(color));
+        Plan { dict: Default::default(), data: Data::Inline(b""), place, kind }.cost(&doc)
+    };
+    let rgb = cost(&gr_paint::ColorSpec::Rgb);
+    let lab = cost(&gr_paint::ColorSpec::Lab { white: [0.95, 1.0, 1.09], range: [-100.0, 100.0, -100.0, 100.0] });
+    let extra = [lab[0] - rgb[0], lab[1] - rgb[1]];
+    assert!(extra[0] > rgb[0] && extra[1].abs_diff(extra[0] / pool::threads() as u64) <= 1, "{rgb:?} {lab:?}");
+}

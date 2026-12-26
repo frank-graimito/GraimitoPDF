@@ -1,0 +1,12 @@
+[package]
+name = "gr-doc"
+description = "Objetos, xref, object streams y árbol de páginas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }
+gr-filters = { workspace = true }
+gr-crypt = { workspace = true }

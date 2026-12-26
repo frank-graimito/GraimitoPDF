@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/frank-graimito/GraimitoPDF"
+
+[workspace.dependencies]
+gr-base = { path = "crates/base" }
+gr-filters = { path = "crates/filters" }
+gr-crypt = { path = "crates/crypt" }
+gr-psfn = { path = "crates/psfn" }
+gr-raster = { path = "crates/raster" }
+gr-comp = { path = "crates/comp" }
+gr-paint = { path = "crates/paint" }
+gr-codecs = { path = "crates/codecs" }
+gr-font = { path = "crates/font" }
+gr-doc = { path = "crates/doc" }
+gr-render = { path = "crates/render" }
+
+# El pánico se recoge por página (catch_unwind) y sale como error limpio: nunca `abort`.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = 0
+
+# Perfil de trabajo diario: compila mucho más deprisa y ya sirve para medir corrección.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"

@@ -1,0 +1,11 @@
+[package]
+name = "gr-font"
+description = "Fuentes: TrueType, CFF, Type 1, CMaps y sustitutas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

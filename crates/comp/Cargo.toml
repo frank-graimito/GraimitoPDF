@@ -1,0 +1,10 @@
+[package]
+name = "gr-comp"
+description = "Compositor: modos de fusión, grupos, knockout y máscaras suaves"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

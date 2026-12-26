@@ -1,0 +1,10 @@
+[package]
+name = "gr-psfn"
+description = "Funciones PDF 0, 2, 3 y 4: intérprete de referencia y compilador vectorial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

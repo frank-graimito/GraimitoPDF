@@ -1,0 +1,369 @@
+# Decisiones
+
+| Fecha | Decisión | Por qué | Se revisaría si |
+|---|---|---|---|
+| 25-12-2026 | Motor propio en Rust estable, un binario, sin motores ajenos | Corrección y aguante cuentan más que el ns; el líder demuestra que basta con CPU y SIMD | un módulo no llega y hay una pieza permisiva que sí |
+| 25-12-2026 | Corrección total antes que fidelidad | Un caso de C, E o P vale 0,16-0,20 puntos; toda la ventaja de fidelidad sobre el líder, ~0,13 | — |
+| 25-12-2026 | Sin GPU ni JIT en la primera versión | Las 16 sesiones solo puntúan si pasan, no por tiempo | una latencia de interactividad no llega |
+| 25-12-2026 | Componer a k = 1, 2 o 4 y promediar | Las respuestas son medias de muestras ya compuestas; componer coberturas en serie deja costuras | la cobertura por muestras sale más barata |
+| 25-12-2026 | No reasociar productos para acercarse a la respuesta del Oráculo | El PDF manda; la diferencia es ruido de redondeo entre dos órdenes de multiplicar | la arena alinea su referencia |
+| 25-12-2026 | Licencia MIT o Apache-2.0 | La arena exige MIT para lo que vive en su repo; es la del líder y permite recibir aportaciones | lo pide el dueño |
+| 25-12-2026 | Tiempos siempre relativos a H1st0ry medido en la misma máquina | Este Mac es un M2 Air de 8 GB sin ventilador; la arena mide en un M1 Pro de 32 GB | hay acceso a un M1 Pro |
+
+## Funciones PDF: se queda la versión de Claude Opus 5.6 (25-12-2026)
+Dos modelos hicieron el mismo encargo por separado. Medianas de cinco pasadas a 8 hilos, compilar y evaluar 1008 × 1008, dadas
+por cada autor con su propio banco:
+
+| | Opus 5.6 | gpt-6.3-astra (Cursor) |
+|---|---:|---:|
+| Oráculo | 0,135 s | 0,724 s |
+| Firmamento | 0,079 s | 0,240 s |
+| Enigma | 0,698 s | 2,032 s |
+| Diferencias entre compilado e intérprete | 0 de 100.000 programas | 0 de 100.000 programas |
+| Líneas de motor | 2.992 | 1.730 |
+| Tiempo hasta entregar | unas 3 h | menos de 1 h |
+
+El coordinador enfrentó además un intérprete con el otro: 40.000 programas al azar y 800 puntos de cada PDF. En los tres PDF
+coinciden (< 1e-12). En los programas, las diferencias revisadas son senos de miles de millones de grados, donde acierta Opus
+(reduce en grados antes de pasar a radianes), y resultados indefinidos o pilas con valores de más, donde la otra da error y la
+de Opus un valor. Para dibujar conviene lo segundo: un píxel malo no puede dejar sin pintar el resto.
+
+## Contenidos gigantes: qué se probó (25-12-2026)
+
+Release, este Mac, 1.008 px, mediana de 3 vueltas alternadas con H1st0ry; `dif` es la de `bench/puerta.py --ejes R`.
+
+| | Antes | Ahora | H1st0ry |
+|---|---:|---:|---:|
+| Abismo | límite, luego 14 s | 0,69 s, 800 MB; luego 0,44 s, 615 MB | 0,44 s, 669 MB |
+| Helipuerto | límite, luego 9 s | 0,93 s, 413 MB, dif 0,044 | 1,31 s, 310 MB, dif 0,050 |
+| Cebolla | 4,88 s, 317 MB, dif 1,449 | 0,58 s, 345 MB, dif 0,051 | 0,42 s, 210 MB, dif 0,057 |
+| Ovillo | 2,91 s, 461 MB, dif 0,176 | 1,35 s, 454 MB, dif 0,257 | 1,11 s, 663 MB, dif 0,401 |
+
+- **Ovillo, 8 sublíneas y no 32** en las bandas con más de 4 M de cruces: la mitad de tiempo por 0,08 niveles.
+- **Cebolla, aplanado a 0,01 px**: a 0,03 la dif sube a 0,085.
+- **Sin efecto o peor, y retirado**: bandas de 32 filas, tablas de Huffman de 11 a 13 bits, trozos inflados de menos de 1,5 MB y
+  descartar por bloques las aristas lejanas de la cebolla (7 %).
+- **Abismo, segunda vuelta**: de 0,684 a 0,439 s (H1st0ry 0,443), mediana de 9 vueltas alternadas en caliente; por la puerta, de
+  0,89 a 0,42. CPU, en ms por dibujo (`sample`, 5 vueltas), antes y ahora: inflar, buscar bloques, marcas y Adler 852 y 757; buscar
+  operadores y números 897 y 699; figuras y letras de menos de un píxel 396 y 335; trazos finísimos 436 y 242; relleno y trazo
+  general 188 y 76; componer 82 y 33; `malloc` y copias 239 y 158; resto 69 y 124. H1st0ry gasta 1,8 s y nosotros 2,7.
+- **Abismo, sin ganancia y retirado**: leer los números de 8 en 8 bytes con aritmética de enteros (lo caro era buscar el operador), trozos
+  inflados de 0,75 MB (peor) o 1,5 MB (igual) en vez de 3, y 10 o 12 memorias en vez de 16.
+- **`GRAIMITO_EPOCH=2000` no sirve en Abismo**: pasa del límite de trabajo, también antes de estos cambios. Se comprueba con ficheros pequeños.
+
+## Formularios y mosaicos anidados: qué se queda y qué no (25-12-2026)
+
+`dif` a 1.008 px; entre paréntesis, con la semilla 4242 (solo se generaron fractal y babel).
+
+| | Antes | Ahora | Suelo sin copiar la referencia |
+|---|---:|---:|---|
+| Fractal | 0,197 (0,202) | 0,191 (0,186) | este: ver el contorno, abajo |
+| Infinito, portada / azar / honda | 0,178 / 0,127 / 0,168 | 0,156 / 0,111 / 0,149 | este, por lo mismo |
+| Babel, portada | 0,378 (0,308) | 0,378 (0,297) | este: en el patrón, 0,281 frente a 0,287 de un cálculo exacto |
+| Babel, zoom | 0,326 (0,322) | 0,280 (0,275) | unos 0,27: en el patrón, 0,206 frente a 0,196 |
+
+- **Hojas integradas a 4 × 4 por muestra.** Un formulario que no invoca a otros no tiene fusiones no lineales entre sus órdenes: su
+  textura es una integral y afinarla converge. Con 8 × 8 no cambia nada.
+- **Textura sin redondear a potencia de dos si se usa una vez y sin giro.** Redondear solo sirve para compartirla.
+- **Casillas pegadas con bordes a medio píxel** (`tile.rs`, `joined`): dejaban ver el fondo, hasta 106 niveles.
+- **No sirve en Babel**: 32 muestras por píxel en vez de 16, ni 4 en vez de 2 dentro de otra textura.
+- **El contorno del Fractal se queda en la unión exacta.** La referencia lo calcula como longitud por grosor y cuenta dos veces
+  donde el trazo se pisa: alfa media 0,01669 frente a 0,01527. Copiarlo (la suma de tinta de `hair.rs` para todo trazo fino)
+  bajaría Fractal a 0,068 e Infinito a 0,077 / 0,074 / 0,081, unos 0,3 niveles en total, pero la norma pide la unión: sería
+  ajustarse al corrector. `hair.rs` sigue siendo una aproximación por coste, desde 4.096 segmentos.
+
+## Lienzo en PDFs corrientes: qué se queda y qué no (25-12-2026)
+
+Release, este Mac, proceso nuevo por página, mínimo de varias vueltas alternadas.
+
+- **Bandas de 2 MB de lienzo** en vez de 4: un 4-5 % menos a 4000 px. El repaso de bordes coincidentes marca píxeles según dónde corte la
+  banda, así que en unas 10 páginas cambian como mucho 15 valores de 34 millones respecto a antes. Con 1, 4 y 8 hilos sale lo mismo.
+- **Trazos encadenados** (`stroke.rs`): un trazo sale como un contorno por lado y no como una pieza por tramo. El área es la misma.
+- **Texto ilegible con relleno y trazo** (`2 Tr`): desde 16.384 letras se pinta por lotes y el trazo se estima como longitud por grosor.
+  Es una aproximación, solo para letras de menos de un píxel. 1,4 millones de letras: de 19,5 a 1,5 s.
+- **La salida se reserva sin inicializar.** `vec![0; n]` no sale gratis: `calloc` reaprovecha bloques ya usados y los limpia en serie,
+  2,1 ms de los 19 de una página de texto a 4000 px.
+- **Relleno por contornos** (`fill.rs`, `apart`): solo entre 128 y 65.536 aristas; sin el tope el Ovillo pasaba de 480 a 700 MB. Un
+  contorno que sigue a la derecha del área pierde allí sus aristas, y hay que alargar su caja: sin eso, lo que rodea desaparecía.
+- **Texturas de mosaico a 8 muestras por píxel en vez de 16, retirado**: ninguna página de internet lo nota y Babel empeora (la `dif`
+  de la portada de 0,361 a 0,376 y la del zoom de 0,261 a 0,291).
+- **Sin efecto o peor, y retirado**: bloques de 16 o 32 píxeles en vez de 64, buscar más cruces por tira (48, 128 o 400 en vez de 16) y
+  capas nuevas en cada banda.
+
+## Ampliar a 4000 px: qué se queda y qué no (26-12-2026)
+
+Release, este Mac, proceso nuevo por página, mediana de 15. `ampliar` pasa de 0,807 a 0,883 sin cambiar un byte de sus 60 páginas.
+
+- **Presupuesto de una página de texto** (3.446 letras, 19,7 ms): interpretar 1,4 ms y preparar 0,9, en serie; bandas 17 ms de reloj
+  con 8 hilos. Una página en blanco son 2,9 ms, casi todo fallos de página de los 36 MB de salida, que no escalan con hilos (2,95 ms
+  con uno, 2,7 con ocho). Los cuatro núcleos lentos aportan poco: 14,6 ms con 4 hilos, 12 con 8.
+- **Letras aplanadas una vez** (`flat.rs`): 19,7 -> 14,6 ms. El contorno trasladado difiere del transformado en ~1e-13 px.
+- **Figuras solas, directas al RGB**, y el papel con `memset`: 14,6 -> 12,2 ms. Sin capa en coma flotante ni apunte de bordes.
+- **Tramos llenos y opacos como tres bytes**: 12,2 -> 10,3 ms.
+- **Sin efecto, y retirado**: poner el papel con un hilo aparte mientras se interpreta (12,0 -> 12,5 ms: quien interpreta acaba antes
+  y espera).
+- **6152984|1, la pluma que retrocede** (155 -> 93 ms; meta 70, 50 da la nota máxima): letras con relleno y trazo de 1,6 px, 778
+  trazos, todos distintos como orden. En cada curva más cerrada que el radio de la pluma (unas 90 por letra) `Run::push` cerraba el
+  contorno y soltaba dos triángulos y un polígono sin área: el trazo de una letra eran 284 polígonos, 180 de ellos triángulos de
+  0,09 px², y casi cada arista tocaba a otra. Ahora el contorno sigue por el centro de giro y el abanico interior de la racha sale
+  una vez. Mismas vueltas en cada punto: las 60 páginas de `ampliar` salen idénticas byte a byte, y los monstruos igual (R 16/16,
+  11,44 s los dos; ovillo 1,29 -> 1,26 s). Con un hilo, 793 -> 454 ms. Nota de la página, 0,63 -> 0,80; `ampliar`, 0,92 -> 0,94.
+- **Probado y no entregado: barrido con lista activa** (`sweep`: solo compara vecinas en `x`, corta en cruces y roces y saca las
+  vueltas de la vecina izquierda; 240 líneas en `exact.rs`). Resuelve bien todos los grupos de la página (2.531 de 2.531, y 1.132 de
+  1.200 figuras al azar contra `Exact::band`; el resto por tope de trabajo), pero cuesta lo mismo que las bandas: con el contorno
+  viejo, 211 ms frente a 157 (1,35 M de aristas se hacían 3,0 M de trozos); con el nuevo, 88 frente a 93 (unos 190 ns por arista, la
+  mitad de la CPU). No compensa el código. El ejemplo de «350 aristas con 7 cruces» era la letra más simple: lo normal eran
+  cientos de roces por letra, y venían del contorno, no de la forma de comparar.
+- **Lo que queda en 6152984|1**: tras el arreglo `settle` sigue rechazando casi todos los trazos (2.432 grupos, 1,05 M de aristas)
+  por cruces de verdad: unas 20 uniones por letra entre tramos curvos cortos, donde el borde interior pasa por el eje porque los
+  bordes no se cortan en su primera mitad, y unos 18 abanicos que asoman. `Exact::strip` es el 27 % de la CPU, ordenar aristas el
+  10 % y `cover` el 14 %. Sin los trazos la página son 26 ms. La palanca que falta es compartir el trazo resuelto entre letras
+  iguales, como `How::Flat` con el relleno (los rellenos se repiten 2,3 veces; cuenta estimada, 60-65 ms). Hace falta: que
+  `text.rs` deje junto a la orden del trazo la letra (`Arc`) y su matriz, porque hoy cada trazo lleva su trazado ya colocado; que
+  `Flat::new` admita contornos que se cruzan (ahí sí serviría `sweep`, una vez por letra distinta); y que los tres sitios que
+  rehacen el relleno de una `How::Flat` cortada por el área (`tape.rs`, `onion.rs`, `samples.rs`) rehagan el contorno del trazo.
+
+## El trazo de una letra, una vez (26-12-2026)
+
+Este Mac, alternando con main, proceso nuevo por página. 6152984|1: 92,5 -> 46,7 ms (meta 50). De los 778 trazos de la página solo 263
+letras son distintas, con unas 2.400 aristas cada una.
+
+- **Compartir sin tocar a los consumidores**: la traslación de la letra va en la matriz de la orden, así que las iguales comparten `Arc` de
+  trazado y `Tape::flats` las junta como a los rellenos. `onion.rs` no cambia; `tape.rs` y `samples.rs` rehacen el contorno con
+  `Order::placed`.
+- **Por qué fallaba `settle`**: `untangle` no miraba las horizontales (40 por letra, los tramos planos del contorno). Al cruzarlas cambian
+  las vueltas, y `settle` las rechaza. Partiendo también ahí salen 256 de 263 contornos; los otros 7 pasan de 64 parejas por arista
+  y van por bandas. No hizo falta el barrido con lista activa.
+- **También las que salen una vez**: aplanarlas aparte ahorra recorrer el contorno en cada banda (de ~60 a ~53 ms al probarlo).
+- **Probado y retirado**: apuntar los tramos de frontera que calcula `Exact::band` (53,5 ms y el doble de tramos), a escala 1, 2 y 4.
+- **Los rellenos que se cruzan, igual**: no gana tiempo en `ampliar`, pero quita un caso.
+- **Dibujo**: en las 60 páginas de `ampliar` cambia un píxel, tres niveles, en esa página: el contorno se calcula en otro origen y una
+  comparación cae del otro lado.
+- **Texto con trazo de un píxel de alto y muy apretado** (generado al azar, 2 de 930 muestras de `difvec`): hasta 55 niveles en píxeles
+  sueltos. El área de cada letra se mueve 1 o 2 niveles, y con eso cambia qué pares de bordes «casi coinciden» (`TIE` en
+  `gr_comp::track`) y se repasan por muestras; sin el repaso la diferencia no pasa de 3. Contra el dibujo a escala 8, el error medio
+  de la página es el mismo: 3,694 -> 3,698 y 2,404 -> 2,402. No se toca.
+
+## Texto corriente a 4000 px: a dónde va el tiempo (26-12-2026)
+
+Mismo Mac. Página de 5.519 letras, en frío: interpretar 3,2 ms, preparar 1,3 y bandas 7,2 (52 ms de CPU). La segunda pasada del mismo proceso,
+1,1 + 0,9 + 6,3. Con un hilo, toda la página son 31 ms.
+
+- **La memoria de la salida, estrenada mientras se interpreta** (`paper` en `lib.rs`): ocho hilos tocando a la vez 36 MB nuevos tardan 2,5 ms;
+  cuatro, 1,3; y uno que se los pide de una vez al sistema (`madvise`), 1,35, mientras los demás están parados. La mediana de las 60 de
+  `ampliar` baja de 7,85 a 6,95 ms y la nota sube de 0,952 a 0,957; las seis de texto, de 0,2 a 0,9 ms. Con menos de 8 MB no se hace.
+- **Variante peor**: que ese hilo ponga además el blanco, del final al principio, hasta que se le pare. Gana lo mismo y complica las bandas.
+- **Sin efecto, y retirado**: guardar la `x` de cada arista de una fila a la siguiente y añadir de uno en uno los valores de los bordes
+  (±0,1 ms); prioridad alta para los hilos (`QOS_CLASS_USER_INTERACTIVE`); bandas de 24 y de 32 filas en vez de 46.
+- **Lo que queda**: la meta de 8 ms no se alcanza (de 9 a 10,7). Lo que cuesta la primera vez en el intérprete son fuentes (0,2-0,6 ms ya en paralelo),
+  letras (0,1-0,4) y contenido, sin nada que pase de 1 ms. Las bandas son aristas (52 %), acumular (18 %) y pintar (22 %): solo bajaría pintar las
+  letras solas sin pasar por `Coverage`, con una ganancia estimada de 0,9 ms.
+- **Sin mejora**: 0064401|2 (17,4-18,0 ms; meta 15) y 7384872|1 (25,8-26; meta 22). No se llegó a trabajar en ellas.
+- **`scroll` y `gigante`**, ocho vueltas alternando con main, medianas: 1,81 -> 1,79 ms y 510 -> 497 ms, dentro del ruido.
+
+## Páginas peores de `pasar` y `abrir` a 1000 px (26-12-2026)
+
+Release, este Mac (M2, 4 + 4 núcleos), 3 pasadas. R12a: `pasar` 0,960 y `abrir` 0,956; con Ampliar, 0,965 y 0,975; con esto encima, 0,984
+y 0,995. El dibujo es el mismo byte a byte en 2.659 páginas de internet, con 1, 4 y 8 hilos.
+
+- **Dónde se iba el tiempo**: en las páginas con imágenes o muchas fuentes, del 50 al 90 % era el intérprete, en serie y con los demás
+  hilos parados. Abrir el documento son 0,3 ms como mucho.
+- **Imágenes leídas juntas**: 3949713|23 22,2 -> 11,7 ms; 1811664|1 16,9 -> 10,3. Un reparto fijo («sola si es más de un tercio») no
+  sirve para todas; el que estima el coste de cada una, sí: 3949713|19 26,4 -> 18,7.
+- **Fuentes a la vez**: 7719239|3 9,5 -> 7,2 ms, con lo anterior.
+- **JPEG de un solo barrido, partido**: 5233270|1 11,4 -> 7,8 ms; 7384884|15 9,2 -> 6,6. Se lee dos veces (buscar los cortes y
+  decodificar), así que dentro de otro reparto no compensa.
+- **JPX**: las teselas iban de una en una. A la vez: 1811795|21 25,9 -> 19,4 ms. Repartir mejor los bloques, la ondícula y el color
+  de cada tesela, sin eso, no se notaba.
+- **Pendiente**: 1359631|14 y 1811795|17 (trazos densos, `Exact::strip`), 1811795|15 (imágenes giradas, `Image::row`) y
+  3949072|23 (sombreados y grupos). 5436315|11 son 125 ms de hilo en siete JPX: para bajar de 24 ms haría falta que el pool
+  admitiera repartos anidados.
+
+## Imágenes, mosaicos y grupos a 4000 px (26-12-2026)
+
+Release, este Mac, mismo turno: con PASAR2 `ampliar` es 0,891; con esto, 0,927 (`pasar` 0,984 -> 0,985 y `abrir` 0,996 -> 0,995, ruido). Los
+ms son medianas de 7 a 11 procesos alternados, siempre con 0 píxeles distintos.
+
+- **Mosaico de casillas pegadas por franjas**: la textura del tamaño de la página (80 MB) se dibujaba antes de las bandas. Cada banda
+  dibuja su franja, por columnas de 512 px: 7384872|1 52,2 -> 40,1 ms. Columnas de 256 no ganan: las filas estiradas van de 512 en 512.
+- **No pintar lo que tapa entero un rectángulo opaco posterior**: la misma, 40,1 -> 27,9 ms. Solo para lo que no es un color plano.
+- **Grupos CMYK**: bloques de un color, y sin copiar el fondo si dentro todo es Normal: 3949439|11 44,9 -> 31,6 ms.
+- **Imágenes de un bit a trozos de 32 celdas**, saltando lo liso: 5163325|1 17,8 -> 15,5 ms. Con eso no hizo falta decodificar el CCITT
+  a la vez que se reduce.
+- **Bordes de figuras solas con NEON**: un 3 % en las páginas de texto.
+- **Sin efecto**: pedir una fila por figura estrecha con columnas de 256; una franja es un 60 % de lo que queda en 7384872|1, casi todo
+  estirar la imagen.
+- **Pendiente**: 0760413|23, 0760925|1 y 0064401|2 son ya rasterizado de letras. 1811795|15 a 1000 px son imágenes giradas con paleta y
+  contornos. Una imagen tapada entera se lee igual: en `settle` aún no se sabe qué tapa a qué (sale de `prepare`).
+
+## Regresiones cruzadas de velocidad (26-12-2026)
+
+Dos carriles que mejoraban los PDFs corrientes empeoraron los gigantes sin que su puerta lo viera, porque ninguno medía el otro eje:
+aplanar aparte todas las figuras (scroll 1,85 -> 2,17 ms) y buscar en cada trozo del contenido las fuentes que va a pedir (documento
+gigante 457 -> 612 ms; ahora solo en el primer trozo). Desde hoy, todo carril que toque la cinta, el raster o el intérprete mide también
+`scroll` y `gigante` alternando con main, además de su filtro de internet.
+
+## Lo que se repite entre páginas (26-12-2026)
+
+Release, este Mac, alternando con main: scroll 2,18 -> 1,60-1,63 ms (R12a, 1,79), salto 3,5 -> 3,2, zoom 8,1 -> 7,6 y gigante igual (454-457).
+
+- **Órdenes de los formularios y figuras aplanadas, guardadas**: 2,16 -> 1,76 ms. La cenefa ya no se infla, ni se lee, ni se aplana.
+- **Las figuras altas y únicas, otra vez por bandas**: 1,76 -> 1,62. Aplanar entera una figura grande es una sola tarea larga y compara muchas más
+  aristas entre sí. Era la regresión de «Letras aplanadas», no figuras que fallaran al aplanarse: no fallaba ninguna.
+- **`pasar` casi no lo nota**: la suma baja un 2 % y la nota se queda en 0,984. De los 24 documentos solo dos repiten formularios de más de 2 KB, y sus
+  peores páginas tardan lo mismo dibujadas por segunda vez: es repaso por muestras, trazos y grupos.
+- **Sin hacer**: guardar solo el contenido inflado (0,07 ms, y solo serviría a los que llevan texto) y las imágenes comunes (las hay en 10 de los 24
+  documentos, casi todas pequeñas).
+- **Queda en serie** en el pergamino: 0,3 ms de inflar y leer lo propio de cada página.
+
+## Revisión 4: caché de formularios, plumas enormes y fuentes (26-12-2026)
+
+- **Lista de guiones**: `Arc<[f64]>` compartido. Con más de 64 números (`MAX_DASH`) se cobra aparte al leerla, ni se guarda ni se compara: o es
+  el mismo `Arc` o cuenta como otra. Cada banda que traza con ella paga trabajo por recorrerla, que sigue siendo lo que tarda (6 s, 1.000 trazos con 200.000).
+- **Formularios con tinta ICC, de Lab o de separación, fuera de la caché**: el espacio es de cada página y se compara por puntero. De 198 reutilizaciones en las
+  cuatro primeras páginas de 1.000 PDFs de internet, ninguna lo llevaba; guardarlo con un `Weak` habría sido más código para nada.
+- **Pluma enorme**: la curva se parte como mucho hasta el giro mínimo de la pluma (1e-3 rad), y desde 64 px de radio se cobra su contorno antes de
+  hacerlo (`wide_outline`). No hay tope de tramos por trazo: habría cortado mapas legítimos y no habría visto muchos trazos seguidos.
+- **`Interp::apart`**: lo que se interpreta en mitad de una cadena aparta sus matrices y su recorte, y nada más.
+- **Fuentes por adelantado**: el tope es de trabajo (`price`, el mismo que se cobra al usarlas), no de número. Queda un pico de una fuente de hasta 64 MB
+  por hilo: 64 fuentes de 63 MB de ceros son 1,4 GB.
+- **Recorte de texto (`7 Tr`) y luego `2 Tr` antes de `ET`**: recortamos, como pide la norma; MuPDF y PDFium no siempre, Poppler sí. Con un mosaico con texto por
+  medio coincidíamos con los tres de rebote, porque el `BT` de la celda borraba el recorte pendiente. Ya no: ninguna de 2.661 páginas de internet lo nota.
+- **Medir `salto` y `zoom`**: cada vuelta de la puerta es una muestra y seis vueltas daban un 8 % de más que no existía; con 120 por binario, iguales.
+
+## Pasar3: el repaso de bordes y los contornos largos (26-12-2026)
+
+Una pasada instrumentada en orden de página, a 1000 px. Milisegundos de reloj en este Mac. Interpretar incluye la lectura
+del contenido y las fuentes. Preparar incluye repartir los rellenos. Las tres columnas siguientes desglosan la banda que
+acabó la última, incluido el recorte en el raster y la salida en el repaso. La espera es la media de tiempo sin banda
+por hilo durante el reparto, ya incluida en el reloj. Fallos menores de página del proceso durante el dibujo, no ms.
+
+| Página | Abrir | Interpretar | Imágenes | Preparar | Raster | Componer | Repaso | Espera | Fallos |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1359631·14 | 0,06 | 1,84 | 0 | 4,67 | 0,52 | 1,43 | 7,58 | 5,79 | 1052 |
+| 1811795·17 | 0,08 | 4,21 | 0 | 1,69 | 0,52 | 2,32 | 7,66 | 7,08 | 16 |
+| 1811795·15 | 0,07 | 3,44 | 3,09 | 1,12 | 7,60 | 0,93 | 6,69 | 5,41 | 746 |
+| 3949072·23 | 0,23 | 9,55 | 0,58 | 2,51 | 0,51 | 8,92 | 0,88 | 2,72 | 1200 |
+
+Cinco pasadas alternadas, mediana, mismo dibujo en las páginas comparadas.
+- **Repaso por muestras**. En 1359631·14 la banda peor repasa 4698 píxeles de unas 2200 figuras. Reutilizar la memoria
+  de las aristas y filas de muestras baja de 16,45 a 15,41 ms. En 1811795·17 hay 4372 píxeles y seis devoluciones de
+  grupo con máscara suave. Guardar y aplicar un valor de máscara por fila de 64 muestras, junto con lo anterior,
+  baja de 16,29 a 13,70 ms.
+- **Probado y no integrado: dos contornos largos en las mismas bandas**. Son 89 líneas en
+  `tape.rs` para 2 ms de una sola página, unas milésimas de punto. Repartir cada uno por bandas antes de componer, incluidos los recortes
+  usados, baja 1811795·15 de 22,94 a 20,30 ms. Tras limitar el reparto a contornos que comparten banda, nueve vueltas alternando
+  main, el primer cambio y los dos juntos dan 22,53 / 22,61 / 20,43 ms en esa y 16,56 / 13,61 / 13,62 en la 17.
+  El repaso aún rellena el recorte en una caja distinta. Reutilizar ahí la cobertura de la banda podría cambiar el resultado.
+- **Pendiente**. En 3949072·23 construir los sombreados suma menos de 0,3 ms. Evaluarlos al pintar es lo que más cuesta
+  en las bandas. En serie pesan la lectura e interpretación de formularios anidados. En 0064966·21 destaca
+  `Plane::row` de imágenes. En `abrir`, 6799406·2 es la tinta de las letras de `text/run.rs`, calculada al pintar.
+
+Medidas del carril con los tres cambios. En las tres vueltas de internet, `pasar` 0,986, `abrir` 0,995 y `ampliar` 0,958. Las 696 salidas coinciden byte a byte
+con main con 1, 4 y 8 hilos. El acierto sigue en 2429, con dos sin trío y la misma página mala.
+Seis vueltas de `escroll.sh`, las tres últimas en orden inverso, con turnos de otros carriles intercalados, dan
+medianas de 1,60 → 1,69 ms en scroll y 461 → 468 ms en gigante. El scroll nuevo varió de 1,59 a 2,09 ms. Para comprobar
+esa diferencia, 14 pasadas de scroll de cada binario alternados en un mismo turno dieron 1,645 → 1,633 ms.
+
+## Revisión 5: los arreglos de la 4 (26-12-2026)
+Ocho hallazgos confirmados al revisar los arreglos de la 4; uno venía de antes y tocaba PDF corrientes. Arreglados siete:
+- **Texto translúcido mayor que la página** (una marca de agua): su capa era de toda la caja del texto y a 4000 px no cabía. Ahora es de lo
+  que dejan ver la página y el recorte. El dibujo no cambia donde ya cabía.
+- **Imágenes giradas vistas por un recorte fino**: lo que se guarda es la caja de lo visto en los ejes de la imagen, no sus píxeles. Se
+  apuntaba de menos y la página se quedaba sin memoria (1.075 MB y error → 280 MB y dibujada).
+- **Imágenes ilegibles repetidas**: vaciarlas recorría la cinta entera cada vez. Ahora solo desde la primera orden que las usa (24 → 1,1 s).
+- **Trazos mucho mayores que la página**: `Flat::stroke` hacía su contorno entero antes de ver que no cabía (2,2 GB → 22 MB).
+- **Plumas de 64 a 1.000 px de radio**: se cobran igual que las mayores. No se cobra por debajo: la cuenta es una cota y ahí
+  exageraría lo que ocupan mapas corrientes. Los guiones largos se cobran como lo que son, parte del estado, y no de la cinta.
+- **Coste aceptado**: una letra grande con trazo, repetida y cortada por un recorte, rehace su contorno en cada banda (hasta 3,3 veces más
+  CPU). Solo se ha visto en casos fabricados, y guardarlo pide una segunda caché.
+
+## Texto a 4000 px, segunda vuelta (26-12-2026)
+Una página de texto de 10 ms gastaba unos 3 en interpretar, 1,25 en preparar y 6 en las bandas. Medianas en frío alternando con R16, en ms:
+
+| Página | R16 | Ahora | Página | R16 | Ahora |
+|---|---:|---:|---|---:|---:|
+| 7258337·1 | 10,8 | 7,4 | 4086840·48 | 9,1 | 8,0 |
+| 0760413·23 | 10,1 | 9,0 | 7719882·1 | 7,8 | 6,2 |
+| 6347492·3 | 10,3 | 7,6 | 0064401·2 | 17,7 | 14,9 |
+| 5436004·1 | 9,6 | 8,1 | 7384872·1 | 25,6 | 24,0 |
+| 6024984·26 | 9,1 | 7,2 | | | |
+
+- **Del contorno a los bytes**: más del 90 % de las letras no pisan a nadie. Ya no se guarda su cobertura para leerla después. Colocarlas
+  va en serie, porque repartir letra a letra costaba 0,5 ms solo en repartir.
+- **Flujos y fuentes a la vez**: las fuentes del segundo flujo en adelante se abrían de una en una (7258337·1, 9,1 → 8,0).
+- **Órdenes por banda** y, en el acumulador, solo las palabras de la fila.
+- **Aristas sin salto**: el 67 % de los tramos de fila caen en un píxel y el 31 % en dos, y el procesador no acertaba cuál tocaba. Se
+  hacen las dos cuentas y se elige, con la misma aritmética (0,3-0,75 ms por página). El barrido recuerda por dónde va cada arista (3-4 % de CPU).
+- **El papel blanco no se escribe dos veces** (6347492·3 con un hilo, 26,4 → 24,0).
+
+`ampliar` pasa de 0,959 a 0,988, `pasar` de 0,985 a 0,988 y `abrir` de 0,995 a 0,997 (una pasada, contra la guardada de R16). Las 2.432 páginas a
+800 px salen byte a byte como en R16; las 636 de `pasar` y `abrir` y las 60 de `ampliar`, también con 1 y 4 hilos.
+Tres vueltas de `escroll.sh`: scroll 1,59 → 1,54 ms y gigante 459 → 455 (una vuelta suelta nueva dio 491).
+
+**Probado y descartado**: bandas más cargadas primero (peor en casi todas, 7384872·1 de 24,0 a 25,5); no decidir si el píxel de borde
+está vacío o lleno (1-2 % peor); reservar la cinta de antemano e inflar por adelantado una página de un solo flujo (nada).
+**No alcanzan los 8 ms** 0760413·23 y, por poco, 5436004·1. La primera tiene 814 formas de letra distintas, y aplanarlas
+cuesta 1,2 ms. Hacerlo en otro hilo mientras se interpreta ganaría unos 0,8 ms en esa sola página por unas 50 líneas.
+
+## Revisión 6: TEXTO4K (26-12-2026)
+Unas 20.000 páginas al azar y 2.000 de internet, iguales byte a byte que antes. Dos hallazgos de coste:
+- **Arreglado**: buscar por adelantado las fuentes de los flujos de una página miraba hasta 32 MB en serie y guardaba todos los nombres. Un
+  PDF hostil de 768 KB pasaba de 12 MB a 1.132. Ahora el tope de 4 MB es de todos juntos y solo se guardan nombres que se buscan.
+- **Se queda**: todo el contenido paga trabajo por byte, también el que no va en Flate. Una página que lea más de 32 GB de blancos sin
+  comprimir acaba ahora en error limpio, como ya pasaba en Flate.
+
+## Épocas y hilos (26-12-2026)
+**Fallo viejo, en todas las versiones hasta la 0.1.1**: un contenido de más de 96 MB de cinta podía salir distinto según los hilos. En Abismo
+eran 48.684 píxeles, casi todos de 2 o 3 niveles, entre 1 hilo y los demás; que con 2, 4 y 8 saliera igual era suerte. Lo vio el encargo MEMORIA.
+- **Por qué**: dónde se corta la época lo decide la memoria cobrada, y un lote ya masticado (`pieces.rs`) cobraba lo que ocupan sus píxeles,
+  y figura a figura, los puntos y el trazado. Los lotes salen de los trozos inflados, que cambian con los hilos y con la carga de la máquina.
+- **Ahora** los dos caminos cobran lo mismo, y si la época se puede llenar dentro de un lote, ese lote va figura a figura y se corta en
+  la que toca. Una mota devuelve además lo que cobró su trazado, que no llega a la cinta.
+- **Comprobado**: los gigantes se cortan en el mismo byte con 1, 2 y 8 hilos (Abismo 3 veces, Helipuerto 19). De los contenidos al azar con
+  épocas de 0,2 a 9 MB fallaban 13 de los primeros 18; ahora, ninguno. Más cortes no cuestan tiempo: Abismo tarda lo mismo con épocas de 12 MB que de 96.
+
+## Memoria: ningún gigante pasa de 500 MB (26-12-2026)
+Release, este Mac (M2, 8 GB), 1.008 px; RSS de `wait4` en MB, mínimo / mediana / máximo de cinco vueltas alternadas con la 0.1.1, y mediana del tiempo.
+
+| | 0.1.1 | Ahora | Tiempo |
+|---|---:|---:|---:|
+| Abismo | 639 / 671 / 734 | 423 / 433 / 464 | 454 → 450 ms |
+| Ovillo | 494 / 510 / 519 | 361 / 373 / 390 | 1.297 → 1.305 ms |
+| Infinito honda | 488 / 492 / 499 | 426 / 428 / 444 | 620 → 626 ms |
+| Helipuerto | 477 / 488 / 490 | 396 / 415 / 422 | 918 → 915 ms |
+| Cebolla | 461 / 469 / 477 | 267 / 271 / 276 | 579 → 588 ms |
+| Malla | 364 / 365 / 365 | 219 / 219 / 221 | 1.451 → 1.448 ms |
+
+El fichero proyectado no pesaba (80 KB: se lee con `pread`). En el pico había tres cosas que sobraban:
+- **Bloques ya liberados.** El `malloc` de macOS se queda con los grandes y siguen residentes: 95 MB en Abismo y 162 en Ovillo. Ahora los de
+  4 MB o más se piden con `mmap` y se devuelven con `munmap` (`cli/large.rs`, solo macOS; glibc ya lo hace). El umbral deja fuera la imagen de
+  una página a 1000 px (3 MB), que `malloc` reutiliza. Al crecer se comparten las páginas (`vm_copy`) y no se tienen dos copias.
+- **Memorias de inflado estrenadas enteras.** `try_vec` escribe los ceros: 16 salidas de 6 MB residentes aunque se usara la mitad. Se reserva
+  el sitio de una vez y se alarga según se usa.
+- **Marcas en trozos que ya no las necesitan.** Ocupan el doble que la salida y solo sirven hasta sustituirlas. Se prestan, y hay hilos + 2.
+
+**No sirve**: `malloc_zone_pressure_relief`, `madvise` (DONTNEED, FREE, FREE_REUSABLE) ni encoger con `realloc` antes de liberar: el RSS no baja.
+**Sin ganancia, y retirado**: épocas de 24 a 64 MB en vez de 96 (de 0 a 45 MB, y con 32 o menos cambia el dibujo) y entregar los trazados
+larguísimos por tramos. Menos memorias de inflado (8 o 10 en vez de 16) baja unos 50-90 MB, pero cuesta de un 9 a un 12 % de tiempo (binario de prueba, con contadores).
+
+## Reglas nuevas de la arena, 83ba2b6 (26-12-2026)
+- **La unión redonda pinta solo la porción de fuera** (ISO 32000-1, tabla 55). Con segmentos más cortos que el radio poníamos el disco entero, como
+  hacía la referencia, y asomaba por detrás. La arena lo ha corregido y nosotros también: es el mismo camino que las demás uniones, con menos código.
+  Ojo al medir: con las respuestas de los monstruos calculadas antes del cambio parecía empeorar (`dif` +0,005 en total). Con las de ahora, la
+  figura del Infinito que cambia pasa de un error de 2.993 a 360 en sus 26 píxeles. Si cambia `figuras.py` o `corrientes.py`, hay que recalcularlas.
+- **Un punto o un signo sueltos valen 0** (`. .59 .84 rg`): lo leen así MuPDF, PDFium y Poppler. Antes se tiraba el operador, y además el
+  camino por lotes ya lo leía como 0 y el de operador a operador no.
+- **D exige además que se parezca lo pintado** («tinta»): `bench/puerta.py` juzga ya con `reales.juzgar` de la arena en vez de con su propia copia.
+
+## Revisión 7: memoria y épocas (26-12-2026)
+El asignador y el inflado con marcas prestadas salen limpios (2.812 inflados con 1 a 64 hilos, 1.007 reservas que fallan a propósito, 109.000 operaciones
+del asignador). En el cobro de las épocas había tres causas de fallo, todas anteriores a la 0.1.2. Las encontró leer el código, no el azar:
+- **Una figura diminuta que no sirve de mota** dejaba un lote vacío ya cobrado, o no, según cómo viniera el anterior. Un formulario guardado
+  salía así más barato que ejecutado: la imagen podía depender de los hilos y de las páginas dibujadas antes. Ahora primero se mira y luego se pide.
+- **La pila extra de los formularios muy anidados** (64 MB) contaba como cinta, y si la época se cortaba dentro se devolvía dos veces. La cuenta
+  quedaba por debajo de cero, se cortaba tras cada operador y se perdía la página. Bastaban 400 formularios encadenados y 250.000 figuras.
+- **Deshacer la primera casilla de un mosaico** devolvía también las cabeceras y el contenido de sus formularios, que siguen en uso. Mismo final.
+
+**Se queda**: el trabajo contado sí depende un poco del reparto (un lote cobra por figura; en serie, por operador). Solo importaría en un contenido que
+acabe justo en el tope de 4.000 millones.

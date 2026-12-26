@@ -1,0 +1,10 @@
+[package]
+name = "gr-raster"
+description = "Rasterizador por área exacta: rellenos, trazos y guiones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

@@ -1,0 +1,7 @@
+target/
+*.noindex/
+results/*
+!results/historial.jsonl
+.DS_Store
+__pycache__/
+*.ppm

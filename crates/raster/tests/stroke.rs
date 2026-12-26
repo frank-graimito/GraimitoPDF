@@ -1,0 +1,449 @@
+//! Trazos contra la definición: un punto está pintado si, en espacio de usuario, cae en el rectángulo de algún segmento, en
+//! una unión o en un remate. 16 × 16 puntos por píxel.
+use gr_base::{Coverage, IRect, Matrix, Path, Point};
+use gr_raster::{Cap, Join, StrokeStyle, stroke, stroke_outline, wide_outline};
+
+struct Rng(u64);
+impl Rng {
+    fn f(&mut self, a: f64, b: f64) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        a + (b - a) * (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn n(&mut self, n: usize) -> usize {
+        self.f(0.0, n as f64) as usize
+    }
+}
+
+fn pt(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+fn sub(a: Point, b: Point) -> Point {
+    pt(a.x - b.x, a.y - b.y)
+}
+fn dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+fn cross(a: Point, b: Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+fn unit(a: Point) -> Point {
+    let l = a.x.hypot(a.y);
+    pt(a.x / l, a.y / l)
+}
+
+/// Quebrada de referencia; `soft[i]`: el vértice `i` es interior de una curva y ahí solo gira la pluma.
+#[derive(Clone)]
+struct Line {
+    p: Vec<Point>,
+    soft: Vec<bool>,
+    closed: bool,
+}
+
+impl Line {
+    fn covers(&self, q: Point, s: &StrokeStyle) -> bool {
+        let hw = s.width * 0.5;
+        let n = self.p.len();
+        let disc = |c: Point| (q.x - c.x).hypot(q.y - c.y) <= hw;
+        if n == 1 {
+            return s.cap == Cap::Round && disc(self.p[0]);
+        }
+        let segs = if self.closed { n } else { n - 1 };
+        let dir = |i: usize| unit(sub(self.p[(i + 1) % n], self.p[i % n]));
+        for i in 0..segs {
+            let (a, b, t) = (self.p[i], self.p[(i + 1) % n], dir(i));
+            let v = sub(q, a);
+            let (u, len) = (dot(v, t), sub(b, a).x.hypot(sub(b, a).y));
+            let ext = |end: bool| if s.cap == Cap::Square && !self.closed && end { hw } else { 0.0 };
+            if u >= -ext(i == 0) && u <= len + ext(i + 1 == segs) && cross(t, v).abs() <= hw {
+                return true;
+            }
+        }
+        if !self.closed && s.cap == Cap::Round && (disc(self.p[0]) || disc(self.p[n - 1])) {
+            return true;
+        }
+        let joints = if self.closed { 0..n } else { 1..n - 1 };
+        joints.into_iter().any(|i| {
+            let (c, ta, tb) = (self.p[i], dir((i + n - 1) % n), dir(i));
+            // Cuña exterior: detrás del final de `a` y delante del principio de `b`, hasta el bisel o el inglete.
+            let v = sub(q, c);
+            let k = cross(ta, tb);
+            let side = if k > 0.0 { -1.0 } else { 1.0 };
+            let (na, nb) = (pt(-ta.y * side, ta.x * side), pt(-tb.y * side, tb.x * side));
+            if dot(v, ta) < 0.0 || dot(v, tb) > 0.0 {
+                return false;
+            }
+            if self.soft[i] || s.join == Join::Round {
+                return disc(c);
+            }
+            let half = ((1.0 + dot(ta, tb)) * 0.5).sqrt(); // cos(giro/2) = sin(ángulo/2)
+            if s.join == Join::Miter && 1.0 / half <= s.miter {
+                return dot(v, na) <= hw && dot(v, nb) <= hw;
+            }
+            let m = unit(pt(na.x + nb.x, na.y + nb.y));
+            dot(v, m) <= hw * half
+        })
+    }
+
+    /// Trozos según el patrón de guiones, andando paso a paso.
+    fn dashed(&self, s: &StrokeStyle) -> Vec<Line> {
+        if s.dash.is_empty() {
+            return vec![self.clone()];
+        }
+        let (mut i, mut left) = (0, s.phase);
+        let n = s.dash.len();
+        while left >= s.dash[i % n] {
+            left -= s.dash[i % n];
+            i += 1;
+        }
+        left = s.dash[i % n] - left;
+        let mut pts = self.p.clone();
+        let mut soft = self.soft.clone();
+        if self.closed {
+            pts.push(pts[0]);
+            soft.push(soft[0]);
+        }
+        let mut out: Vec<Line> = Vec::new();
+        let begin = |p: Point| Line { p: vec![p], soft: vec![false], closed: false };
+        let mut cur = (i % 2 == 0).then(|| begin(pts[0]));
+        for w in 0..pts.len() - 1 {
+            let (mut a, b) = (pts[w], pts[w + 1]);
+            loop {
+                let d = sub(b, a);
+                let len = d.x.hypot(d.y);
+                if left > len {
+                    left -= len;
+                    if let Some(c) = &mut cur {
+                        c.p.push(b);
+                        c.soft.push(soft[w + 1]);
+                    }
+                    break;
+                }
+                a = pt(a.x + d.x * left / len, a.y + d.y * left / len);
+                if let Some(mut c) = cur.take() {
+                    c.p.push(a);
+                    c.soft.push(false);
+                    out.push(c);
+                } else {
+                    cur = Some(begin(a));
+                }
+                i += 1;
+                left = s.dash[i % n];
+            }
+        }
+        out.extend(cur.filter(|c| c.p.len() > 1));
+        if self.closed && out.len() == 1 && out[0].p.len() == pts.len() {
+            return vec![self.clone()];
+        }
+        out
+    }
+}
+
+fn dense(c: &Coverage) -> Vec<f32> {
+    let w = c.area.width();
+    let mut v = vec![0.0; w * c.area.height()];
+    for (y, row) in (c.area.y0..c.area.y1).zip(v.chunks_exact_mut(w)) {
+        c.dense_row(y, c.area.x0, row);
+    }
+    v
+}
+
+const AREA: IRect = IRect::new(0, 0, 32, 32);
+
+/// Error medio y máximo.
+fn compare(path: &Path, lines: &[Line], s: &StrokeStyle, m: &Matrix) -> (f64, f64) {
+    let c = stroke(path, s, m, AREA).unwrap();
+    assert!(c.is_valid());
+    let back = m.invert().unwrap();
+    let parts: Vec<Line> = lines.iter().flat_map(|l| l.dashed(s)).collect();
+    let (mut sum, mut max) = (0.0, 0.0f64);
+    for (i, v) in dense(&c).iter().enumerate() {
+        let (x, y) = ((i % 32) as f64, (i / 32) as f64);
+        let mut n = 0;
+        for k in 0..256 {
+            let q = back.apply(pt(x + ((k % 16) as f64 + 0.5) / 16.0, y + ((k / 16) as f64 + 0.5) / 16.0));
+            n += parts.iter().any(|l| l.covers(q, s)) as u32;
+        }
+        let d = (*v as f64 - n as f64 / 256.0).abs();
+        (sum, max) = (sum + d, max.max(d));
+    }
+    (sum / 1024.0, max)
+}
+
+fn style(r: &mut Rng) -> StrokeStyle {
+    StrokeStyle {
+        width: r.f(0.3, 6.0),
+        cap: [Cap::Butt, Cap::Round, Cap::Square][r.n(3)],
+        join: [Join::Miter, Join::Round, Join::Bevel][r.n(3)],
+        miter: [1.0, 2.0, 4.0, 10.0][r.n(4)],
+        ..Default::default()
+    }
+}
+
+fn matrix(r: &mut Rng) -> Matrix {
+    match r.n(3) {
+        0 => Matrix::IDENTITY,
+        1 => Matrix::new(2.2, 0.0, 0.0, -0.45, -18.0, 23.0),
+        _ => Matrix::new(0.9, r.f(-0.4, 0.4), 1.3, 0.7, -10.0, 4.0),
+    }
+}
+
+fn polyline(r: &mut Rng) -> (Path, Line) {
+    let n = 2 + r.n(5);
+    let p: Vec<Point> = (0..n).map(|_| pt(r.f(3.0, 29.0), r.f(3.0, 29.0))).collect();
+    let closed = n > 2 && r.n(2) == 0;
+    let mut path = Path::new();
+    path.move_to(p[0]);
+    p[1..].iter().for_each(|&q| path.line_to(q));
+    if closed {
+        path.close();
+    }
+    (path, Line { soft: vec![false; n], p, closed })
+}
+
+fn check(name: &str, runs: usize, mean: f64, most: f64, f: impl Fn(&mut Rng) -> (f64, f64) + Sync) {
+    let parts: Vec<(f64, f64)> = std::thread::scope(|s| {
+        let f = &f;
+        let t: Vec<_> = (0..8u64)
+            .map(|k| {
+                s.spawn(move || {
+                    let mut r = Rng(0x9E3779B97F4A7C15 ^ (k + 1));
+                    (0..runs / 8).map(|_| f(&mut r)).fold((0.0, 0.0f64), |a, b| (a.0 + b.0, a.1.max(b.1)))
+                })
+            })
+            .collect();
+        t.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let (sum, max) = parts.iter().fold((0.0, 0.0f64), |a, b| (a.0 + b.0, a.1.max(b.1)));
+    println!("{name:12} error medio {:.6} máximo {max:.4}", sum / runs as f64);
+    assert!(sum / (runs as f64) < mean && max < most, "{name}");
+}
+
+#[test]
+fn polylines() {
+    check("quebradas", 800, 0.001, 0.08, |r| {
+        let (p, l) = polyline(r);
+        compare(&p, &[l], &style(r), &matrix(r))
+    });
+}
+
+#[test]
+fn dashes() {
+    check("guiones", 800, 0.001, 0.15, |r| {
+        let (p, l) = polyline(r);
+        let mut s = style(r);
+        s.dash = (0..2 * (1 + r.n(2))).map(|_| r.f(0.5, 9.0)).collect();
+        s.phase = r.f(0.0, 12.0);
+        compare(&p, &[l], &s, &matrix(r))
+    });
+}
+
+#[test]
+fn curves() {
+    check("curvas", 96, 0.001, 0.15, |r| {
+        let (mut path, mut l) = (Path::new(), Line { p: vec![], soft: vec![], closed: false });
+        let mut q = || pt(r.f(4.0, 28.0), r.f(4.0, 28.0));
+        let mut a = q();
+        path.move_to(a);
+        (l.p, l.soft) = (vec![a], vec![false]);
+        for _ in 0..2 {
+            let (b, c, d) = (q(), q(), q());
+            path.curve_to(b, c, d);
+            for i in 1..=80 {
+                let (t, s) = (i as f64 / 80.0, 1.0 - i as f64 / 80.0);
+                let f = |a: f64, b: f64, c: f64, d: f64| {
+                    s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d
+                };
+                l.p.push(pt(f(a.x, b.x, c.x, d.x), f(a.y, b.y, c.y, d.y)));
+                l.soft.push(i < 80);
+            }
+            a = d;
+        }
+        let mut s = style(r);
+        if r.n(2) == 0 {
+            s.dash = [r.f(1.0, 6.0), r.f(1.0, 6.0)].into();
+        }
+        compare(&path, &[l], &s, &matrix(r))
+    });
+}
+
+fn total(c: &Coverage) -> f64 {
+    dense(c).iter().map(|v| *v as f64).sum()
+}
+
+fn line(a: Point, b: Point) -> Path {
+    let mut p = Path::new();
+    p.move_to(a);
+    p.line_to(b);
+    p
+}
+
+#[test]
+fn degenerate_and_thin() {
+    let id = Matrix::IDENTITY;
+    let area = |p: &Path, s: &StrokeStyle, m: &Matrix| total(&stroke(p, s, m, AREA).unwrap());
+    let disc = std::f64::consts::PI * 9.0;
+    // Longitud cero en sus tres formas: disco o nada.
+    let mut lone = Path::new();
+    lone.move_to(pt(16.0, 16.0));
+    let round = |cap| StrokeStyle { width: 6.0, cap, ..Default::default() };
+    assert_eq!(area(&lone, &round(Cap::Round), &id), 0.0);
+    let mut shut = lone.clone();
+    shut.close();
+    for p in [&shut, &line(pt(16.0, 16.0), pt(16.0, 16.0))] {
+        assert!((area(p, &round(Cap::Round), &id) - disc).abs() < 0.02);
+        assert!((area(p, &round(Cap::Round), &Matrix::new(0.5, 0.0, 0.0, 1.5, 8.0, -8.0)) - 0.75 * disc).abs() < 0.02);
+        assert_eq!(area(p, &round(Cap::Butt), &id) + area(p, &round(Cap::Square), &id), 0.0);
+    }
+    // Puntos: guiones de longitud cero.
+    let row = line(pt(4.0, 16.0), pt(28.0, 16.0));
+    let dots = |cap| StrokeStyle { width: 2.0, cap, dash: [0.0, 5.0].into(), ..Default::default() };
+    assert!((area(&row, &dots(Cap::Round), &id) - 5.0 * std::f64::consts::PI).abs() < 0.02);
+    assert!((area(&row, &dots(Cap::Square), &id) - 20.0).abs() < 1e-3);
+    assert_eq!(area(&row, &dots(Cap::Butt), &id), 0.0);
+    // Grosor 0: 1 px sea cual sea la escala, también con guiones. Y una línea fina vale su área.
+    let hair = StrokeStyle { width: 0.0, ..Default::default() };
+    assert!((area(&row, &hair, &id) - 24.0).abs() < 1e-3);
+    let far = line(pt(4000.0, 16.0), pt(28000.0, 16.0));
+    let small = Matrix::new(0.001, 0.0, 0.0, 1.0, 0.0, 0.0);
+    assert!((area(&far, &hair, &small) - 24.0).abs() < 1e-3);
+    assert!((area(&far, &StrokeStyle { dash: [2000.0, 4000.0].into(), ..hair }, &small) - 8.0).abs() < 1e-3);
+    assert!((area(&row, &StrokeStyle { width: 0.01, ..Default::default() }, &id) - 0.24).abs() < 1e-4);
+    // Pasar dos veces pinta una.
+    let mut twice = row.clone();
+    twice.line_to(pt(4.0, 16.0));
+    assert!((area(&twice, &StrokeStyle::default(), &id) - 24.0).abs() < 1e-3);
+}
+
+fn circle(r: f64) -> Path {
+    let (k, c) = (0.5522847498 * r, 16.0);
+    let q = |x: f64, y: f64| pt(c + x, c + y);
+    let mut p = Path::new();
+    p.move_to(q(r, 0.0));
+    p.curve_to(q(r, k), q(k, r), q(0.0, r));
+    p.curve_to(q(-k, r), q(-r, k), q(-r, 0.0));
+    p.curve_to(q(-r, -k), q(-k, -r), q(0.0, -r));
+    p.curve_to(q(k, -r), q(r, -k), q(r, 0.0));
+    p.close();
+    p
+}
+
+/// Más ancho que el radio de la curva: la pluma retrocede por dentro en todos los tramos y el trazo es un disco.
+#[test]
+fn tighter_than_the_pen() {
+    for (r, width) in [(2.0, 10.0), (0.3, 1.6), (4.0, 8.2)] {
+        for join in [Join::Miter, Join::Round] {
+            let s = StrokeStyle { width, join, ..Default::default() };
+            let got = total(&stroke(&circle(r), &s, &Matrix::IDENTITY, AREA).unwrap());
+            let out = r + 0.5 * width;
+            let want = std::f64::consts::PI * out * out;
+            // Las cuerdas del borde de fuera se quedan hasta 0,02 px dentro del círculo.
+            assert!(got < want && got > want * (1.0 - 0.03 / out), "{r} {width} {join:?}: {got} {want}");
+        }
+    }
+}
+
+#[test]
+fn closed_circle() {
+    let r = 11.0;
+    let p = circle(r);
+    let around = std::f64::consts::TAU * r;
+    for join in [Join::Miter, Join::Round, Join::Bevel] {
+        for width in [0.05, 1.0, 7.0] {
+            let s = StrokeStyle { width, join, ..Default::default() };
+            let got = total(&stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap());
+            let want = around * width;
+            assert!((got - want).abs() < 0.002 * want, "{join:?} {width}: {got} {want}");
+            let s = StrokeStyle { dash: [around / 8.0].into(), ..s };
+            let got = total(&stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap());
+            assert!((got - want / 2.0).abs() < 0.002 * want, "guiones {join:?} {width}: {got}");
+            let s = StrokeStyle { dash: [1e-7, 3e-7].into(), ..s };
+            let got = total(&stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap());
+            assert!((got - want / 4.0).abs() < 0.002 * want, "finos {join:?} {width}: {got}");
+        }
+    }
+}
+
+#[test]
+fn dashes_below_the_pixel() {
+    let id = Matrix::IDENTITY;
+    let row = line(pt(4.0, 16.0), pt(28.0, 16.0));
+    let s = |dash: &[f64], cap| StrokeStyle { width: 2.0, cap, dash: dash.into(), ..Default::default() };
+    // 10^13 guiones a lo largo de 24 px: la proporción, sin contarlos.
+    for (dash, want) in [(vec![1e-12, 3e-12], 0.25), (vec![1e-6, 2e-6, 3e-6, 4e-6], 0.4), (vec![1e-9], 0.5)] {
+        let c = stroke(&row, &s(&dash, Cap::Butt), &id, AREA).unwrap();
+        assert!((total(&c) - 48.0 * want).abs() < 0.01, "{dash:?} {}", total(&c));
+        assert!(dense(&c).iter().all(|v| *v == 0.0 || (*v as f64 - want).abs() < 1e-5));
+    }
+    // El remate tapa el hueco: línea maciza.
+    for cap in [Cap::Square, Cap::Round] {
+        let c = stroke(&row, &s(&[0.0007, 0.0007], cap), &id, AREA).unwrap();
+        assert!(dense(&c)[15 * 32 + 5..15 * 32 + 27].iter().all(|v| *v == 1.0));
+    }
+    // A los dos lados del umbral (1/16 px) sale lo mismo.
+    let sum = |p: f64| total(&stroke(&row, &s(&[0.3 * p, 0.7 * p], Cap::Butt), &id, AREA).unwrap());
+    assert!((sum(0.0626) - sum(0.0624)).abs() < 0.05, "{} {}", sum(0.0626), sum(0.0624));
+    // Una línea más corta que el periodo respeta la fase: entera dentro de un guion o de un hueco.
+    let bit = line(pt(10.0, 16.0), pt(10.02, 16.0));
+    let at = |phase| total(&stroke(&bit, &StrokeStyle { phase, ..s(&[0.025, 0.025], Cap::Butt) }, &id, AREA).unwrap());
+    assert!((at(0.0) - 0.04).abs() < 1e-5 && at(0.026) == 0.0);
+    // Un periodo subpíxel repetido millones de veces se integra incluso por encima de FINE.
+    let long = line(pt(0., 16.), pt(600_000., 16.));
+    let (_, faint, alpha) = gr_raster::stroke_parts(&long, &s(&[0.1, 0.1], Cap::Butt), &id, AREA).unwrap();
+    assert!(!faint.is_empty() && alpha == 0.5);
+    // Kilómetros de línea fuera de la página, con la fase en su sitio.
+    let long = line(pt(-6e6, 16.0), pt(6e6, 16.0));
+    let c = dense(&stroke(&long, &s(&[4.0, 4.0], Cap::Butt), &id, AREA).unwrap());
+    assert!((0..32).all(|x| c[15 * 32 + x] == if x % 8 < 4 { 1.0 } else { 0.0 }));
+}
+
+fn hostile(seed: u64) {
+    let odd = [0.0, 1.0, 20.0, 1e-300, 1e9, -1e12, 1e18, -1e300, f64::MAX, f64::INFINITY, f64::NAN, 5e-324];
+    let mut r = Rng(seed);
+    for _ in 0..200 {
+        let mut p = Path::new();
+        for _ in 0..1 + r.n(6) {
+            let mut q = || pt(odd[r.n(12)], odd[r.n(12)]);
+            let (a, b, c) = (q(), q(), q());
+            match r.n(5) {
+                0 => p.move_to(a),
+                1 | 2 => p.line_to(a),
+                3 => p.curve_to(a, b, c),
+                _ => p.close(),
+            }
+        }
+        let mut s = style(&mut r);
+        (s.width, s.miter, s.phase) = (odd[r.n(12)], odd[r.n(12)], odd[r.n(12)]);
+        s.dash = (0..r.n(4)).map(|_| odd[r.n(12)]).collect();
+        let m = [Matrix::IDENTITY, Matrix::new(odd[r.n(12)], odd[r.n(12)], 0.0, odd[r.n(12)], 0.0, 0.0)][r.n(2)];
+        // Vale un error limpio; no vale ni pánico ni colgarse.
+        if let Ok(c) = stroke(&p, &s, &m, AREA) {
+            assert!(c.is_valid());
+        }
+    }
+}
+
+#[test]
+fn hostile_input() {
+    std::thread::scope(|s| (77..85).for_each(|k| drop(s.spawn(move || hostile(k)))));
+    let s = StrokeStyle { dash: [1e-9].into(), ..Default::default() };
+    assert!(stroke_outline(&line(pt(0.0, 9.0), pt(30.0, 9.0)), &s, &Matrix::IDENTITY, AREA).is_err());
+}
+
+/// Con una pluma enorme cada curva gira a cuerdas de un mínimo fijo, y lo que ocupa se sabe antes de hacerlo.
+#[test]
+fn huge_pens_are_bounded() {
+    let mut p = Path::new();
+    p.move_to(pt(0.0, 0.0));
+    (0..8).for_each(|i| p.curve_to(pt(9.0 * i as f64, 9.0), pt(30.0, -9.0 * i as f64), pt(i as f64, i as f64)));
+    for (join, cap) in [(Join::Miter, Cap::Butt), (Join::Round, Cap::Round)] {
+        for width in [2e2, 3e3, 1e5, 1e7, 1e9] {
+            let s = StrokeStyle { width, join, cap, ..Default::default() };
+            let o = stroke_outline(&p, &s, &Matrix::IDENTITY, AREA).unwrap();
+            let (got, most) = (17 * o.len() as u64, wide_outline(&p, &s, &Matrix::IDENTITY));
+            assert!(got < most && most <= 8 * 1_000_000 + 9 * 200_000, "{width}: {got} {most}");
+        }
+    }
+    assert_eq!(wide_outline(&p, &StrokeStyle { width: 1e2, ..Default::default() }, &Matrix::IDENTITY), 0);
+}

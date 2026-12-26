@@ -1,0 +1,10 @@
+[package]
+name = "gr-crypt"
+description = "Cifrado estándar de PDF V1-V5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

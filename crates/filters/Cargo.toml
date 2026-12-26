@@ -1,0 +1,10 @@
+[package]
+name = "gr-filters"
+description = "Filtros de flujo: Flate en serie y en paralelo, predictores, LZW, ASCII85, ASCIIHex, RunLength"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gr-base = { workspace = true }

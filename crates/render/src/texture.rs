@@ -60,8 +60,10 @@ impl Texture {
         mem.take(8 * texels.max(texels / (fine * fine) as u64 * factor as u64))?;
         let all = IRect::new(0, 0, w as i32, h as i32);
         let few = shifts.len() <= FEW;
-        let ready: Vec<Prepared> = if few { shifts.iter().map(|m| tape.prepare(m, all)).collect() } else { Vec::new() };
-        let whole = whole.map(|t| (t, t.prepare(&Matrix::IDENTITY, all)));
+        let outlines = Arc::default();
+        let make = |m| tape.prepare_with(m, all, Arc::clone(&outlines), work);
+        let ready: Vec<Prepared> = if few { shifts.iter().map(make).collect::<Result<_>>()? } else { Vec::new() };
+        let whole = whole.map(|t| Ok::<_, Error>((t, t.prepare(&Matrix::IDENTITY, all, work)?))).transpose()?;
         let dust = tape.dust();
         let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64) } else { h };
         let mut top = gr_paint::blank::<[u16; 4]>(w * h)?;
@@ -75,7 +77,7 @@ impl Texture {
                 let pre = match ready.get(i) {
                     Some(p) => p,
                     None => {
-                        own = tape.prepare(m, all);
+                        own = tape.prepare(m, all, work)?;
                         &own
                     }
                 };
@@ -436,13 +438,14 @@ impl Strips {
         (w, h): (i32, i32),
         page: usize,
         shared: Arc<Shared>,
-    ) -> Strips {
+        budget: &Budget,
+    ) -> Result<Strips> {
         static ID: AtomicUsize = AtomicUsize::new(1);
         let all = IRect::new(0, 0, w, h);
-        let ready = [&tape, &whole].map(|t| t.prepare(&Matrix::IDENTITY, all));
+        let [first, second] = [&tape, &whole].map(|t| t.prepare(&Matrix::IDENTITY, all, budget));
         let id = ID.fetch_add(1, Ordering::Relaxed);
         let rows = band_rows(page, 1) as i32;
-        Strips { tape, whole, ready, at, size: (w, h), rows, id, work: texture_work(), shared }
+        Ok(Strips { tape, whole, ready: [first?, second?], at, size: (w, h), rows, id, work: texture_work(), shared })
     }
 
     fn draw(&self, area: IRect, strip: &mut Strip) -> Result<()> {
@@ -471,7 +474,8 @@ impl Paint for Strips {
         let to = (w as i64 - u).clamp(from as i64, out.len() as i64) as usize;
         out[..from].fill([0.0; 4]);
         out[to..].fill([0.0; 4]);
-        if !(0..h as i64).contains(&v) || from == to {
+        // Si una franja ha fallado, la página ya es un error: que las demás filas no vuelvan a intentarlo.
+        if !(0..h as i64).contains(&v) || from == to || self.shared.failed.get().is_some() {
             return out.fill([0.0; 4]);
         }
         let n = y.div_euclid(self.rows);
@@ -555,7 +559,8 @@ mod tests {
         let back = Matrix::new(1.0, 0.0, 0.0, 1.0, -at.0 as f64, -at.1 as f64);
         let whole = Placed::new(Arc::new(whole.unwrap()), &back, false, 1, false);
         let shared = Arc::new(Shared::default());
-        let strips = Strips::new((tape(false), tape(true)), at, (w as i32, h as i32), 2500, shared.clone());
+        let strips =
+            Strips::new((tape(false), tape(true)), at, (w as i32, h as i32), 2500, shared.clone(), &work).unwrap();
         for i in 0..400 {
             let (x, y, n) = (i * 37 % 760 - 20, i * 53 % 180 - 12, 1 + i as usize * 29 % 700);
             let (mut a, mut b) = (vec![[9.0; 4]; n], vec![[9.0; 4]; n]);
@@ -564,6 +569,11 @@ mod tests {
             assert!(a == b, "{x} {y} {n}");
         }
         assert!(shared.failed.get().is_none());
+        // Con una franja rota la página es un error: las demás ni se intentan.
+        _ = shared.failed.set(Error::Limit("franja"));
+        let mut row = [[9.0; 4]; 50];
+        strips.row(100, 50, &mut row);
+        assert!(row == [[0.0; 4]; 50]);
     }
 
     #[test]

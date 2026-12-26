@@ -464,7 +464,7 @@ impl Interp<'_> {
         let paint: Arc<dyn Paint> = if let Some(page) = page {
             self.fx.strips += 1;
             let (at, size) = ((seen.x0, seen.y0), (w as i32, h as i32));
-            Arc::new(Strips::new((tape, plain), at, size, page.x1 as usize, self.fx.shared.clone()))
+            Arc::new(Strips::new((tape, plain), at, size, page.x1 as usize, self.fx.shared.clone(), self.budget)?)
         } else {
             let mem = &self.fx.shared.mem;
             let texture = match Texture::draw(&tape, (w, h), &[Matrix::IDENTITY], 1, Some(&plain), mem, self.budget) {

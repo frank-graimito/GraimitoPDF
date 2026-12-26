@@ -13,7 +13,8 @@ use gr_base::{
 use gr_comp::{Layer, Mode};
 use gr_raster::{Step, StrokeStyle};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 #[path = "samples.rs"]
@@ -191,6 +192,8 @@ pub(crate) enum How {
     /// Figura pequeña y sencilla (una letra) ya aplanada, y dónde va: su contorno no se transforma ni se guarda, y las
     /// que se repiten comparten aristas.
     Flat(Arc<gr_raster::Flat>, f64, f64),
+    /// No cabía con las demás ([`MAX_OUTLINES`]): cada banda que la toca la rehace. Los operadores de su contorno.
+    Later(usize),
 }
 
 impl How {
@@ -198,6 +201,23 @@ impl How {
         gr_raster::Split::new(path).map_or(How::Fill, How::Split)
     }
 }
+
+/// Lo que pueden ocupar a la vez los contornos de una cinta y los de sus máscaras: los comparten muchas órdenes (una letra),
+/// o salen de unas pocas curvas. Los que no quepan se rehacen al dibujarlos; los enormes, ni eso: rehacerlos ocho hilos
+/// a la vez ocuparía otro tanto.
+const MAX_OUTLINES: u64 = 512 << 20;
+/// Lo que ocupa además cada orden lista, y lo que pueden ocupar entre todas sin contarlas: una época no llega; una máscara sí.
+const READY: (u64, u64) = (320, 256 << 20);
+/// Operadores de un contorno que se guarda siempre, porque no ocupa más que su orden, y de uno enorme; y bytes de cada uno.
+const SHORT: usize = 16;
+const HUGE: usize = 1 << 20;
+const VERB: usize = 17;
+
+/// Trabajo de preparar una orden (se paga en serie y otra vez en el reparto), de colocar cada operador de su trazado y de hacer
+/// cada uno del contorno de un trazo.
+const PREPARE: u64 = 96;
+const MOVE: u64 = 8;
+const OUTLINE: u64 = 32;
 
 /// La cinta lista para dibujarse con una matriz: se calcula una vez y la comparten todas las bandas.
 pub(crate) struct Prepared {
@@ -213,8 +233,12 @@ pub(crate) struct Prepared {
     masks: HashMap<usize, Prepared>,
     /// Órdenes de fuera de los grupos que tapan un rectángulo grande si su pintura es opaca, y cuál.
     hiders: Vec<(u32, IRect)>,
-    /// La matriz con la que se preparó.
+    /// La matriz con la que se preparó, y la superficie.
     pub(crate) m: Matrix,
+    page: IRect,
+    /// Lo que ocupan todos los contornos que se han hecho para ella y para lo que se dibuja con ella, los enormes y las
+    /// órdenes.
+    outlines: Arc<[AtomicU64; 3]>,
     /// Las órdenes que tocan cada banda, y las filas de una; vacío si no se ha repartido.
     bands: (i32, Vec<Vec<u32>>),
 }
@@ -339,6 +363,12 @@ pub(crate) fn band_rows(w: usize, k: usize) -> usize {
 }
 
 impl Prepared {
+    /// Trabajo de rehacer un contorno de `n` operadores. Qué órdenes lo guardan depende de los hilos: si alguna no, lo
+    /// pagan todas.
+    fn again(&self, n: usize) -> u64 {
+        if n > SHORT && self.outlines[0].load(Relaxed) > MAX_OUTLINES { OUTLINE * n as u64 } else { 0 }
+    }
+
     /// Apunta qué órdenes toca cada banda de `step` filas, para que ninguna las recorra todas. Con figuras que tocan
     /// demasiadas no se hace: las listas ocuparían más que la cinta.
     fn index(&mut self, step: i32, height: i32) {
@@ -471,11 +501,13 @@ impl Canvas {
         let k = self.k;
         let page = IRect::new(0, 0, (self.size.0 * k) as i32, (self.size.1 * k) as i32);
         let m = Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0);
-        let mut pre = tape.prepare(&m, page);
+        let mut pre = tape.prepare(&m, page, budget)?;
         // Los grupos abiertos en otra época pueden cerrarse en esta, y su máscara no está en la cinta.
         if let Some(band) = self.bands.first() {
             for sm in lock(band).open.iter().filter_map(|g| g.blend.smask.as_ref()) {
-                pre.masks.entry(Arc::as_ptr(sm) as usize).or_insert_with(|| sm.tape.prepare(&m, page));
+                if let Entry::Vacant(e) = pre.masks.entry(Arc::as_ptr(sm) as usize) {
+                    e.insert(sm.tape.prepare_with(&m, page, pre.outlines.clone(), budget)?);
+                }
             }
         }
         // Lo que quede abierto en cada banda hasta la época siguiente.
@@ -620,7 +652,7 @@ impl Tape {
     /// Como [`Tape::replay`], en la memoria de `out`, que llega vacío.
     pub(crate) fn replay_on(&self, mut out: Vec<u8>, w: usize, h: usize, k: usize, budget: &Budget) -> Result<Vec<u8>> {
         let page = IRect::new(0, 0, (w * k) as i32, (h * k) as i32);
-        let mut pre = self.prepare(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0), page);
+        let mut pre = self.prepare(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0), page, budget)?;
         let back = shrink(k);
         let rows = band_rows(w, k);
         pre.distribute((rows * k) as i32, page.y1);
@@ -671,61 +703,123 @@ impl Tape {
         self.shared.as_ref().and_then(|s| s.failed.get()).map_or(Ok(()), |e| Err(e.clone()))
     }
 
-    /// Contornos de figuras y recortes con `m` detrás de la matriz de cada orden, recortados a `page`.
-    pub(crate) fn prepare(&self, m: &Matrix, page: IRect) -> Prepared {
-        let flats = self.flats(m);
-        let ready = |path: &Path, shape: &Shape, ctm: &Matrix, flat: Option<&Arc<gr_raster::Flat>>| -> Ready {
-            let m = ctm.then(m);
-            if let Some(flat) = flat.filter(|_| m.e.is_finite() && m.f.is_finite()) {
-                let bounds = flat.bounds(m.e, m.f).pixels(page);
-                let rule = if let Shape::Fill(rule) = shape { *rule } else { FillRule::NonZero };
-                return Ok((Path::new(), rule, bounds, How::Flat(flat.clone(), m.e, m.f)));
+    /// El contorno de una figura con `m` detrás de su matriz, recortado a `page`, y cómo se rasteriza.
+    fn ready(&self, path: &Path, shape: &Shape, ctm: &Matrix, m: &Matrix, page: IRect) -> Ready {
+        let m = ctm.then(m);
+        let (path, rule, how) = match shape {
+            Shape::Fill(rule) => {
+                let path = path.transform(&m);
+                let how = How::fill(&path);
+                (path, *rule, how)
             }
-            let (path, rule, how) = match shape {
-                Shape::Fill(rule) => {
-                    let path = path.transform(&m);
-                    let how = How::fill(&path);
-                    (path, *rule, how)
+            Shape::Specks(s) => {
+                // Lo ya hecho se hizo con esta matriz: los lotes solo existen a escala 1.
+                let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.dabs(&m, page)));
+                return Ok((Path::new(), FillRule::NonZero, dabs.bounds, How::Dabs(dabs)));
+            }
+            Shape::Stroke(style) => {
+                // Grosor 0: un píxel de la imagen final, no una muestra de la rejilla k.
+                let scale = ctm.det().abs().sqrt();
+                let mut style = style.clone();
+                if style.width <= 0.0 && scale.is_finite() && scale > 0.0 {
+                    style.width = self.pixel.unwrap_or(1.0) / scale;
                 }
-                Shape::Specks(s) => {
-                    // Lo ya hecho se hizo con esta matriz: los lotes solo existen a escala 1.
-                    let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.dabs(&m, page)));
-                    return Ok((Path::new(), FillRule::NonZero, dabs.bounds, How::Dabs(dabs)));
+                let mut b = path.bounds().transform(&m);
+                (b.x0, b.y0, b.x1, b.y1) = (b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
+                let bounds = b.pixels(page);
+                if let Some(ink) = gr_raster::Ink::new(path, &style, &m, bounds)? {
+                    return Ok((Path::new(), FillRule::NonZero, bounds, How::Ink(ink)));
                 }
-                Shape::Stroke(style) => {
-                    // Grosor 0: un píxel de la imagen final, no una muestra de la rejilla k.
-                    let scale = ctm.det().abs().sqrt();
-                    let mut style = style.clone();
-                    if style.width <= 0.0 && scale.is_finite() && scale > 0.0 {
-                        style.width = self.pixel.unwrap_or(1.0) / scale;
-                    }
-                    let mut b = path.bounds().transform(&m);
-                    (b.x0, b.y0, b.x1, b.y1) = (b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
-                    let bounds = b.pixels(page);
-                    if let Some(ink) = gr_raster::Ink::new(path, &style, &m, bounds)? {
-                        return Ok((Path::new(), FillRule::NonZero, bounds, How::Ink(ink)));
-                    }
-                    let dash = std::mem::take(&mut style.dash);
-                    let outline = gr_raster::stroke_outline(path, &style, &m, page)?;
-                    style.dash = dash;
-                    let how = match style.dash.is_empty() {
-                        true => How::fill(&outline),
-                        false => How::Dashed(Box::new((style, m, Mutex::new(())))),
-                    };
-                    (outline, FillRule::NonZero, how)
-                }
-            };
-            let bounds = path.bounds().pixels(page);
-            Ok((path, rule, bounds, how))
+                let dash = std::mem::take(&mut style.dash);
+                let outline = gr_raster::stroke_outline(path, &style, &m, page)?;
+                style.dash = dash;
+                let how = match style.dash.is_empty() {
+                    true => How::fill(&outline),
+                    false => How::Dashed(Box::new((style, m, Mutex::new(())))),
+                };
+                (outline, FillRule::NonZero, how)
+            }
         };
+        let bounds = path.bounds().pixels(page);
+        Ok((path, rule, bounds, how))
+    }
+
+    /// Contornos de figuras y recortes con `m` detrás de la matriz de cada orden, recortados a `page`.
+    pub(crate) fn prepare(&self, m: &Matrix, page: IRect, budget: &Budget) -> Result<Prepared> {
+        self.prepare_with(m, page, Arc::default(), budget)
+    }
+
+    /// Como [`Tape::prepare`], para lo que se dibuja a la vez que otra cinta: `outlines` son sus contornos.
+    pub(crate) fn prepare_with(
+        &self,
+        m: &Matrix,
+        page: IRect,
+        outlines: Arc<[AtomicU64; 3]>,
+        budget: &Budget,
+    ) -> Result<Prepared> {
+        // Tienen que caber con lo demás hasta que se acabe de dibujar.
+        let bytes = READY.0 * self.orders.len() as u64;
+        let over = (outlines[2].fetch_add(bytes, Relaxed) + bytes).saturating_sub(READY.1);
+        budget.take(over)?;
+        budget.give(over);
+        let clips: Vec<Ready> = pool::map(self.clips.len(), |i| {
+            let c = &self.clips[i];
+            self.ready(&c.path, &Shape::Fill(c.rule), &c.ctm, m, page)
+        });
+        // Nada se pinta fuera de su recorte: la caja de cada orden se queda en la de su cadena de recortes
+        // (un padre va siempre antes que sus hijos). Así un sello pequeño solo cuenta en sus bandas, por
+        // grande que sea lo que dibuja, y la capa de un grupo recortado es del tamaño de su recorte.
+        let mut boxes: Vec<IRect> = Vec::with_capacity(clips.len());
+        for (i, c) in self.clips.iter().enumerate() {
+            let own = clips[i].as_ref().map_or(page, |r| r.2);
+            let up = c.parent.and_then(|p| boxes.get(p as usize)).map_or(page, |b| *b);
+            boxes.push(own.intersect(up));
+        }
+        let (flats, work) = self.flats(m);
         let flat = |i: usize| flats.get(i).and_then(|f| f.as_ref());
         let order = |i: usize| {
             let o = &self.orders[i];
-            ready(&o.path, &o.shape, &o.ctm, flat(i))
+            let at = o.ctm.then(m);
+            if let Some(flat) = flat(i).filter(|_| at.e.is_finite() && at.f.is_finite()) {
+                let bounds = flat.bounds(at.e, at.f).pixels(page);
+                let rule = if let Shape::Fill(rule) = &o.shape { *rule } else { FillRule::NonZero };
+                return Ok((Path::new(), rule, bounds, How::Flat(flat.clone(), at.e, at.f)));
+            }
+            // Lo que su recorte no deja ver no necesita contorno.
+            if !matches!(o.shape, Shape::Specks(_))
+                && o.clip.and_then(|c| boxes.get(c as usize)).is_some_and(|b| b.is_empty())
+            {
+                return Ok((Path::new(), FillRule::NonZero, NOWHERE, How::Fill));
+            }
+            let mut made = self.ready(&o.path, &o.shape, &o.ctm, m, page)?;
+            let n = made.0.len();
+            if n > SHORT {
+                let bytes = (n * VERB) as u64;
+                let all = outlines[(n > HUGE) as usize].fetch_add(bytes, Relaxed) + bytes;
+                if all > MAX_OUTLINES {
+                    if n > HUGE {
+                        return Err(Error::Limit("memoria de la página"));
+                    }
+                    (made.0, made.3) = (Path::new(), How::Later(n));
+                }
+            }
+            Ok(made)
         };
         // Colocar una letra ya aplanada cuesta menos que repartirla.
         let rest: Vec<usize> = (0..self.orders.len()).filter(|&i| flat(i).is_none()).collect();
-        let mut made = pool::map(rest.len(), |j| order(rest[j])).into_iter();
+        budget.work(PREPARE * self.orders.len() as u64 + work).inspect_err(|_| budget.close())?;
+        let step = rest.len().div_ceil(512).max(1);
+        let made = budget.spread(rest.len().div_ceil(step), |j, budget| {
+            let one = |&i: &usize| {
+                let r = order(i);
+                let made = r.as_ref().map_or(0, |r| if let How::Later(n) = r.3 { n } else { r.0.len() });
+                let each = if let Shape::Stroke(_) = self.orders[i].shape { OUTLINE } else { MOVE };
+                budget.work(PREPARE + each * self.orders[i].path.len().max(made) as u64)?;
+                Ok(r)
+            };
+            rest[j * step..].iter().take(step).map(one).collect::<Result<Vec<Ready>>>()
+        })?;
+        let mut made = made.into_iter().flatten();
         let mut shapes: Vec<Ready> = (0..self.orders.len())
             .map(|i| if flat(i).is_some() { order(i) } else { made.next().unwrap_or(Err(Error::Limit("figura"))) })
             .collect();
@@ -738,19 +832,6 @@ impl Tape {
                 let m = o.ctm.then(m);
                 pool::run(tasks, |i| ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks));
             }
-        }
-        let clips: Vec<Ready> = pool::map(self.clips.len(), |i| {
-            let c = &self.clips[i];
-            ready(&c.path, &Shape::Fill(c.rule), &c.ctm, None)
-        });
-        // Nada se pinta fuera de su recorte: la caja de cada orden se queda en la de su cadena de recortes
-        // (un padre va siempre antes que sus hijos). Así un sello pequeño solo cuenta en sus bandas, por
-        // grande que sea lo que dibuja, y la capa de un grupo recortado es del tamaño de su recorte.
-        let mut boxes: Vec<IRect> = Vec::with_capacity(clips.len());
-        for (i, c) in self.clips.iter().enumerate() {
-            let own = clips[i].as_ref().map_or(page, |r| r.2);
-            let up = c.parent.and_then(|p| boxes.get(p as usize)).map_or(page, |b| *b);
-            boxes.push(own.intersect(up));
         }
         crate::onion::covers(self, &mut shapes, &boxes, m);
         for (shape, order) in shapes.iter_mut().zip(&self.orders) {
@@ -792,7 +873,9 @@ impl Tape {
         // Las máscaras de dentro de otras las acota y las cobra quien las crea (mask.rs).
         let mut masks = HashMap::new();
         for sm in self.blends().filter_map(|b| b.smask.as_ref()) {
-            masks.entry(Arc::as_ptr(sm) as usize).or_insert_with(|| sm.tape.prepare(m, page));
+            if let Entry::Vacant(e) = masks.entry(Arc::as_ptr(sm) as usize) {
+                e.insert(sm.tape.prepare_with(m, page, outlines.clone(), budget)?);
+            }
         }
         let opaque = shapes.iter().map(|_| OnceLock::new()).collect();
         let mut pre = Prepared {
@@ -804,10 +887,12 @@ impl Tape {
             masks,
             hiders: Vec::new(),
             m: *m,
+            page,
+            outlines,
             bands: (0, Vec::new()),
         };
         pre.hiders = self.hiders(&pre);
-        pre
+        Ok(pre)
     }
 
     /// Ver [`Prepared::hiders`]. Las últimas, que son las que más pueden tapar.
@@ -864,8 +949,8 @@ impl Tape {
     }
 
     /// Por orden, el contorno ya aplanado de las figuras pequeñas (`How::Flat`). Las que comparten trazado y parte
-    /// lineal, como la misma letra de un texto, comparten también el resultado.
-    fn flats(&self, m: &Matrix) -> Vec<Option<Arc<gr_raster::Flat>>> {
+    /// lineal, como la misma letra de un texto, comparten también el resultado. Y el trabajo de aplanarlas todas.
+    fn flats(&self, m: &Matrix) -> (Vec<Option<Arc<gr_raster::Flat>>>, u64) {
         let mut index: HashMap<crate::repeat::FlatKey, usize> = HashMap::new();
         // De cada figura distinta, la primera orden que la usa; y de cada orden, su figura.
         let (mut first, mut which): (Vec<(crate::repeat::FlatKey, _, _, _)>, _) = (Vec::new(), Vec::new());
@@ -897,8 +982,9 @@ impl Tape {
             which.resize(i, usize::MAX);
             which.push(at);
         }
-        let made = crate::repeat::flats(&first, &self.single);
-        which.iter().map(|&at| made.get(at).cloned().flatten()).collect()
+        let (made, cost) = crate::repeat::flats(&first, &self.single);
+        let work = PREPARE * first.len() as u64 + cost;
+        (which.iter().map(|&at| made.get(at).cloned().flatten()).collect(), work)
     }
 
     /// Estados de fusión de las órdenes y de los grupos.
@@ -1059,7 +1145,16 @@ impl Tape {
                 None => px.saturating_mul(PIXEL + order.paint.cost()),
             };
             let px = if separable(b.mode) { px } else { 4 * px };
-            budget.work(ORDER + EDGE * (path.len().max(order.path.len()) + dash) as u64 + px)?;
+            let n = if let How::Later(n) = how { *n } else { path.len() };
+            budget.work(ORDER + EDGE * (n.max(order.path.len()) + dash) as u64 + pre.again(n) + px)?;
+            let made;
+            let (path, how) = match how {
+                How::Later(_) => {
+                    made = self.ready(&order.path, &order.shape, &order.ctm, &pre.m, pre.page)?;
+                    (&made.0, &made.3)
+                }
+                _ => (path, how),
+            };
             if last
                 && let (How::Flat(f, dx, dy), Some(out), Some(color)) = (how, out.as_deref_mut(), order.paint.solid())
                 && let Some(mut direct) = gr_comp::Direct::new(&mut layers[top], out, part, color, b.alpha)?
@@ -1095,6 +1190,7 @@ impl Tape {
                     _ => gr_raster::fill(path, *rule, part)?,
                 })
             };
+            budget.work(gr_raster::spent() + SPAN * cov.spans.len() as u64)?;
             if last
                 && let (Some(out), Some(color)) = (out.as_deref_mut(), order.paint.solid())
                 && gr_comp::paint_last(&mut layers[top], out, cov, color, b.alpha)?
@@ -1104,7 +1200,6 @@ impl Tape {
                 }
                 continue;
             }
-            budget.work(gr_raster::spent() + SPAN * cov.spans.len() as u64)?;
             // Un color plano cuesta menos que mirar si se ve.
             let seen = match order.paint.solid() {
                 None if open.is_empty() => self.visible(pre, i, cov),
@@ -1310,7 +1405,9 @@ mod tests {
             || Mark::Begin(Group { isolated: true, knockout: false, cmyk: false, blind: true, blend: blend.clone() });
         let hiders = |marks: Vec<(u32, Mark)>| {
             let tape = Tape { orders: vec![order.clone(); 3], marks, ..Tape::default() };
-            tape.prepare(&Matrix::IDENTITY, IRect::new(0, 0, 200, 200)).hiders.iter().map(|h| h.0).collect::<Vec<_>>()
+            let budget = Budget::new(1 << 30, 1 << 30);
+            let pre = tape.prepare(&Matrix::IDENTITY, IRect::new(0, 0, 200, 200), &budget).unwrap();
+            pre.hiders.iter().map(|h| h.0).collect::<Vec<_>>()
         };
         assert_eq!(hiders(vec![]), [2, 1, 0]);
         assert_eq!(hiders(vec![(1, group())]), [0]);
@@ -1377,7 +1474,8 @@ mod tests {
         let got = tape.replay(w, h, 1, &budget).unwrap();
         // Lo mismo, todo por la capa.
         let page = IRect::new(0, 0, w as i32, h as i32);
-        let pre = tape.prepare(&Matrix::IDENTITY, page);
+        let budget = Budget::new(1 << 30, 1 << 30);
+        let pre = tape.prepare(&Matrix::IDENTITY, page, &budget).unwrap();
         assert!(tape.lone(&pre, page).iter().any(|&w| w != 0));
         assert!(pre.shapes.iter().filter(|s| matches!(s, Ok((.., How::Flat(..))))).count() > 10);
         let mut want = Vec::new();
@@ -1394,12 +1492,60 @@ mod tests {
         assert!(got.iter().any(|&v| v != 255));
     }
 
+    /// Los contornos que no caben se rehacen en cada banda y dibujan lo mismo; los enormes son un error. Y preparar se cobra.
+    #[test]
+    fn outlines_that_do_not_fit_are_redone() {
+        let mut tape = Tape::default();
+        let zigzag = |n: usize, y: f64| {
+            let mut path = Path::new();
+            path.move_to(Point { x: 5.0, y });
+            (0..n).for_each(|i| path.line_to(Point { x: (i * 37 % 190) as f64 + 0.3, y: y + (i * 23 % 60) as f64 }));
+            Arc::new(path)
+        };
+        let stroke = |dash: &[f64]| Shape::Stroke(StrokeStyle { width: 2.5, dash: dash.into(), ..Default::default() });
+        for (i, shape) in [Shape::Fill(FillRule::EvenOdd), stroke(&[]), stroke(&[4.0, 3.0])].into_iter().enumerate() {
+            tape.orders.push(Order {
+                path: zigzag(600, 20.0 + 50.0 * i as f64),
+                shape,
+                ctm: Matrix::IDENTITY,
+                paint: Arc::new(gr_base::Solid([0.2, 0.1 * i as f32, 0.5, 1.0])),
+                blend: Blend::NORMAL,
+                clip: None,
+            });
+        }
+        let page = IRect::new(0, 0, 200, 200);
+        let draw = |full: u64| {
+            let (budget, outlines) = (Budget::new(1 << 30, 1 << 30), Arc::new([full, 0, 0].map(AtomicU64::new)));
+            let pre = tape.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).unwrap();
+            let paid = budget.used().1;
+            let redone = pre.shapes.iter().filter(|s| matches!(s, Ok((.., How::Later(_))))).count();
+            let mut layers = vec![Layer::new(page).unwrap()];
+            layers[0].track(false).unwrap();
+            let masks = tape.draw_whole(&pre, page, &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
+            samples::refine(&tape, &pre, &mut layers, &masks).unwrap();
+            (redone, paid, gr_comp::resolve(&layers[0], 1).unwrap())
+        };
+        let (kept, redone) = (draw(0), draw(MAX_OUTLINES));
+        assert_eq!((kept.0, redone.0), (0, 3));
+        assert!(kept.1 > 600 * (MOVE + 2 * OUTLINE) / 4 && kept.2 == redone.2);
+        assert!(kept.2.iter().any(|&v| v != 255));
+        tape.orders.truncate(1);
+        tape.orders[0].path = zigzag(HUGE, 20.0);
+        let (budget, outlines) = (Budget::new(1 << 30, 1 << 30), Arc::new([0, MAX_OUTLINES, 0].map(AtomicU64::new)));
+        let pre = tape.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).unwrap();
+        assert!(pre.shapes[0].is_err());
+        // Tampoco las órdenes, si con las de otras cintas no caben.
+        let outlines = Arc::new([0, 0, 5 << 28].map(AtomicU64::new));
+        assert!(tape.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).is_err());
+    }
+
     #[test]
     fn distributed_fills_keep_band_cuts() {
         let mut path = Path::new();
         path.rect(1.7, 61.2, 6.1, 9.5);
         path.rect(2.4, 63.1, 2.3, 5.2);
-        let mut pre = Tape::default().prepare(&Matrix::IDENTITY, IRect::new(0, 0, 8, 128));
+        let budget = Budget::new(1 << 30, 1 << 30);
+        let mut pre = Tape::default().prepare(&Matrix::IDENTITY, IRect::new(0, 0, 8, 128), &budget).unwrap();
         let b = IRect::new(1, 61, 8, 71);
         pre.shapes = (0..1024).map(|_| Ok((path.clone(), FillRule::EvenOdd, b, How::Fill))).collect();
         pre.distribute(64, 128);

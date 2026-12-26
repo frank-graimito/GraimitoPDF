@@ -259,7 +259,8 @@ type Made = Option<Arc<Flat>>;
 
 #[derive(Default)]
 struct Flats {
-    known: HashMap<FlatKey, (Weak<Path>, Made)>,
+    /// Con lo que costó hacerla.
+    known: HashMap<FlatKey, (Weak<Path>, (Made, u64))>,
     size: usize,
 }
 
@@ -268,9 +269,10 @@ static FLATS: LazyLock<Mutex<Flats>> = LazyLock::new(Mutex::default);
 /// Una figura que aplanar: su clave, su trazado, relleno o trazo, con la matriz, y cuántas órdenes de la cinta la usan.
 pub(crate) type Wanted<'a> = (FlatKey, &'a Order, gr_base::Matrix, usize);
 
-/// Las figuras de `wanted`, aplanadas. Las que además tiene alguien fuera de la cinta (la letra de una fuente, la
-/// figura de un formulario guardado) se recuerdan para las páginas que vengan; las demás no volverán.
-pub(crate) fn flats(wanted: &[Wanted], single: &HashSet<usize>) -> Vec<Made> {
+/// Las figuras de `wanted`, aplanadas, y el trabajo que cuesta, estén ya hechas o no. Las que además tiene alguien fuera de
+/// la cinta (la letra de una fuente, la figura de un formulario guardado) se recuerdan para las páginas que vengan; las
+/// demás no volverán.
+pub(crate) fn flats(wanted: &[Wanted], single: &HashSet<usize>) -> (Vec<Made>, u64) {
     // Una figura alta que sale una vez se reparte mejor si cada banda rellena lo suyo. No se mira si está guardada: la
     // cuenta de `fill` puede diferir en el último bit, y el dibujo no puede depender de las páginas anteriores.
     let stroke = |w: &Wanted| matches!(w.1.shape, Shape::Stroke(_));
@@ -279,27 +281,28 @@ pub(crate) fn flats(wanted: &[Wanted], single: &HashSet<usize>) -> Vec<Made> {
         b.y1 - b.y0 > TALL && (w.3 == 1 || single.contains(&w.0.0))
     };
     let shared = |w: &Wanted| Arc::strong_count(&w.1.path) > w.3 && !stroke(w);
-    let mut made: Vec<Option<Made>> = {
+    let mut made: Vec<Option<(Made, u64)>> = {
         let cache = lock(&FLATS);
         let known = |w: &Wanted| shared(w).then(|| cache.known.get(&w.0).map(|k| k.1.clone())).flatten();
-        wanted.iter().map(|w| if alone(w) { Some(None) } else { known(w) }).collect()
+        wanted.iter().map(|w| if alone(w) { Some((None, 0)) } else { known(w) }).collect()
     };
     let missing: Vec<usize> = (0..wanted.len()).filter(|&i| made[i].is_none()).collect();
     let new = pool::map(missing.len(), |j| {
         let (_, o, m, _) = &wanted[missing[j]];
+        gr_raster::spent(); // lo de otros no es de esta
         let flat = match &o.shape {
             Shape::Fill(rule) => Flat::new(&o.path, m, *rule),
             Shape::Stroke(style) => Flat::stroke(&o.path, style, m),
             Shape::Specks(_) => Ok(None),
         };
         // Sin memoria para guardarla se rellena como cualquier otra.
-        flat.ok().flatten().map(Arc::new)
+        (flat.ok().flatten().map(Arc::new), gr_raster::spent())
     });
     let mut cache = lock(&FLATS);
     for (i, flat) in missing.into_iter().zip(new) {
         let w = &wanted[i];
         if shared(w) {
-            let size = flat.as_ref().map_or(0, |f| f.size()) + 128;
+            let size = flat.0.as_ref().map_or(0, |f| f.size()) + 128;
             if cache.size + size > MAX_FLATS.0 || cache.known.len() >= MAX_FLATS.1 {
                 *cache = Flats::default();
             }
@@ -308,7 +311,8 @@ pub(crate) fn flats(wanted: &[Wanted], single: &HashSet<usize>) -> Vec<Made> {
         }
         made[i] = Some(flat);
     }
-    made.into_iter().map(Option::flatten).collect()
+    let work = made.iter().flatten().map(|m| m.1).sum::<u64>() / 4; // entre los hilos
+    (made.into_iter().map(|m| m.and_then(|m| m.0)).collect(), work)
 }
 
 #[cfg(test)]

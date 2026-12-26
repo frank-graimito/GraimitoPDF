@@ -314,14 +314,14 @@ impl Onion {
 /// Marca los rellenos opacos que tapan enteros su recorte. `boxes` son las cajas de los recortes.
 pub(crate) fn covers(tape: &Tape, shapes: &mut [crate::tape::Ready], boxes: &[IRect], m: &gr_base::Matrix) {
     for (o, r) in tape.orders.iter().zip(shapes) {
-        if let (Some(c), Ok((path, rule, bounds, how @ (How::Fill | How::Split(_) | How::Flat(..))))) = (o.clip, r)
+        if let (Some(c), Ok((path, rule, bounds, how @ (How::Fill | How::Split(_) | How::Flat(..) | How::Later(_))))) = (o.clip, r)
             && matches!(o.shape, crate::tape::Shape::Fill(_))
             && o.blend.plain()
             && let Some(color) = o.paint.solid().filter(|c| c[3] >= 1.0)
             && let b = boxes[c as usize]
             // De una figura aplanada no se guarda el contorno: solo se calcula si su caja da para tapar el recorte.
             && match how {
-                How::Flat(..) => {
+                How::Flat(..) | How::Later(_) => {
                     bounds.intersect(b) == b && contains(&o.path.transform(&o.ctm.then(m)), *rule, b)
                 }
                 _ => contains(path, *rule, b),

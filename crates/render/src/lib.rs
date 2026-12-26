@@ -339,7 +339,8 @@ mod tests {
             let budget = Budget::new(MAX_MEM, MAX_WORK);
             let tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
             let area = gr_base::IRect::new(0, 0, 100, 100);
-            let (pre, mut layers) = (tape.prepare(&Matrix::IDENTITY, area), vec![gr_comp::Layer::new(area).unwrap()]);
+            let pre = tape.prepare(&Matrix::IDENTITY, area, &budget).unwrap();
+            let mut layers = vec![gr_comp::Layer::new(area).unwrap()];
             // Sitio para diez capas.
             let budget = Budget::new(10 * 16 * 100 * 100, MAX_WORK);
             tape.draw_whole(&pre, area, &Matrix::IDENTITY, &mut layers, 0, &budget).map(|_| budget.used().0)

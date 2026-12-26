@@ -280,15 +280,20 @@ impl Pass<'_> {
             // Dónde cubre la figura los píxeles que cubre a medias. Los guiones integrados cubren su contorno
             // con la parte pintada de su periodo.
             let (path, rule, _, how) = pre.shapes[i].as_ref().map_err(Clone::clone)?;
-            // De una figura aplanada no se guardó el contorno colocado.
-            let placed;
-            let path = match how {
+            // De una figura aplanada no se guardó el contorno colocado, ni de las que no cupieron.
+            let (placed, made);
+            let (path, how) = match how {
                 How::Flat(..) => {
                     placed = order.placed(&pre.m, edges)?;
-                    &placed
+                    (&placed, how)
                 }
-                _ => path,
+                How::Later(_) => {
+                    made = tape.ready(&order.path, &order.shape, &order.ctm, &pre.m, pre.page)?;
+                    (&made.0, &made.3)
+                }
+                _ => (path, how),
             };
+            self.work += pre.again(path.len());
             self.want.clear();
             self.want.extend(self.hits.iter().filter(|h| h.1 < 1.0).map(|h| at[h.0]));
             let partial = self.want.len() as u64;

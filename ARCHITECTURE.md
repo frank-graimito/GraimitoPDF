@@ -29,7 +29,9 @@ fichero ─ doc ──────────────► render (intérpret
   sombreados, imágenes y patrones. No puede depender de cómo se reparta la página.
 - **`Path`** en f64. **`Matrix`**: `cm` es `m.then(&ctm)`.
 - **`pool::run/map`**: hilos persistentes; anidado se ejecuta en serie.
-- **`Budget`**: memoria y trabajo contados por página.
+- **`Budget`**: memoria y trabajo contados por página. Una unidad es nanosegundo y medio. Los códecs (`*_counted`) dicen los
+  nanosegundos que han costado, salga o no la imagen, y `Loader::pay` los cobra una vez por imagen, sin mirar qué hilo la leyó.
+  Una función cuesta lo que ejecuta en 256 puntos fijos (`Function::weigh`), y una pintura, lo que diga `Paint::cost`.
 
 ## Reglas numéricas
 1. Matrices, funciones y sombreados en **f64, sin FMA y sin reasociar**: se evalúa en el orden en que lo escribe el PDF.

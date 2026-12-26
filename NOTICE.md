@@ -26,3 +26,5 @@ GraimitoPDF es código propio. Aquí se apunta toda idea, tabla o dato tomado de
   2003): la idea de empezar a leer un JPEG por varios sitios. Implementación propia en `crates/codecs/src/dct.rs`.
 - **Retículas de rango uno** (Korobov; método de dominio público): el reparto de los puntos con que se reduce una imagen
   girada. El tamaño y el salto, 29 y 12, salen de un barrido propio.
+- **OpenJPEG** (BSD-2): el dato de que no admite más de 32 cambios de progresión (POC) por tesela, para elegir nuestro tope de
+  64. Sin código suyo.

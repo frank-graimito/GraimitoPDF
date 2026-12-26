@@ -177,6 +177,14 @@ impl Fast {
         }
     }
 
+    /// Lo que ocupan sus tablas, sin los nodos, que son del espacio de color.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Fast::Matrix(t) => size_of_val(&t[..]),
+            Fast::Grid(t, _) => size_of_val(&t[..]),
+        }
+    }
+
     pub fn row(&self, src: &[u8], out: &mut [[u16; 4]]) {
         match self {
             Fast::Matrix(columns) => {
@@ -523,9 +531,9 @@ impl ColorSpace {
         }
     }
 
-    /// Los valores son ya los de DeviceRGB: una imagen de 8 bits no necesita conversión.
-    pub(crate) fn is_rgb(&self) -> bool {
-        matches!(self.0.kind, Kind::Rgb)
+    /// Los valores son ya los de DeviceRGB o DeviceGray: una imagen de 8 bits no necesita conversión.
+    pub(crate) fn is_plain(&self) -> bool {
+        matches!(self.0.kind, Kind::Gray | Kind::Rgb)
     }
 
     /// Conversión con tablas de tres o cuatro componentes de 8 bits, si este espacio la tiene.

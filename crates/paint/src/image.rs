@@ -17,7 +17,7 @@
 //! cuadrado unidad con la CTM), que es quien sabe de cobertura.
 use crate::blank;
 use crate::color::ColorSpace;
-use crate::decode::{BATCH, Decoder, gray};
+use crate::decode::{BATCH, Decoder, gray, opacity};
 use crate::mesh::quantize;
 use gr_base::{Error, IRect, Matrix, Paint, Rect, Result, Rgba, pool, try_vec};
 use std::cell::RefCell;
@@ -504,8 +504,8 @@ pub struct Rows<const C: usize> {
     next: usize,
     rest: Vec<u8>,
     map: Map,
-    /// Columnas de dispositivo que se van a pedir.
-    span: Range<i32>,
+    /// Píxeles que se van a pedir.
+    area: IRect,
     sink: Mutex<Sink>,
 }
 
@@ -576,6 +576,11 @@ pub fn converted(spec: &ImageSpec, space: &ColorSpace, data: &[u8]) -> Result<Op
     Ok(Some(px[..size].as_flattened().iter().flat_map(|v| v.to_ne_bytes()).collect()))
 }
 
+/// ¿Compensa una tabla con el resultado de cada valor? 65.536 entradas, solo si la imagen tiene más muestras.
+fn tabled(spec: &ImageSpec) -> bool {
+    spec.bits <= 8 || spec.width.saturating_mul(spec.height) > 1 << 16
+}
+
 fn decoder(spec: &ImageSpec, space: &ColorSpace, key: Option<&[[u32; 2]]>) -> Result<Decoder<4>> {
     let n = space.comps();
     let default = space.decode(spec.bits);
@@ -584,14 +589,15 @@ fn decoder(spec: &ImageSpec, space: &ColorSpace, key: Option<&[[u32; 2]]>) -> Re
         _ => default.clone(),
     };
     let key = key.filter(|k| k.len() >= n).map_or(&[][..], |k| &k[..n]);
-    // 65.536 entradas solo compensan si la imagen tiene más muestras.
-    let small = spec.bits <= 8 || spec.width.saturating_mul(spec.height) > 1 << 16;
-    let plain = space.is_rgb() && key.is_empty() && decode == [[0.0, 1.0]; 3];
+    // Los bytes ya son el valor: ni conversión ni tabla.
+    let plain = space.is_plain() && spec.bits == 8 && key.is_empty() && decode.iter().all(|d| *d == [0.0, 1.0]);
     let fast = || {
         let many = spec.width.saturating_mul(spec.height) >= SMALL;
         if spec.bits == 8 && key.is_empty() && many { space.fast(&decode) } else { None }
     };
-    Ok(if n == 1 && small && matches!(spec.bits, 1 | 2 | 4 | 8 | 16) {
+    Ok(if plain {
+        Decoder::Raw(n)
+    } else if n == 1 && tabled(spec) && matches!(spec.bits, 1 | 2 | 4 | 8 | 16) {
         let count = 1usize << spec.bits;
         let raw: Vec<u8> = match spec.bits {
             16 => (0..count).flat_map(|v| (v as u16).to_be_bytes()).collect(),
@@ -611,8 +617,6 @@ fn decoder(spec: &ImageSpec, space: &ColorSpace, key: Option<&[[u32; 2]]>) -> Re
         } else {
             Decoder::Table(table)
         }
-    } else if plain && spec.bits == 8 {
-        Decoder::Raw(3)
     } else if let Some(fast) = fast() {
         Decoder::Fast(fast)
     } else {
@@ -629,13 +633,19 @@ impl Rows<1> {
             Some([a, b, ..]) if a.is_finite() && b.is_finite() => [*a, *b],
             _ => [0.0, 1.0],
         };
-        let max = (1usize << spec.bits) - 1;
-        let mut table = try_vec(max + 1, 0)?;
-        for (v, t) in table.iter_mut().enumerate() {
-            let a = (lo + v as f64 * (hi - lo) / max as f64).clamp(0.0, 1.0);
-            *t = quantize(if kind == MaskKind::Stencil { 1.0 - a } else { a } as f32);
-        }
-        Self::new(spec, spec.bits as usize, luma(table), place)
+        let decoder = if spec.bits == 8 && kind == MaskKind::Soft && [lo, hi] == [0.0, 1.0] {
+            Decoder::Raw(1)
+        } else if tabled(spec) {
+            let mut table = try_vec(1 << spec.bits, 0)?;
+            for (v, t) in table.iter_mut().enumerate() {
+                let a = opacity([lo, hi], spec.bits, v as u32);
+                *t = quantize(if kind == MaskKind::Stencil { 1.0 - a } else { a } as f32);
+            }
+            luma(table)
+        } else {
+            Decoder::Deep([lo, hi])
+        };
+        Self::new(spec, spec.bits as usize, decoder, place)
     }
 }
 
@@ -672,7 +682,7 @@ impl<const C: usize> Rows<C> {
             next: 0,
             rest: Vec::new(),
             map,
-            span: area.x0..area.x1,
+            area,
             sink: Mutex::new(Sink::default()),
             same: single(&across) && single(&down),
             few: if across.iter().all(|s| s.len() <= TAPS_FEW) {
@@ -687,9 +697,38 @@ impl<const C: usize> Rows<C> {
         })
     }
 
-    /// Memoria que retiene el resultado.
-    pub fn bytes(&self) -> usize {
-        2 * self.down.len() * self.line()
+    /// Memoria que se cobra por el resultado: la que retiene, y como poco la de copiar lo que se ve. `data` es lo que ocupa la
+    /// imagen, si llega de una vez ([`Self::whole`]); si llega por partes, 0.
+    pub fn bytes(&self, data: usize) -> usize {
+        let cells = 2 * self.down.len() * self.line();
+        size_of::<Plane<C>>() + self.direct(data).map_or(cells, |d| d.2.max(cells))
+    }
+
+    /// Lo que ocupan las tablas con las que se convierten sus muestras.
+    pub fn tables(&self) -> usize {
+        self.decoder.bytes()
+    }
+
+    /// Si una imagen de `data` bytes que llega de una vez se puede quedar como está y convertirse al pintar: su eje
+    /// horizontal, los píxeles cuyos pasos se guardan y lo que retiene entre todo. Solo si no pasa de los ocho bytes por
+    /// píxel que ocuparía copiar lo que se ve: de una enorme puede verse una esquina, y las tablas de una diminuta, repetida
+    /// un millón de veces, son gigas.
+    fn direct(&self, data: usize) -> Option<(Axis, Range<i32>, usize)> {
+        let Map::Straight { u: u @ Axis::Center { .. }, v: Axis::Center { .. }, swap: false } = self.map else {
+            return None;
+        };
+        // Los trozos que se guardan son enteros.
+        let size = STRETCH as i32;
+        let x0 = self.area.x0.div_euclid(size).saturating_mul(size);
+        let count = ((self.area.x1 as i64 - x0 as i64) as usize).next_multiple_of(STRETCH);
+        let held =
+            count.saturating_mul(size_of::<(u32, f32)>()).saturating_add(data).saturating_add(self.decoder.bytes());
+        let seen = self.area.width().saturating_mul(self.area.height());
+        let fits = self.next == 0
+            && self.decoder.cheap()
+            && data / self.stride >= self.needed().end
+            && held <= seen.saturating_mul(8);
+        fits.then_some((u, x0..x0.saturating_add(count as i32), held))
     }
 
     /// Valores por celda de los que se guardan.
@@ -734,16 +773,9 @@ impl<const C: usize> Rows<C> {
     /// La imagen de una vez. Ampliada con los ejes derechos no se copia.
     pub fn whole(mut self, data: &Arc<Vec<u8>>) -> Result<Plane<C>> {
         static ID: AtomicUsize = AtomicUsize::new(1);
-        if let Map::Straight { u: u @ Axis::Center { .. }, v: Axis::Center { .. }, swap: false } = self.map
-            && self.next == 0
-            && self.decoder.cheap()
-            && data.len() / self.stride >= self.needed().end
-        {
-            // Los trozos que se guardan son enteros.
-            let size = STRETCH as i32;
-            let x0 = self.span.start.div_euclid(size).saturating_mul(size);
-            let count = (self.span.end as i64 - x0 as i64) as usize;
-            let mut all = try_vec(count.next_multiple_of(STRETCH), (0, 0.0))?;
+        if let Some((u, span, _)) = self.direct(data.len()) {
+            let x0 = span.start;
+            let mut all = try_vec(span.len(), (0, 0.0))?;
             steps(&u, x0, &mut all);
             return Ok(Plane {
                 map: self.map,

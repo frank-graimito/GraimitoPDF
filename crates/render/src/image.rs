@@ -340,9 +340,9 @@ fn codec(doc: &Doc, (name, parms): &Codec, data: &[u8], head: &Head, nested: boo
     }
 }
 
-/// Filtros genéricos de una imagen en línea. ponytail: repite el bucle de `Doc::stream`, que solo sabe leer del
-/// fichero; sobra en cuanto gr-doc acepte bytes sueltos.
-fn unfilter<'a>(doc: &Doc, d: &Dict, data: &'a [u8], max: usize) -> Result<StreamData<'a>> {
+/// Filtros genéricos de una imagen en línea. Suma a `cost` lo que ha costado deshacerlos, salga o no. ponytail: repite el
+/// bucle de `Doc::stream`, que solo sabe leer del fichero; sobra en cuanto gr-doc acepte bytes sueltos.
+fn unfilter<'a>(doc: &Doc, d: &Dict, data: &'a [u8], max: usize, cost: &mut u64) -> Result<StreamData<'a>> {
     let many = |key: &[u8]| {
         Ok::<_, Error>(match doc.at(d, key)? {
             Obj::Null => Vec::new(),
@@ -369,7 +369,7 @@ fn unfilter<'a>(doc: &Doc, d: &Dict, data: &'a [u8], max: usize) -> Result<Strea
                 return Ok(out);
             }
         };
-        out.inflated += v.data.len() as u64;
+        *cost += INFLATE * v.data.len() as u64;
         if let Some(p) = predictor_params(doc, &p)? {
             v = predictor(&v.data, p);
         }
@@ -393,28 +393,28 @@ fn predictor_params(doc: &Doc, p: &Obj) -> Result<Option<PredictorParams>> {
     Ok((p.predictor > 1).then_some(p))
 }
 
-/// Flujo sin su último filtro, si es Flate, y el predictor de este.
+/// Flujo sin su último filtro, si es Flate, y el predictor de este. De su diccionario queda lo que hace falta para leerlo.
 fn before_flate(doc: &Doc, s: &Arc<Stream>) -> Result<Option<(Stream, Option<PredictorParams>)>> {
-    let many = |key: &[u8]| {
+    // Las listas pueden tener millones de cosas, y esto se hace en cada uso de la imagen: de ellas se copia solo lo que va
+    // a mirar `Doc::stream`, que no admite más de 32 filtros.
+    let list = |key: &[u8]| {
         Ok::<_, Error>(match doc.at(&s.dict, key)? {
-            Obj::Null => Vec::new(),
-            Obj::Array(a) => a.to_vec(),
-            o => vec![o],
+            Obj::Null => Vec::new().into(),
+            Obj::Array(a) => a,
+            o => vec![o].into(),
         })
     };
-    let (mut filters, mut parms) = (many(b"Filter")?, many(b"DecodeParms")?);
-    let Some(last) = filters.pop() else { return Ok(None) };
-    if !matches!(doc.resolve(&last)?.as_name(), Some(b"FlateDecode" | b"Fl")) {
+    let (filters, parms) = (list(b"Filter")?, list(b"DecodeParms")?);
+    let Some((last, before)) = filters.split_last() else { return Ok(None) };
+    if !matches!(doc.resolve(last)?.as_name(), Some(b"FlateDecode" | b"Fl")) {
         return Ok(None);
     }
-    let predictor = predictor_params(doc, &doc.resolve(parms.get(filters.len()).unwrap_or(&Obj::Null))?)?;
-    parms.truncate(filters.len());
-    let own =
-        s.dict.iter().filter(|(k, _)| !matches!(*k, b"Filter" | b"DecodeParms")).map(|(k, v)| (k.into(), v.clone()));
-    let changed =
-        [(b"Filter"[..].into(), Obj::Array(filters.into())), (b"DecodeParms"[..].into(), Obj::Array(parms.into()))];
+    let predictor = predictor_params(doc, &doc.resolve(parms.get(before.len()).unwrap_or(&Obj::Null))?)?;
+    let some = |list: &[Obj]| Obj::Array(list[..before.len().min(33).min(list.len())].into());
+    let kept = s.dict.get(b"Type").map(|t| (b"Type"[..].into(), t.clone()));
+    let changed = [(b"Filter"[..].into(), some(before)), (b"DecodeParms"[..].into(), some(&parms))];
     let mut out = (**s).clone();
-    out.dict = Arc::new(Dict::from_pairs(own.chain(changed).collect()));
+    out.dict = Arc::new(Dict::from_pairs(kept.into_iter().chain(changed).collect()));
     Ok(Some((out, predictor)))
 }
 
@@ -779,6 +779,8 @@ impl Interp<'_> {
         if self.layers_hidden() || unit.transform(&ctm).pixels(place.area).is_empty() {
             return Ok(());
         }
+        // Planearla, ponerla en la cinta y componerla, por pequeña que sea. Leerla, en `charge`.
+        self.budget.work(700)?;
         let mut square = Path::new();
         square.rect(0.0, 0.0, 1.0, 1.0);
         let stencil = self.doc.at(dict, b"ImageMask")?.as_bool() == Some(true);
@@ -873,13 +875,12 @@ impl Interp<'_> {
         jobs.sort_by_key(|l| std::cmp::Reverse(l.0));
         while !jobs.is_empty() {
             let mut kept = lock(&self.images.rasters);
-            let mut claimed = HashMap::new();
-            let (now, later): (Vec<_>, Vec<_>) = jobs.into_iter().enumerate().partition(|(i, (_, plan, _))| {
-                plan.sources().all(|(id, head)| kept.known(id, head).is_some() || claimed.entry(id).or_insert(*i) == i)
+            let (now, later) = batch(jobs, |(_, plan, _)| {
+                plan.sources().filter(|(id, head)| kept.known(*id, head).is_none()).map(|s| s.0).collect()
             });
             drop(kept);
-            self.read_late(&now.into_iter().map(|j| j.1).collect::<Vec<_>>())?;
-            jobs = later.into_iter().map(|j| j.1).collect();
+            self.read_late(&now)?;
+            jobs = later;
         }
         // Una que no se puede leer no es una figura: sin trazado, sus bordes no cuentan para las de al lado.
         let address = |p: *const Late| p as usize;
@@ -1022,6 +1023,21 @@ impl Interp<'_> {
     }
 }
 
+/// Las que se pueden leer ya, sin repetir ninguna de las que `new` dice que no se conocen, y las que esperan. La que espera
+/// no reserva las suyas: si no, en una cadena en la que la máscara de cada imagen es la anterior saldría una por tanda. Así,
+/// tras cada tanda se conoce algo más de todas las que quedan, y como mucho hay tres.
+fn batch<T>(jobs: Vec<T>, mut new: impl FnMut(&T) -> Vec<u32>) -> (Vec<T>, Vec<T>) {
+    let mut claimed = HashSet::new();
+    jobs.into_iter().partition(|job| {
+        let new = new(job);
+        let free = new.iter().all(|id| !claimed.contains(id));
+        if free {
+            claimed.extend(new);
+        }
+        free
+    })
+}
+
 impl Plan<'_> {
     fn head(&self) -> &Head {
         match &self.kind {
@@ -1060,8 +1076,16 @@ impl Plan<'_> {
 
     /// Lo que se espera que cueste leerla, en nanosegundos más o menos: en un hilo y repartida entre todos.
     fn cost(&self, doc: &Doc) -> [u64; 2] {
-        // Varias como estas no caben a la vez en la memoria: siempre solas.
-        if self.work() > MAX_LATE / 2 {
+        // Varias como estas no caben a la vez en la memoria: siempre solas. Tampoco las que pasan por filas y tienen más
+        // filtros que ese Flate, que dan lo suyo de una vez.
+        let bulky = |dict: &Dict, head: &Head| {
+            head.size() > WHOLE && matches!(doc.at(dict, b"Filter"), Ok(Obj::Array(a)) if a.len() > 1)
+        };
+        let mask = match &self.kind {
+            Kind::Color(c) if let Alpha::Mask(m, plan) = &c.alpha => bulky(&m.dict, &plan.head),
+            _ => false,
+        };
+        if mask || bulky(&self.dict, self.head()) || self.work() > MAX_LATE / 2 {
             return [1 << 36, 0];
         }
         let coded = if let Data::File(s) = &self.data { doc.stream_raw(s).len() as u64 } else { 0 };
@@ -1192,7 +1216,7 @@ impl Loader<'_> {
             let (width, height, interpolate) = (c.head.width, c.head.height, c.interpolate);
             convert(cs, width, height)?;
             let rows = Rows::done(&ImageSpec { width, height, bits: 8, decode: None, interpolate }, place)?;
-            self.charge(&rows, c.head.size())?;
+            self.charge(&rows, c.head.size(), data.len())?;
             let matte = matte.filter(|m| m.len() == cs.comps()).map(|m| cs.to_rgb(&m));
             return Ok(Arc::new(Image::new(rows.whole(&data)?, alpha, matte)));
         };
@@ -1265,7 +1289,7 @@ impl Loader<'_> {
         let Some(alpha) = &raster.alpha else { return Ok(None) };
         let spec = ImageSpec { width: raster.width, height: raster.height, bits: 8, decode: None, interpolate: false };
         let mut rows = Rows::mask(&spec, MaskKind::Soft, place)?;
-        self.charge(&rows, alpha.len() as u64)?;
+        self.charge(&rows, alpha.len() as u64, 0)?;
         rows.push(alpha)?;
         Ok(Some(rows.finish()))
     }
@@ -1289,7 +1313,11 @@ impl Loader<'_> {
             && expected > WHOLE
             && let Some((before, predictor)) = before_flate(self.doc, s)?
         {
-            self.learn(head.key(s.id.num, 0), 0, Some(0));
+            let key = head.key(s.id.num, 0);
+            self.learn(key, 0, Some(0));
+            if lock(self.rasters).known.get(&key).is_some_and(|k| k.size.is_none()) {
+                return Err(BAD);
+            }
             return Ok(Source::Rows(before, predictor));
         }
         self.raster(dict, data, head, expected).map(Source::Whole)
@@ -1307,20 +1335,26 @@ impl Loader<'_> {
             Source::Whole(raster) => raster,
             Source::Rows(before, predictor) => {
                 let expected = head.size();
-                let d = self.doc.stream(&before, MAX_DATA)?;
-                if d.codec.is_some() {
-                    return Err(BAD);
-                }
-                let mut rows = make(head, place)?;
-                // Lo inflado se cobra por filas en `charge`; aquí, los filtros de antes y leer lo comprimido.
-                self.budget.work(price(INFLATE * d.inflated + d.data.len() as u64))?;
-                self.charge(&rows, expected)?;
+                let start = || {
+                    let d = self.doc.stream(&before, MAX_DATA)?;
+                    // Lo inflado se cobra por filas en `charge`; aquí, los filtros de antes y leer lo comprimido.
+                    self.budget.work(price(INFLATE * d.inflated + d.data.len() as u64))?;
+                    if d.codec.is_some() { Err(BAD) } else { Ok((d, make(head, place)?)) }
+                };
+                // La que no se puede leer no se vuelve a intentar: los filtros de antes pueden dar 500 MB cada vez.
+                let (d, mut rows) = start().inspect_err(|e| {
+                    if !matches!(e, Error::Limit(_)) {
+                        let mut kept = lock(self.rasters);
+                        kept.known.insert(head.key(before.id.num, 0), Known { cost: 0, size: None, paid: true });
+                    }
+                })?;
+                self.charge(&rows, expected, 0)?;
                 rows.reserve()?;
                 // En PNG cada fila del predictor (que puede ser de un solo byte) trae además el tipo.
                 let max = expected.saturating_mul(2).saturating_add(CHUNK as u64);
                 // Si se guarda menos de lo que se lee. Sin otros filtros ni cifrado, los datos no se tocan aquí: leerlos
                 // de la proyección dejaría en memoria el fichero entero.
-                let ahead = (rows.bytes() as u64) < expected
+                let ahead = (rows.bytes(0) as u64) < expected
                     && match &d.data {
                         Cow::Borrowed(b) => flow_ahead(
                             b.len(),
@@ -1342,15 +1376,17 @@ impl Loader<'_> {
         };
         let h = Head { width: raster.width, height: raster.height, bits: raster.bits, comps: raster.comps, ..*head };
         let rows = make(&h, &raster.place(place))?;
-        self.charge(&rows, raster.data.len() as u64)?;
+        self.charge(&rows, raster.data.len() as u64, raster.data.len())?;
         rows.whole(&raster.data)
     }
 
-    /// Cobra lo que retiene una imagen ya colocada y lo que cuesta leerla.
-    fn charge<const C: usize>(&self, rows: &Rows<C>, input: u64) -> Result<()> {
-        // Leerla en varios hilos, 0,27 ns por byte. Reducir cada fila tiene un coste fijo incluso si solo aporta un byte.
-        self.budget.work(input / 6 + 8 * rows.needed().len() as u64)?;
-        self.budget.take(rows.bytes() as u64)
+    /// Cobra lo que retiene una imagen ya colocada y lo que cuesta leerla. `whole`: lo que ocupa, si llega de una vez.
+    fn charge<const C: usize>(&self, rows: &Rows<C>, input: u64, whole: usize) -> Result<()> {
+        // Leerla en varios hilos, 0,27 ns por byte. Reducir cada fila tiene un coste fijo incluso si solo aporta un byte, y
+        // colocarla, aunque tenga un píxel, otro: un microsegundo y medio. Las tablas se hacen cada vez.
+        let tables = rows.tables() as u64 / 4;
+        self.budget.work(900 + tables + input / 6 + 8 * rows.needed().len() as u64)?;
+        self.budget.take(rows.bytes(whole) as u64)
     }
 
     /// Apunta lo que se ha sabido de una imagen al leerla.
@@ -1439,11 +1475,7 @@ impl Loader<'_> {
                     d
                 }
             }
-            Data::Inline(b) => {
-                let d = unfilter(self.doc, dict, b, limit)?;
-                *cost += INFLATE * d.inflated;
-                d
-            }
+            Data::Inline(b) => unfilter(self.doc, dict, b, limit, cost)?,
         };
         if let Some(c) = &d.codec {
             if matches!(&c.0[..], b"DCTDecode" | b"DCT") {
@@ -1704,11 +1736,18 @@ fn big_images_are_read_alone() {
     assert_eq!(read(false).unwrap().data.len(), side * side);
 }
 
-/// Una imagen rota se paga una vez, con lo que costó llegar al error, y no se vuelve a intentar.
+/// Una imagen rota se paga una vez, con lo que costó llegar al error, y no se vuelve a intentar. Tampoco la que pasaría
+/// por filas, que inflaría cada vez lo que haya antes de su Flate.
 #[test]
 fn failures_are_paid_and_remembered() {
-    let bad = single("/AHx/RL/DCT", &"8100".repeat(10_000), 100);
     let good = single("/AHx", &"00".repeat(100 * 100), 100);
+    for (filter, side) in [("/AHx/RL/DCT", 100), ("/AHx/RL/DCT/Fl", 4097)] {
+        failure(&single(filter, &"8100".repeat(10_000), side), &good);
+    }
+}
+
+#[cfg(test)]
+fn failure(bad: &(Doc, Arc<Stream>, Head), good: &(Doc, Arc<Stream>, Head)) {
     let (budget, rasters) = (gr_base::Budget::new(u64::MAX, u64::MAX), Mutex::default());
     let read = |(doc, stream, head): &(Doc, Arc<Stream>, Head)| {
         let loader = Loader { doc, budget: &budget, rasters: &rasters, nested: false, full: false };
@@ -1725,10 +1764,55 @@ fn failures_are_paid_and_remembered() {
         let (dict, data) = (stream.dict.clone(), Data::File(stream.clone()));
         loader.image(&Plan { dict, data, place, kind: Kind::Color(Box::new(color)) }).is_ok()
     };
-    assert!(!read(&bad));
+    assert!(!read(bad));
     let spent = budget.used().1;
     assert!(spent >= price(1_280_000), "{spent}");
     // Con el mismo número y datos que sí valen: ni los mira.
-    assert!(!read(&good));
+    assert!(!read(good) && !read(bad));
     assert_eq!(budget.used().1, spent);
+}
+
+/// Una cadena en la que cada imagen es la máscara de la siguiente se lee en tres tandas, y no en una por imagen.
+#[test]
+fn mask_chains_take_few_batches() {
+    let (mut jobs, mut known, mut rounds): (Vec<u32>, HashSet<u32>, _) = ((1..5000).collect(), HashSet::new(), 0);
+    while !jobs.is_empty() {
+        let (now, later) = batch(jobs, |&i| [i, i - 1].into_iter().filter(|id| !known.contains(id)).collect());
+        let read: Vec<u32> = now.iter().flat_map(|&i| [i, i - 1]).filter(|id| !known.contains(id)).collect();
+        known.extend(&read);
+        assert_eq!(read.len(), read.iter().collect::<HashSet<_>>().len());
+        (jobs, rounds) = (later, rounds + 1);
+    }
+    assert!(rounds <= 3, "{rounds}");
+}
+
+/// Del diccionario de una imagen que pasa por filas no se copia nada que no haga falta: puede tener millones de cosas.
+#[test]
+fn rows_do_not_copy_the_dictionary() {
+    let keys: String = (0..1000).map(|i| format!("/K{i} 0")).collect();
+    let filter = format!("{}/Fl]{keys}/DecodeParms[{}", "/AHx".repeat(500), "null ".repeat(1000));
+    let (doc, stream, _) = single(&filter, "", 1);
+    let before = before_flate(&doc, &stream).unwrap().unwrap().0.dict;
+    assert_eq!(before.iter().count(), 2);
+    assert!(before.iter().all(|(_, v)| v.as_array().unwrap().len() == 33));
+}
+
+/// Un punto que se dibuja mil veces retiene, y cobra, poco más que lo que mide.
+#[test]
+fn small_images_hold_little() {
+    let pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj \
+        3 0 obj << /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 16 /ColorSpace /DeviceGray /Length 2 >> stream\nAA\nendstream endobj \
+        4 0 obj << /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /SMask 3 0 R /Length 1 >> stream\nA\nendstream endobj \
+        5 0 obj << /XObject << /A 4 0 R >> >> endobj trailer << /Root 1 0 R >>";
+    let doc = Doc::from_bytes(pdf.to_vec()).unwrap();
+    let res = doc.resolve(&Obj::Ref(gr_doc::Ref { num: 5, r#gen: 0 })).unwrap();
+    let budget = Budget::new(1 << 30, 1 << 30);
+    let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+    it.fx.page = Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 });
+    (it.target, it.tape.direct) = (Some((100, 100, None)), true);
+    it.raw(format!("9 0 0 9 9 9 cm {}", "/A Do ".repeat(1000)).as_bytes(), res.as_dict().unwrap()).unwrap();
+    it.settle().unwrap();
+    let (memory, work) = budget.used();
+    // Dos planos de 9 × 9, su orden y el trazado; y ni rastro de la tabla de 65.536 opacidades.
+    assert!((500_000..2_000_000).contains(&memory) && (1_500_000..5_000_000).contains(&work), "{memory} {work}");
 }

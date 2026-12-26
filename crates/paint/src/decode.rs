@@ -14,6 +14,8 @@ pub(crate) enum Decoder<const C: usize> {
     Luma(Vec<u16>),
     /// Un componente que da color.
     Table(Vec<[u16; C]>),
+    /// Opacidad de 16 bits con este `/Decode`, muestra a muestra: la imagen tiene menos que entradas tendría la tabla.
+    Deep([f64; 2]),
     /// Tres o cuatro componentes de 8 bits, con tablas. Difiere de `Color` en menos de 0,2 niveles.
     Fast(Fast),
     /// Muestras que ya pasaron por otro: ocho bytes nativos, el resultado (`C = 4`). Ver `image::converted`.
@@ -36,6 +38,12 @@ fn sample(row: &[u8], bits: u8, i: usize) -> u32 {
             (row[at / 8] as u32 >> (8 - b - at % 8)) & ((1 << b) - 1)
         }
     }
+}
+
+/// La muestra `v` de una máscara de `bits` bits, tras su `/Decode`.
+#[inline]
+pub(crate) fn opacity([lo, hi]: [f64; 2], bits: u8, v: u32) -> f64 {
+    (lo + v as f64 * (hi - lo) / ((1u32 << bits) - 1) as f64).clamp(0.0, 1.0)
 }
 
 /// Por su tabla, las muestras de un componente desde la `from`.
@@ -116,6 +124,16 @@ impl<const C: usize> Decoder<C> {
         }
     }
 
+    /// Lo que ocupan sus tablas.
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Decoder::Luma(t) => size_of_val(&t[..]),
+            Decoder::Table(t) => size_of_val(&t[..]),
+            Decoder::Fast(f) => f.bytes(),
+            _ => 0,
+        }
+    }
+
     /// Todas las muestras son opacas. Con `C = 1` no se pregunta.
     pub(crate) fn opaque(&self) -> bool {
         match self {
@@ -134,6 +152,10 @@ impl<const C: usize> Decoder<C> {
     pub(crate) fn gray(&self, row: &[u8], bits: u8, from: usize, out: &mut [u16]) {
         match self {
             Decoder::Luma(t) => luma(t, (row, bits), from, out),
+            Decoder::Deep(decode) => {
+                let level = |i| quantize(opacity(*decode, bits, sample(row, bits, from + i)) as f32);
+                out.iter_mut().enumerate().for_each(|(i, o)| *o = level(i));
+            }
             _ => out.iter_mut().zip(&row[from..]).for_each(|(o, &v)| *o = v as u16 * 257),
         }
     }
@@ -156,6 +178,8 @@ impl<const C: usize> Decoder<C> {
                 }
             }
             Decoder::Table(t) => lookup(t, (row, bits), from, out),
+            // Solo en máscaras, con C = 1.
+            Decoder::Deep(_) => self.gray(row, bits, from, out.as_flattened_mut()),
             Decoder::Done => {
                 for (o, p) in out.iter_mut().zip(row[8 * from..].as_chunks::<8>().0) {
                     *o = std::array::from_fn(|c| u16::from_ne_bytes([p[2 * c], p[2 * c + 1]]));

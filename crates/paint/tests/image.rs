@@ -539,3 +539,34 @@ fn color_tables_match_the_exact_conversion() {
         }
     }
 }
+
+/// Una imagen con menos muestras que entradas tendría su tabla no la hace, y da lo mismo que con ella.
+#[test]
+fn small_deep_masks_need_no_table() {
+    let full = Matrix::new(W as f64, 0.0, 0.0, W as f64, 0.0, 0.0);
+    for v in [0, 1, 77, 32768, 65534, 65535] {
+        for decode in [None, Some(vec![1.0, 0.0]), Some(vec![0.2, 0.7]), Some(vec![-3.0, 5.0])] {
+            let read = |side: usize| {
+                let s = ImageSpec { decode: decode.clone(), ..spec(side, side, 16) };
+                let rows = Rows::mask(&s, MaskKind::Soft, &at(full)).unwrap();
+                let tables = rows.tables();
+                let mask = feed(rows, &pack(&vec![v; side * side], side, 16));
+                (tables, pixels(&Stencil::new(mask, Arc::new(Solid([1.0; 4])))))
+            };
+            let (small, large) = (read(1), read(257));
+            assert!((small.0, large.0) == (0, 1 << 17) && small.1 == large.1, "{v} {decode:?}");
+        }
+    }
+}
+
+/// Quedarse con la imagen como viene, y con las tablas para leerla, solo si ocupa menos que lo que se ve de ella.
+#[test]
+fn enlarged_images_hold_the_least() {
+    let hold = |side: usize, size: f64, area: i32| {
+        let place = Place { ctm: Matrix::new(size, 0.0, 0.0, size, 0.0, 0.0), area: IRect::new(0, 0, area, area) };
+        let s = ImageSpec { decode: Some(vec![1.0, 0.0]), ..spec(side, side, 8) };
+        Rows::color(&s, &space(ColorSpec::Gray), None, &place).unwrap().bytes(side * side)
+    };
+    assert!(hold(1, 9.0, 1000) < 1024, "{}", hold(1, 9.0, 1000));
+    assert!(hold(3000, 9000.0, 20) < 20_000, "{}", hold(3000, 9000.0, 20));
+}

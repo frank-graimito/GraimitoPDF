@@ -120,6 +120,8 @@ pub struct Clip {
     pub path: Arc<Path>,
     pub rule: FillRule,
     pub ctm: Matrix,
+    /// Su caja en píxeles de la página: se pregunta en cada `Do`, y la figura puede tener millones de puntos.
+    pub bounds: gr_base::Rect,
     pub parent: Option<u32>,
 }
 
@@ -1347,6 +1349,7 @@ mod tests {
             path: Arc::new(rect(150.5, 20.0, 100.0, 100.0)),
             rule: FillRule::NonZero,
             ctm: Matrix::IDENTITY,
+            bounds: gr_base::Rect { x0: 150.5, y0: 20.0, x1: 250.5, y1: 120.0 },
             parent: None,
         });
         let mut add = |path: Path, color: Rgba, alpha: f32, clip: Option<u32>| {

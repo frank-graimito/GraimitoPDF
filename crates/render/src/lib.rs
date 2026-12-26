@@ -309,6 +309,21 @@ mod tests {
         assert!(used > 64 * 64, "{used}");
     }
 
+    /// A 1e30, la casilla siguiente es la misma: se cuentan, y la que toca se pinta una vez.
+    #[test]
+    fn far_tiles_are_counted() {
+        let far = format!("1{}", "0".repeat(30));
+        let cell = "0 0 1 1 re f";
+        let pattern = format!(
+            "<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 1 1]/XStep 1/YStep 1/Matrix[1 0 0 1 {far} 0]\
+             /Resources<<>>/Length {}>>stream\n{cell}\nendstream",
+            cell.len()
+        );
+        let doc = doc(&[pattern], "/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 0 0 1 1 re f");
+        let tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &Budget::new(MAX_MEM, 1 << 20)).unwrap();
+        assert_eq!(tape.orders.len(), 1);
+    }
+
     /// Miles de grupos abiertos a la vez son otras tantas capas en cada hilo: a partir de un tope, error limpio.
     #[test]
     fn nested_groups_run_out_of_memory_cleanly() {

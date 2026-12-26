@@ -64,7 +64,7 @@ impl Interp<'_> {
         let mut at = self.gs.clip;
         for _ in 0..MAX_CLIPS {
             let Some(c) = at.and_then(|i| self.tape.clips.get(i as usize)) else { break };
-            seen = c.path.bounds().transform(&c.ctm).pixels(seen);
+            seen = c.bounds.pixels(seen);
             at = c.parent;
         }
         seen

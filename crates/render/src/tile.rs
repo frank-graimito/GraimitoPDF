@@ -386,15 +386,15 @@ impl Interp<'_> {
             self.gs.ctm = ctm;
         }
         let clip = std::mem::replace(&mut self.gs.clip, parent);
-        let mut j = j0;
-        while j <= j1 {
-            let mut i = i0;
-            while i <= i1 {
-                self.tile_run(t, t.m.apply_vec(pt(i * t.step[0], j * t.step[1])), clip)?;
+        // Se cuentan: a 1e30, sumar uno no mueve la casilla.
+        for j in 0..(j1 - j0 + 1.0) as usize {
+            for i in 0..(i1 - i0 + 1.0) as usize {
+                let v = pt((i0 + i as f64) * t.step[0], (j0 + j as f64) * t.step[1]);
+                self.tile_run(t, t.m.apply_vec(v), clip)?;
                 // La primera dice lo que cuestan: si son muchas y hay otra manera, se deshace.
                 let tape = &self.tape;
                 let each = tape.orders.len() - before.0 + tape.clips.len() - before.1 + tape.marks.len() - before.2;
-                if (i, j) == (i0, j0) && textured && each as f64 * tiles > REPEAT as f64 {
+                if (i, j) == (0, 0) && textured && each as f64 * tiles > REPEAT as f64 {
                     let tape = &mut self.tape;
                     tape.orders.truncate(before.0);
                     tape.clips.truncate(before.1);
@@ -404,9 +404,7 @@ impl Interp<'_> {
                     self.fx.knockout = before.4;
                     return self.resolve(t).map(|()| false);
                 }
-                i += 1.0;
             }
-            j += 1.0;
         }
         self.end_group(group);
         Ok(true)
@@ -449,7 +447,8 @@ impl Interp<'_> {
         let mut plain = Tape::default();
         for (n, v) in places.iter().enumerate() {
             let ctm = t.m.then(&shift(*v));
-            plain.clips.push(Clip { path: path.clone(), rule: FillRule::NonZero, ctm, parent: None });
+            let bounds = t.bbox.transform(&ctm);
+            plain.clips.push(Clip { path: path.clone(), rule: FillRule::NonZero, ctm, bounds, parent: None });
             plain.orders.push(Order {
                 path: path.clone(),
                 shape: Shape::Fill(FillRule::NonZero),

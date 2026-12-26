@@ -607,7 +607,8 @@ impl<'a> Interp<'a> {
     pub(crate) fn push_clip(&mut self, path: Arc<Path>, rule: FillRule) -> Result<()> {
         self.budget.take(size_of::<Clip>() as u64)?;
         let id = u32::try_from(self.tape.clips.len()).map_err(|_| Error::Limit("recortes"))?;
-        self.tape.clips.push(Clip { path, rule, ctm: self.gs.ctm, parent: self.gs.clip });
+        let ctm = self.gs.ctm;
+        self.tape.clips.push(Clip { bounds: path.bounds().transform(&ctm), path, rule, ctm, parent: self.gs.clip });
         self.gs.clip = Some(id);
         Ok(())
     }

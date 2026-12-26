@@ -7,7 +7,13 @@ pub use deflate::{InflateReader, inflate, inflate_ahead, inflate_counted, inflat
 pub struct Decoded {
     pub data: Vec<u8>,
     pub complete: bool,
+    /// Nanosegundos que ha costado además de uno por cada byte leído y dado: hay bloques que son todo tablas.
+    pub cost: u64,
 }
+
+/// Con más [`Decoded::cost`] que esto un filtro se deja a medias, y entonces cuesta `UNPAYABLE`: nadie puede pagarlo.
+const MAX_COST: u64 = 5_000_000_000;
+const UNPAYABLE: u64 = 1 << 40;
 
 mod predict;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]

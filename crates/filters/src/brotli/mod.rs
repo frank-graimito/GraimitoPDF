@@ -1,6 +1,6 @@
 //! Decodificación Brotli (RFC 7932). La ventana se consulta en la propia salida.
 use crate::{
-    Decoded,
+    Decoded, MAX_COST, UNPAYABLE,
     deflate::{Bits, Tree},
 };
 use gr_base::try_vec;
@@ -289,11 +289,20 @@ fn compressed(
     }
     let (nl, ml) = map(b, 64 * literals.types)?;
     let (nd, md) = map(b, 4 * distances.types)?;
+    let far = 16 + direct + (48 << post);
     let lc = codes(b, nl, 256)?;
     let cc = codes(b, commands.types, 704)?;
-    let dc = codes(b, nd, 16 + direct + (48 << post))?;
+    let dc = codes(b, nd, far)?;
+    // Un bloque de un byte puede traer cientos de árboles y un mapa de 16.384 entradas.
+    let trees = |all: &[Code], symbols| {
+        all.iter().map(|c| 30 + if let Code::Many(_) = c { 3 * symbols } else { 0 }).sum::<usize>()
+    };
+    let maps = if nl > 1 { 4 * ml.len() } else { 0 } + if nd > 1 { 4 * md.len() } else { 0 };
+    let tables = maps + trees(&lc, 256) + trees(&cc, 704) + trees(&dc, far);
+    out.cost += (250 + tables + 3 * (end - out.data.len())) as u64;
     let limit = end.min(limit);
     while out.data.len() < end {
+        out.cost += 50;
         let old = (out.data.len(), b.pos);
         let cmd = cc[commands.next(b)?].read(b)?;
         let (i, c) =
@@ -356,6 +365,11 @@ fn decode(b: &mut Bits, out: &mut Decoded, limit: usize) -> Option<()> {
     };
     let mut recent = [4, 11, 15, 16];
     loop {
+        out.cost += 10;
+        if out.cost > MAX_COST {
+            out.cost = UNPAYABLE;
+            return None;
+        }
         let last = b.take(1)? != 0;
         if last && b.take(1)? != 0 {
             break;

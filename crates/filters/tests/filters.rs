@@ -50,19 +50,19 @@ fn python_reference() {
     assert!(child.wait().unwrap().success());
     assert!(records > 220);
 }
+fn got(d: Decoded) -> (Vec<u8>, bool) {
+    (d.data, d.complete)
+}
 const BR: &[u8] = &[
     31, 9, 5, 248, 141, 148, 110, 222, 180, 46, 67, 75, 163, 83, 32, 109, 61, 72, 48, 249, 24, 166, 117, 144, 34, 26,
     154, 244, 226, 34, 134, 250, 66, 103, 2,
 ];
 #[test]
 fn filters() {
-    assert_eq!(ascii_hex(b"5 2\n3>", 2), Decoded { data: vec![0x52, 0x30], complete: true });
-    assert_eq!(ascii85(b"<~z~>", 4), Decoded { data: vec![0; 4], complete: true });
-    assert_eq!(run_length(&[1, 2, 3, 254, 5, 128], 5), Decoded { data: vec![2, 3, 5, 5, 5], complete: true });
-    assert_eq!(
-        brotli(BR, 4096),
-        Decoded { data: b"the time and the other words in the world. ".repeat(30), complete: true }
-    );
+    assert_eq!(got(ascii_hex(b"5 2\n3>", 2)), (vec![0x52, 0x30], true));
+    assert_eq!(got(ascii85(b"<~z~>", 4)), (vec![0; 4], true));
+    assert_eq!(got(run_length(&[1, 2, 3, 254, 5, 128], 5)), (vec![2, 3, 5, 5, 5], true));
+    assert_eq!(got(brotli(BR, 4096)), (b"the time and the other words in the world. ".repeat(30), true));
 }
 #[test]
 fn prediction() {
@@ -82,11 +82,11 @@ fn prediction() {
                 }
             }
         }
-        assert_eq!(predictor(&deltas, p), Decoded { data: expected, complete: true });
+        assert_eq!(got(predictor(&deltas, p)), (expected, true));
     }
     let p = PredictorParams { predictor: 15, colors: 1, bits_per_component: 8, columns: 3 };
     let d = [0, 3, 4, 5, 1, 1, 2, 3, 2, 2, 3, 4, 3, 1, 1, 1, 4, 5, 6];
-    assert_eq!(predictor(&d, p), Decoded { data: vec![3, 4, 5, 1, 3, 6, 3, 6, 10, 2, 5, 8, 7, 13], complete: false });
+    assert_eq!(got(predictor(&d, p)), (vec![3, 4, 5, 1, 3, 6, 3, 6, 10, 2, 5, 8, 7, 13], false));
     let mut input = vec![];
     let mut expected = vec![];
     for i in 0..100_000 {
@@ -162,11 +162,11 @@ fn damaged_headers_and_reads() {
         }
         assert_eq!(plain, b"abc".repeat(25));
         assert!(!r.complete());
-        assert_eq!(inflate(&z, 100), Decoded { data: plain, complete: false });
+        assert_eq!(got(inflate(&z, 100)), (plain, false));
         z[i] ^= 1;
     }
     let raw = [120, 1, 0, 254, 255, 42, 3, 0];
-    assert_eq!(inflate(&raw, 10), Decoded { data: vec![42], complete: true });
+    assert_eq!(got(inflate(&raw, 10)), (vec![42], true));
 }
 #[test]
 fn parallel_prefixes() {

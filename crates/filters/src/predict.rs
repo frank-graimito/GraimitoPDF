@@ -232,7 +232,12 @@ pub fn predictor(data: &[u8], params: impl Into<PredictorParams>) -> Decoded {
     let Some(bits) = samples.checked_mul(p.bits_per_component) else { return result };
     let width = bits.div_ceil(8);
     let stride = (p.colors * p.bits_per_component).div_ceil(8);
+    let len = data.len() as u64;
+    // Tres nanosegundos por fila, que puede ser de un byte.
+    let lines = 3 * (len / width as u64);
     if p.predictor == 2 {
+        // Con muestras de menos de un byte se va una a una.
+        result.cost = if p.bits_per_component < 8 { 16 / p.bits_per_component as u64 * len } else { len } + lines;
         if result.append(data, data.len()).is_none() {
             return result;
         }
@@ -241,6 +246,7 @@ pub fn predictor(data: &[u8], params: impl Into<PredictorParams>) -> Decoded {
         }
         result.complete = data.len().is_multiple_of(width);
     } else if (10..=15).contains(&p.predictor) {
+        result.cost = 2 * len + lines;
         let pitch = width + 1;
         let n = data.chunks(pitch).take_while(|r| r[0] <= 4).count();
         let size = data.len().min(n.saturating_mul(pitch));

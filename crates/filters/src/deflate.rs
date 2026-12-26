@@ -1,4 +1,4 @@
-use crate::Decoded;
+use crate::{Decoded, MAX_COST, UNPAYABLE};
 use std::io::Read;
 
 const WINDOW: usize = 32768;
@@ -204,9 +204,16 @@ impl Tables {
 struct Decoder {
     fast: fast::Fast,
     tables: Tables,
+    /// Las tablas montadas son las de los códigos fijos, que son siempre las mismas.
+    fixed: bool,
     active: bool,
     last: bool,
+    /// Nanosegundos gastados en empezar bloques, que la salida no enseña: los hay que no dan ni un byte.
+    cost: u64,
 }
+/// Lo que se tarda en empezar un bloque, y en montar tablas.
+const BLOCK: u64 = 12;
+const TABLES: u64 = 4500;
 
 #[inline(always)]
 fn copy_match<T: Copy>(out: &mut [T], p: usize, d: usize, n: usize) {
@@ -232,6 +239,9 @@ impl Decoder {
     /// Se detiene entre símbolos. El destino incluye espacio para el último match o bloque literal.
     fn block<T: From<u8> + Copy>(&mut self, b: &mut Bits, out: &mut [T], pos: &mut usize, stop: usize) -> Option<()> {
         if !self.active {
+            // Los fijos vacíos, de diez bits, se saltan de un tirón: caben cientos de millones en lo que infla otro filtro.
+            while b.peek() & 1023 == 2 && b.skip(10).is_some() {}
+            self.cost += BLOCK;
             self.last = b.take(1)? != 0;
             match b.take(2)? {
                 0 => {
@@ -247,11 +257,20 @@ impl Decoder {
                     *pos += available;
                     return (available == n).then_some(());
                 }
-                1 => self.tables.fixed()?,
-                2 => self.tables.dynamic(b)?,
+                1 if self.fixed => {}
+                kind @ (1 | 2) => {
+                    self.cost += TABLES;
+                    self.fixed = false;
+                    if kind == 1 {
+                        self.tables.fixed()?
+                    } else {
+                        self.tables.dynamic(b)?
+                    }
+                    self.fast.build(&self.tables)?;
+                    self.fixed = kind == 1;
+                }
                 _ => return None,
             }
-            self.fast.build(&self.tables)?;
             self.active = true;
         }
         while *pos < stop {
@@ -369,13 +388,18 @@ pub struct InflateReader<'a> {
     remaining: usize,
     done: bool,
     valid: bool,
+    /// Con más `Decoder::cost` que esto, se para.
+    most: u64,
 }
 impl<'a> InflateReader<'a> {
     pub fn new(data: &'a [u8], max_out: usize) -> Self {
+        Self::open(data, max_out, u64::MAX)
+    }
+    fn open(data: &'a [u8], max_out: usize, most: u64) -> Self {
         // Un primer bloque sin comprimir puede empezar con un CMF aparente:
         // los cinco bits de relleno no tienen significado en DEFLATE crudo.
         let stored = data.len() >= 5 && data[0] & 6 == 0 && data[1] ^ data[3] == 255 && data[2] ^ data[4] == 255;
-        let mut reader = Self::start(data, max_out, header(data));
+        let mut reader = Self { most, ..Self::start(data, max_out, header(data)) };
         if data.len() < 2 || (reader.wrapped && !stored) {
             return reader;
         }
@@ -386,7 +410,7 @@ impl<'a> InflateReader<'a> {
                     return reader;
                 }
             }
-            return Self::start(data, max_out, false);
+            return reader.raw(max_out);
         }
         // CMF o FLG dañado. Si también podría ser crudo, dar prioridad a ese
         // formato cuando el primer trozo se puede leer correctamente.
@@ -397,12 +421,13 @@ impl<'a> InflateReader<'a> {
                     return reader;
                 }
             }
-            let mut repaired = Self::start(data, max_out, false);
+            let mut repaired = reader.raw(max_out);
             repaired.bits.pos = 16;
             repaired.damaged = true;
             if reader.end != 0 {
                 repaired.refill();
                 if !repaired.valid && repaired.end <= reader.end {
+                    reader.decoder.cost = repaired.decoder.cost;
                     return reader;
                 }
             }
@@ -424,7 +449,14 @@ impl<'a> InflateReader<'a> {
             remaining: max_out,
             done: dict || data.len() > usize::MAX / 8,
             valid: false,
+            most: u64::MAX,
         }
+    }
+    /// Desde el principio otra vez, sin cabecera. Lo gastado hasta aquí, gastado está.
+    fn raw(&self, max_out: usize) -> Self {
+        let mut reader = Self { most: self.most, ..Self::start(self.bits.data, max_out, false) };
+        reader.decoder.cost = self.decoder.cost;
+        reader
     }
     pub fn complete(&self) -> bool {
         self.valid && !self.damaged && self.start == self.end
@@ -451,6 +483,10 @@ impl<'a> InflateReader<'a> {
             if self.decoder.last && !self.decoder.active {
                 self.done = true;
                 self.valid = true;
+                break;
+            }
+            if self.decoder.cost > self.most {
+                self.done = true;
                 break;
             }
         }
@@ -489,19 +525,21 @@ impl Read for InflateReader<'_> {
 }
 
 fn collect(mut reader: InflateReader) -> Decoded {
-    let mut data = Vec::new();
+    let mut out = Decoded::default();
     while let Some(bytes) = reader.next_chunk() {
-        if data.try_reserve(bytes.len()).is_err() {
-            return Decoded { data, complete: false };
+        if out.data.try_reserve(bytes.len()).is_err() {
+            return out;
         }
-        data.extend_from_slice(bytes);
+        out.data.extend_from_slice(bytes);
     }
-    Decoded { data, complete: reader.complete() }
+    out.complete = reader.complete();
+    out.cost = if reader.decoder.cost > reader.most { UNPAYABLE } else { reader.decoder.cost };
+    out
 }
 
 /// zlib o DEFLATE crudo. Conserva el prefijo aunque falte el final o falle Adler-32.
 pub fn inflate(data: &[u8], max_out: usize) -> Decoded {
-    collect(InflateReader::new(data, max_out))
+    collect(InflateReader::open(data, max_out, MAX_COST))
 }
 
 /// Verifica el flujo por trozos sin retener la salida. Devuelve si está
@@ -519,10 +557,43 @@ pub fn inflate_counted(data: &[u8], max_out: usize) -> (bool, usize, usize) {
 fn raw_zlib_limit_checksum() {
     let z = [120, 156, 75, 76, 74, 78, 164, 18, 2, 0, 67, 89, 28, 183];
     for data in [&z[..], &z[2..10]] {
-        assert_eq!(inflate(data, 75), Decoded { data: b"abc".repeat(25), complete: true });
-        assert_eq!(inflate(data, 74), Decoded { data: b"abc".repeat(25)[..74].to_vec(), complete: false });
+        assert_eq!(inflate(data, 75), Decoded { data: b"abc".repeat(25), complete: true, cost: BLOCK + TABLES });
+        assert_eq!(
+            inflate(data, 74),
+            Decoded { data: b"abc".repeat(25)[..74].to_vec(), complete: false, cost: BLOCK + TABLES }
+        );
     }
-    assert_eq!(inflate(&z[..12], 100), Decoded { data: b"abc".repeat(25), complete: false });
+    assert_eq!(inflate(&z[..12], 100), Decoded { data: b"abc".repeat(25), complete: false, cost: BLOCK + TABLES });
+}
+
+/// Los códigos fijos no se montan en cada bloque, y lo que cuestan los demás se cuenta y tiene un tope.
+#[test]
+fn blocks_without_output() {
+    let repeat = |unit: u128, bits: usize, n: usize| {
+        let (mut out, mut acc, mut held) = (Vec::new(), 0u128, 0);
+        for _ in 0..n {
+            acc |= unit << held;
+            held += bits;
+            while held >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                held -= 8;
+            }
+        }
+        out
+    };
+    // Un millón de bloques fijos vacíos y otro de una letra: montando sus tablas en cada uno serían ocho segundos.
+    let now = std::time::Instant::now();
+    assert!(inflate(&repeat(2, 10, 1 << 20), 9).data.is_empty());
+    let letter = 2 | 0b00001010 << 3; // el código de un blanco, 0x50, del revés
+    assert_eq!(inflate(&repeat(letter, 18, 1 << 20), 1 << 21).data, vec![b' '; 1 << 20]);
+    assert!(now.elapsed().as_secs() < 3);
+    // El bloque dinámico más corto, que solo sabe acabar: longitudes 18 y 1 de un bit, 138 + 118 ceros y el 256.
+    let unit = 2 << 1 | 14 << 13 | 1 << 23 | 1 << 68 | (1 | 127 << 1 | 1 << 8 | 107 << 9) << 71;
+    let data = repeat(unit, 90, 100);
+    let all = inflate(&data, 9);
+    assert!(all.data.is_empty() && all.cost > 100 * 4000, "{}", all.cost);
+    assert_eq!(collect(InflateReader::open(&data, 9, 10 * 4000)).cost, UNPAYABLE);
 }
 
 mod ahead;

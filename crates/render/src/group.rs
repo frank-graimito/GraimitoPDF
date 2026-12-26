@@ -1,5 +1,6 @@
 //! Grupos de transparencia vistos desde el intérprete (§11.4 y §11.6.6): cuándo se abren, con qué estado y
 //! cuándo se pueden ahorrar. En la cinta son marcas alrededor de sus órdenes (`tape::Mark`).
+use crate::color::{INFLATE, price};
 use crate::interp::Interp;
 use crate::state::GState;
 use crate::tape::{Blend, Group, Mark, Tape};
@@ -9,10 +10,19 @@ use gr_doc::{Dict, Doc, Obj, Ref, Stream};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Números que se leen de una lista: ninguna de las que pasan por aquí puede tener más de 128 (un intervalo por cada una
+/// de las 64 entradas de una función), y la que se pase sigue teniendo un largo que no vale.
+pub(crate) const MAX_NUMBERS: usize = 256;
+
 /// Lista de números de un diccionario, con sus piezas indirectas resueltas; lo que no lo sea, NaN.
 pub(crate) fn numbers(doc: &Doc, d: &Dict, key: &[u8]) -> Result<Vec<f64>> {
+    first_numbers(doc, d, key, MAX_NUMBERS)
+}
+
+/// Como [`numbers`], con otro tope.
+pub(crate) fn first_numbers(doc: &Doc, d: &Dict, key: &[u8], max: usize) -> Result<Vec<f64>> {
     let a = doc.at(d, key)?;
-    a.as_array().unwrap_or(&[]).iter().map(|o| Ok(doc.resolve(o)?.as_f64().unwrap_or(f64::NAN))).collect()
+    a.as_array().unwrap_or(&[]).iter().take(max).map(|o| Ok(doc.resolve(o)?.as_f64().unwrap_or(f64::NAN))).collect()
 }
 
 /// ¿Es `path` un rectángulo que tapa `area` entera? Recortar con él no cambia nada, y cincuenta celdas
@@ -123,6 +133,7 @@ impl Interp<'_> {
             Some((head, tried)) => {
                 *tried = true;
                 let data = self.doc.stream(s, CACHED_CONTENT + 1)?;
+                self.budget.work(price(INFLATE * data.inflated))?;
                 let n = data.data.len();
                 if data.codec.is_none() && data.complete && n <= CACHED_CONTENT && self.fx.cached + n <= MAX_CACHED {
                     self.budget.take(n as u64)?;

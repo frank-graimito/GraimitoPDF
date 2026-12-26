@@ -1,12 +1,13 @@
 //! Color: de los objetos del fichero a `gr_paint::ColorSpace`, y operadores `g rg k cs sc scn` y sus parejas.
 //!
 //! Aquí vive también el único sitio que convierte una función PDF en `gr_psfn::FnSpec` ([`function`]).
-use crate::group::numbers;
+use crate::group::{MAX_NUMBERS, first_numbers, numbers};
 use crate::interp::{Interp, nums};
 use gr_base::{Budget, Error, Paint, Result, Solid};
 use gr_doc::{Bytes, Dict, Doc, Obj};
 use gr_paint::{ColorSpace, ColorSpec, Defaults};
 use gr_psfn::{FnSpec, Function};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -156,6 +157,7 @@ impl Interp<'_> {
             }
         } else {
             let inherited = key.is_null() && res.get(b"ColorSpace").is_none();
+            let before = self.budget.used().0;
             let category = self.resource_category(res, b"ColorSpace");
             let dict = match self.doc.at(category, b"ColorSpace")? {
                 Obj::Dict(d) => d,
@@ -189,6 +191,7 @@ impl Interp<'_> {
                 named: HashMap::new(),
             };
             self.colors.scopes.push(scope);
+            self.kept += self.budget.used().0.saturating_sub(before);
         }
         self.colors.scopes.last_mut().ok_or(BAD)
     }
@@ -264,7 +267,11 @@ impl Interp<'_> {
                         _ => Space::Color(make(&o)?),
                     })
                 };
-                optional(build())?.unwrap_or(Space::Unknown)
+                // Lo que ocupan sus funciones y tablas se queda en `colors`: no se va con la cinta.
+                let before = budget.used().0;
+                let space = optional(build())?.unwrap_or(Space::Unknown);
+                self.kept += budget.used().0.saturating_sub(before);
+                space
             }
         };
         if let (Some(id), true, Space::Color(cs)) = (id, plain, &space) {
@@ -343,10 +350,23 @@ pub(crate) fn optional<T>(value: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Unidades de `Budget` de un trabajo que tarda `ns` de reloj en un M1, a nanosegundo y medio cada una.
+pub(crate) fn price(ns: u64) -> u64 {
+    ns.saturating_mul(2) / 3
+}
+
+/// Lo que tarda en salir un byte de un filtro genérico, en nanosegundos: 0,3 si es todo ceros y uno o dos si se comprime
+/// poco, pero entonces el fichero tiene que traerlos.
+pub(crate) const INFLATE: u64 = 1;
+
 fn stream(doc: &Doc, budget: &Budget, o: &Obj, max: usize) -> Result<Vec<u8>> {
     let data = match o {
         Obj::Str(s) => std::borrow::Cow::Borrowed(&s[..]),
-        Obj::Stream(s) => doc.stream(s, max)?.data,
+        Obj::Stream(s) => {
+            let d = doc.stream(s, max)?;
+            budget.work(price(INFLATE * d.inflated))?;
+            d.data
+        }
         _ => return Err(BAD),
     };
     budget.work(data.len() as u64)?;
@@ -436,7 +456,7 @@ fn read(doc: &Doc, budget: &Budget, cache: &mut Colors, o: &Obj, named: &Dict, d
             tint: cache.function(doc, budget, a.get(3).ok_or(BAD)?)?,
         },
         b"DeviceN" => {
-            let names = params.as_array().ok_or(BAD)?.iter();
+            let names = params.as_array().filter(|a| a.len() <= MAX_NUMBERS).ok_or(BAD)?.iter();
             ColorSpec::DeviceN {
                 names: names.map(|n| Ok(doc.resolve(n)?.as_name().ok_or(BAD)?.to_vec())).collect::<Result<_>>()?,
                 alternate: inner(2)?,
@@ -464,10 +484,11 @@ impl Colors {
 
 /// Función PDF (§7.10) lista para evaluar.
 pub(crate) fn function(doc: &Doc, budget: &Budget, o: &Obj) -> Result<Function> {
-    let mut temporary = 0;
-    let f = fn_spec(doc, budget, o, 0, &mut 0, &mut temporary, &mut [None; MAX_NESTING + 1])
-        .and_then(|spec| Function::parse(&spec));
-    budget.give(temporary);
+    let temporary = Cell::new(0);
+    let f = fn_spec(doc, budget, o, 0, &mut 0, &temporary, &mut [None; MAX_NESTING + 1])
+        // Un tope de la función, y no de la página, solo la invalida a ella.
+        .and_then(|spec| Function::parse(&spec).map_err(|_| BAD));
+    budget.give(temporary.get());
     let f = f?;
     budget.take(f.bytes())?;
     budget.work(f.cost())?;
@@ -481,13 +502,13 @@ fn fn_spec(
     o: &Obj,
     depth: usize,
     count: &mut usize,
-    temporary: &mut u64,
+    temporary: &Cell<u64>,
     parents: &mut [Option<u32>],
 ) -> Result<FnSpec> {
     const BAD: Error = Error::Syntax("función");
     *count += 1;
     if depth > MAX_NESTING || *count > MAX_PIECES {
-        return Err(Error::Limit("funciones anidadas"));
+        return Err(BAD);
     }
     // Una pieza que se contiene es una función rota. No se ha agotado
     // el presupuesto de la página ni hay que desplegar sus demás ramas.
@@ -496,16 +517,26 @@ fn fn_spec(
         return Err(BAD);
     }
     parents[depth] = id;
-    budget.work(1)?;
+    budget.work(price(1000))?;
     let o = doc.resolve(o)?;
     let d = o.as_dict().ok_or(BAD)?;
-    let numbers = |key: &[u8]| numbers(doc, d, key);
+    // El doble de lo que ocupa cada lista, que está aquí y en la función que se hace con ella: cien mil piezas pueden citar
+    // la misma, y cada una guarda su copia.
+    let list = |key: &[u8], max: usize| -> Result<Vec<f64>> {
+        let v = first_numbers(doc, d, key, max)?;
+        let n = v.len() as u64;
+        budget.work(price(20 * n))?;
+        budget.take(16 * n)?;
+        temporary.set(temporary.get() + 16 * n);
+        Ok(v)
+    };
+    let numbers = |key: &[u8]| list(key, MAX_NUMBERS);
     let pairs = |key: &[u8]| Ok::<_, Error>(numbers(key)?.as_chunks::<2>().0.to_vec());
-    let mut data = || -> Result<Vec<u8>> {
+    let data = || -> Result<Vec<u8>> {
         let v = stream(doc, budget, &o, MAX_SAMPLES)?;
         let bytes = v.capacity() as u64;
         budget.take(bytes)?;
-        *temporary += bytes;
+        temporary.set(temporary.get() + bytes);
         Ok(v)
     };
     let (domain, range) = (pairs(b"Domain")?, pairs(b"Range")?);
@@ -535,7 +566,9 @@ fn fn_spec(
             for f in parts.as_array().ok_or(BAD)? {
                 functions.push(fn_spec(doc, budget, f, depth + 1, count, temporary, parents)?);
             }
-            FnSpec::Stitching { domain, range, functions, bounds: numbers(b"Bounds")?, encode: pairs(b"Encode")? }
+            // Un número por pieza y dos por pieza. Con más tampoco valen, así que basta con ver que sobran.
+            let (bounds, encode) = (list(b"Bounds", functions.len())?, list(b"Encode", 2 * functions.len())?);
+            FnSpec::Stitching { domain, range, functions, bounds, encode: encode.as_chunks::<2>().0.to_vec() }
         }
         4 => FnSpec::PostScript { domain, range, code: data()? },
         _ => return Err(BAD),
@@ -575,6 +608,8 @@ trailer << /Root 1 0 R >>
         it.color_op(b"cs", &[Obj::name(b"A")], res).unwrap();
         let bytes = budget.used().0;
         assert!(bytes > 0);
+        // Se queda al empezar otra época: no es de la cinta.
+        assert_eq!(it.on_tape(), 0);
         it.color_op(b"cs", &[Obj::name(b"B")], res).unwrap();
         assert_eq!(budget.used().0, bytes);
         budget.work(9999 - budget.used().1).unwrap();
@@ -582,6 +617,26 @@ trailer << /Root 1 0 R >>
         let tiny = Budget::new(1, 10000);
         let mut it = Interp::new(&doc, &tiny, Matrix::IDENTITY);
         assert!(matches!(it.space(&Obj::name(b"A"), res), Err(Error::Limit(_))));
+    }
+
+    /// Un tope de una función la invalida a ella, no a la página, y de una lista absurda no se lee más que lo que puede
+    /// valer.
+    #[test]
+    fn absurd_functions_are_only_lost() {
+        let nested = (4..70).map(|i| {
+            let next =
+                if i < 69 { format!("{} 0 R", i + 1) } else { "<< /FunctionType 2 /Domain [0 1] /N 1 >>".into() };
+            format!(
+                "{i} 0 obj << /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] /Functions [{next}] >> endobj\n"
+            )
+        });
+        let long = format!("70 0 obj << /FunctionType 2 /Domain [0 1] /N 1 /C0 [{}] >> endobj", "0 ".repeat(100_000));
+        let doc = document("", &(nested.collect::<String>() + &long));
+        for (n, room) in [(4, 1 << 20), (70, 100_000)] {
+            let budget = Budget::new(room, 1 << 20);
+            let lost = function(&doc, &budget, &Obj::Ref(gr_doc::Ref { num: n, r#gen: 0 }));
+            assert!(matches!(lost, Err(Error::Syntax(_))), "{n}: {:?}", lost.err());
+        }
     }
 
     #[test]

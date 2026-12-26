@@ -1,5 +1,5 @@
 //! Sombreados: operador `sh` y patrones de tipo 2 (§8.7.4), de los objetos del fichero a `gr_paint`.
-use crate::color::{Ink, Space};
+use crate::color::{INFLATE, Ink, Space, price};
 use crate::group::numbers;
 use crate::interp::Interp;
 use crate::tape::{Blend, Order, Shape};
@@ -14,8 +14,9 @@ const MAX_MESH: usize = 512 << 20;
 /// Antepasados de un recorte que se miran para saber qué parte de la página se ve: con menos, la caja sale
 /// mayor de lo justo, nunca menor.
 const MAX_CLIPS: usize = 64;
-/// Patrones recordados.
+/// Patrones recordados, y lo que ocupan sus mallas ya dibujadas.
 const MAX_CACHED: usize = 256;
+const MAX_BYTES: u64 = 64 << 20;
 /// Dónde puede caer algo que no se dibuja sobre la página, sino en una celda.
 const FAR: i32 = 1 << 14;
 
@@ -28,6 +29,8 @@ type Key = (u32, [u64; 6], [i32; 4]);
 #[derive(Default)]
 pub(crate) struct Shadings {
     patterns: HashMap<Key, Arc<dyn Paint>>,
+    /// Lo que se ha cobrado por ellos: siguen ahí al empezar otra época.
+    bytes: u64,
 }
 
 pub(crate) fn matrix(v: &[f64]) -> Option<Matrix> {
@@ -45,6 +48,10 @@ impl Paint for Faded {
     fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
         self.0.row(x, y, out);
         out.iter_mut().flatten().for_each(|v| *v *= self.1);
+    }
+
+    fn cost(&self) -> u64 {
+        self.0.cost().saturating_add(1)
     }
 }
 
@@ -141,14 +148,20 @@ impl Interp<'_> {
             None => {
                 let m = matrix(&numbers(self.doc, &d, b"Matrix")?).unwrap_or(Matrix::IDENTITY).then(&home);
                 let o = self.doc.at(&d, b"Shading")?;
+                let before = self.on_tape();
                 let Some(mut paint) = self.shading(&o, res, &m, area, true)? else { return Ok(false) };
                 if let Some(ca) = self.doc.at(&d, b"ExtGState")?.as_dict().and_then(|g| g.get(b"ca")?.as_f64()) {
                     paint = Arc::new(Faded(paint, ca.clamp(0.0, 1.0) as f32));
                 }
                 if let Some(k) = key {
-                    if self.shadings.patterns.len() >= MAX_CACHED {
+                    let bytes = self.on_tape().saturating_sub(before);
+                    if self.shadings.patterns.len() >= MAX_CACHED || self.shadings.bytes + bytes > MAX_BYTES {
                         self.shadings.patterns.clear();
+                        // Los que use la cinta se van con ella.
+                        self.kept -= std::mem::take(&mut self.shadings.bytes);
                     }
+                    self.kept += bytes;
+                    self.shadings.bytes += bytes;
                     self.shadings.patterns.insert(k, paint.clone());
                 }
                 paint
@@ -207,11 +220,14 @@ impl Interp<'_> {
             }
             self.colors.function(doc, self.budget, o)
         };
+        let before = self.budget.used().0;
         let functions = match doc.resolve(raw)? {
             Obj::Null => Vec::new(),
             Obj::Array(a) if a.len() <= 32 => a.iter().map(function).collect::<Result<_>>()?,
             _ => vec![function(raw)?],
         };
+        // Se quedan en `colors`: no se van con la cinta.
+        self.kept += self.budget.used().0.saturating_sub(before);
         let charge = |area: IRect, cost: u64| {
             self.budget.work(cost.saturating_mul(area.width() as u64).saturating_mul(area.height() as u64).div_ceil(16))
         };
@@ -254,7 +270,9 @@ impl Interp<'_> {
                     6 => MeshKind::Coons { flag_bits: bits(b"BitsPerFlag")? },
                     _ => MeshKind::Tensor { flag_bits: bits(b"BitsPerFlag")? },
                 };
-                let data = doc.stream(o.as_stream().ok_or(BAD)?, MAX_MESH)?.data.into_owned();
+                let data = doc.stream(o.as_stream().ok_or(BAD)?, MAX_MESH)?;
+                self.budget.work(price(INFLATE * data.inflated))?;
+                let data = data.data.into_owned();
                 let len = data.len() as u64;
                 self.budget.work(len)?;
                 let spec = MeshSpec {

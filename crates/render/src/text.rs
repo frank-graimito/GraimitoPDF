@@ -1,6 +1,7 @@
 //! Texto PDF (§9). `Tf` guarda el objeto, no su nombre: se puede heredar en un formulario
 //! con otros recursos. La fuente sólo se abre al mostrar la primera cadena.
 use super::{Blend, Interp, Order, Shape, StrokeStyle, matrix, nums};
+use crate::color::reading;
 use crate::specks::{Kind, SPECK, Specks};
 use crate::tape::FLAT;
 use gr_base::{Budget, FillRule, Matrix, Path, Point, Result, pool, try_vec};
@@ -310,8 +311,8 @@ impl Interp<'_> {
             let ahead = AtomicU64::new(self.text.ahead);
             pool::run(closed.len(), |i| {
                 if ahead.load(Relaxed) < MOST_AHEAD {
-                    let (size, font) = font_of(self.doc, &closed[i].1);
-                    ahead.fetch_add(price(size + EXTRA, &font), Relaxed);
+                    let ((size, lost), font) = font_of(self.doc, &closed[i].1);
+                    ahead.fetch_add(price(size + EXTRA, &font) + lost, Relaxed);
                 }
             });
             self.text.ahead = ahead.into_inner();
@@ -485,8 +486,8 @@ impl Fonts {
             i
         } else {
             let loaded = font_of(doc, dict);
-            let (kept, (size, font)) = (kept(&loaded) + 4 * key.len() + EXTRA, loaded);
-            budget.work(price(size + 4 * key.len() + EXTRA, &font))?;
+            let (kept, ((size, lost), font)) = (kept(&loaded) + 4 * key.len() + EXTRA, loaded);
+            budget.work(price(size + 4 * key.len() + EXTRA, &font) + lost)?;
             if self.size + kept > MAX_USED {
                 *self = Self { first: self.first + self.open.len(), ..Self::default() };
             }
@@ -548,12 +549,12 @@ const MAX_USED: usize = 256 << 20;
 // La identidad del Arc la da la caché de objetos de Doc, incluso para los diccionarios
 // directos. El Weak impide reutilizar su dirección y no retiene el documento. OnceLock
 // evita abrir dos veces la fuente si dos páginas la piden a la vez.
-type Loaded = (usize, Result<Arc<Font>>);
+type Loaded = ((usize, u64), Result<Arc<Font>>);
 type Entry = (Weak<Dict>, Arc<OnceLock<Loaded>>);
 static FONTS: LazyLock<Mutex<HashMap<usize, Entry>>> = LazyLock::new(Mutex::default);
 
 /// Lo que retiene en memoria.
-fn kept((size, font): &Loaded) -> usize {
+fn kept(((size, _), font): &Loaded) -> usize {
     size + font.as_ref().map_or(0, |f| f.tables())
 }
 
@@ -561,7 +562,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// La fuente y lo que ocupa su diccionario ya leído.
+/// La fuente, lo que ocupan sus flujos ya leídos y el trabajo de leerlos que no se ve en eso.
 fn font_of(doc: &Doc, dict: &Arc<Dict>) -> Loaded {
     let cell = {
         let mut cache = lock(&FONTS);
@@ -576,9 +577,11 @@ fn font_of(doc: &Doc, dict: &Arc<Dict>) -> Loaded {
         cache.entry(id).or_insert_with(|| (Arc::downgrade(dict), Arc::default())).1.clone()
     };
     cell.get_or_init(|| {
-        let mut spec = specification(doc, dict);
-        let cost =
+        let mut lost = 0;
+        let mut spec = specification(doc, dict, &mut lost);
+        let size =
             spec.program.iter().chain(&spec.cmap).chain(&spec.use_cmap).chain(&spec.to_unicode).map(|s| s.len()).sum();
+        let cost = (size, lost);
         if let Ok(f) = Font::load(&spec) {
             return (cost, Ok(Arc::new(f)));
         }
@@ -614,8 +617,11 @@ fn array<const N: usize>(doc: &Doc, items: &[Obj]) -> Option<[f64; N]> {
     Some(out)
 }
 
-fn bytes(doc: &Doc, s: &Stream, limit: usize) -> Option<Arc<[u8]>> {
-    let d = doc.stream(s, limit + 1).ok()?;
+/// Los datos de `s`. Suma a `lost` lo que se ha leído e inflado para nada: los filtros de en medio, y todo si falla.
+fn bytes(doc: &Doc, s: &Stream, limit: usize, lost: &mut u64) -> Option<Arc<[u8]>> {
+    let d = doc.stream(s, limit + 1);
+    *lost += reading(doc, s, d.as_ref().map_or(limit as u64, |d| d.inflated.saturating_sub(d.data.len() as u64)));
+    let d = d.ok()?;
     (d.data.len() <= limit && d.codec.is_none()).then(|| Arc::from(d.data.as_ref()))
 }
 
@@ -649,7 +655,7 @@ fn ranges<const N: usize>(doc: &Doc, obj: &Obj, mut add: impl FnMut(u16, u16, [f
     }
 }
 
-fn encoding(doc: &Doc, mut enc: Obj, spec: &mut FontSpec) {
+fn encoding(doc: &Doc, mut enc: Obj, spec: &mut FontSpec, lost: &mut u64) {
     if let Obj::Dict(d) = enc {
         spec.encoding = name(&doc.at(&d, b"BaseEncoding").unwrap_or_default());
         let diff = doc.at(&d, b"Differences").unwrap_or_default();
@@ -675,7 +681,7 @@ fn encoding(doc: &Doc, mut enc: Obj, spec: &mut FontSpec) {
             break;
         }
         seen.push(s.id);
-        let Some(data) = bytes(doc, s, 16 << 20) else { break };
+        let Some(data) = bytes(doc, s, 16 << 20, lost) else { break };
         if spec.cmap.is_none() {
             spec.cmap = Some(data);
         } else {
@@ -687,7 +693,7 @@ fn encoding(doc: &Doc, mut enc: Obj, spec: &mut FontSpec) {
     spec.encoding = name(&enc);
 }
 
-fn specification(doc: &Doc, root: &Dict) -> FontSpec {
+fn specification(doc: &Doc, root: &Dict, lost: &mut u64) -> FontSpec {
     let at = |d: &Dict, key: &[u8]| doc.at(d, key).unwrap_or_default();
     let child = at(root, b"DescendantFonts").as_array().and_then(|a| a.first()).and_then(|o| doc.resolve(o).ok());
     let d = child.as_ref().and_then(Obj::as_dict).unwrap_or(root);
@@ -697,8 +703,8 @@ fn specification(doc: &Doc, root: &Dict) -> FontSpec {
         first_char: at(d, b"FirstChar").as_int().and_then(|v| v.try_into().ok()).unwrap_or(0),
         dw: number(&at(d, b"DW")),
         dw2: at(d, b"DW2").as_array().and_then(|a| array(doc, a)),
-        cid_to_gid_map: at(d, b"CIDToGIDMap").as_stream().and_then(|s| bytes(doc, s, 2 << 16)),
-        to_unicode: at(root, b"ToUnicode").as_stream().and_then(|s| bytes(doc, s, 16 << 20)),
+        cid_to_gid_map: at(d, b"CIDToGIDMap").as_stream().and_then(|s| bytes(doc, s, 2 << 16, lost)),
+        to_unicode: at(root, b"ToUnicode").as_stream().and_then(|s| bytes(doc, s, 16 << 20, lost)),
         ..FontSpec::default()
     };
     if let Some(info) = at(d, b"CIDSystemInfo").as_dict() {
@@ -707,7 +713,7 @@ fn specification(doc: &Doc, root: &Dict) -> FontSpec {
     if spec.base_font.is_empty() {
         spec.base_font = name(&at(root, b"BaseFont"));
     }
-    encoding(doc, at(root, b"Encoding"), &mut spec);
+    encoding(doc, at(root, b"Encoding"), &mut spec, lost);
     if let Some(widths) = at(d, b"Widths").as_array() {
         spec.widths = try_vec(widths.len().min(256), 0.).unwrap_or_default();
         for (w, item) in spec.widths.iter_mut().zip(widths) {
@@ -732,7 +738,7 @@ fn specification(doc: &Doc, root: &Dict) -> FontSpec {
         }
         spec.program = [b"FontFile" as &[u8], b"FontFile2", b"FontFile3"]
             .into_iter()
-            .find_map(|key| at(fd, key).as_stream().and_then(|s| bytes(doc, s, 64 << 20)));
+            .find_map(|key| at(fd, key).as_stream().and_then(|s| bytes(doc, s, 64 << 20, lost)));
     }
     spec
 }

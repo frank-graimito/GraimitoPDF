@@ -13,6 +13,7 @@
 //!   modo Normal y sin máscara eso es asociativo y vuelve a ser una capa; si no, es una capa por orden.
 //!
 //! En cualquier otro caso, y si haría falta ampliar la textura, se ejecuta orden a orden.
+use crate::color::reading;
 use crate::interp::{Interp, price};
 use crate::state::{GState, MAX_DASH};
 use crate::tape::{Blend, Mark, Order, Shape, Tape};
@@ -134,7 +135,7 @@ impl Interp<'_> {
         // Lo corriente es que no invoque a nadie: entonces no hay nada que leer.
         if !forms.is_empty() {
             let data = self.doc.stream(s, MAX_SCAN)?;
-            self.budget.work(price(b' ', &data.data) / 8)?;
+            self.budget.work(price(b' ', &data.data) / 8 + reading(self.doc, s, data.inflated))?;
             let mut lx = Lexer::new(if data.codec.is_none() { &data.data } else { &[] }, 0);
             let mut last = None;
             loop {

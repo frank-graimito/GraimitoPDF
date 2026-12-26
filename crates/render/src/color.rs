@@ -359,12 +359,17 @@ pub(crate) fn price(ns: u64) -> u64 {
 /// poco, pero entonces el fichero tiene que traerlos.
 pub(crate) const INFLATE: u64 = 1;
 
+/// Trabajo de leer `s` y deshacer sus filtros, que han dado `inflated` bytes: los de en medio no se ven en lo que sale.
+pub(crate) fn reading(doc: &Doc, s: &gr_doc::Stream, inflated: u64) -> u64 {
+    price(INFLATE * (doc.stream_raw(s).len() as u64 + inflated))
+}
+
 fn stream(doc: &Doc, budget: &Budget, o: &Obj, max: usize) -> Result<Vec<u8>> {
     let data = match o {
         Obj::Str(s) => std::borrow::Cow::Borrowed(&s[..]),
         Obj::Stream(s) => {
             let d = doc.stream(s, max)?;
-            budget.work(price(INFLATE * d.inflated))?;
+            budget.work(reading(doc, s, d.inflated))?;
             d.data
         }
         _ => return Err(BAD),

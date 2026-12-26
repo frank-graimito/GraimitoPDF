@@ -333,9 +333,13 @@ fn text_inside_tilings_and_masks_does_not_move_the_line() {
     }
 }
 
+/// Una prueba que llena `FONTS` la vacía, y no puede coincidir con la que cuenta lo que hay dentro.
+static FLOOD: Mutex<()> = Mutex::new(());
+
 /// Nombrar fuentes sin usarlas no obliga a abrirlas todas: las que se adelantan tienen tope por lo que cuestan.
 #[test]
 fn fonts_opened_ahead_are_bounded() {
+    let _alone = lock(&FLOOD);
     let program = stream("", &" ".repeat(3 << 19));
     let font = "<< /Subtype /TrueType /BaseFont /Q /FontDescriptor << /FontFile2 5 0 R >> >>";
     let names = |k: &dyn Fn(usize) -> String| (0..60).map(k).collect::<String>();
@@ -359,6 +363,7 @@ fn fonts_opened_ahead_are_bounded() {
 /// Dos líneas de /W y /W2 son dos megas y medio de tablas: cuentan en lo que se tiene abierto.
 #[test]
 fn width_tables_count_as_open_fonts() {
+    let _alone = lock(&FLOOD);
     let doc = document(SIMPLE, "", &[]);
     let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
     let mut fonts = Fonts::default();

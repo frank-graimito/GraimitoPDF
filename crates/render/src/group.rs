@@ -1,6 +1,6 @@
 //! Grupos de transparencia vistos desde el intérprete (§11.4 y §11.6.6): cuándo se abren, con qué estado y
 //! cuándo se pueden ahorrar. En la cinta son marcas alrededor de sus órdenes (`tape::Mark`).
-use crate::color::{INFLATE, price};
+use crate::color::reading;
 use crate::interp::Interp;
 use crate::state::GState;
 use crate::tape::{Blend, Group, Mark, Tape};
@@ -133,7 +133,7 @@ impl Interp<'_> {
             Some((head, tried)) => {
                 *tried = true;
                 let data = self.doc.stream(s, CACHED_CONTENT + 1)?;
-                self.budget.work(price(INFLATE * data.inflated))?;
+                self.budget.work(reading(self.doc, s, data.inflated))?;
                 let n = data.data.len();
                 if data.codec.is_none() && data.complete && n <= CACHED_CONTENT && self.fx.cached + n <= MAX_CACHED {
                     self.budget.take(n as u64)?;

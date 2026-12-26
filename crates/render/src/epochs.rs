@@ -4,7 +4,7 @@
 use super::Interp;
 use super::marks::price;
 use super::pieces::{Device, Figs, Guess, Item, Piece, Texts, analyze};
-use crate::color::Space;
+use crate::color::{Space, reading};
 use crate::specks::{self, Kind, Specks};
 use crate::tape::{Canvas, Tape};
 use gr_base::{Error, IRect, Result, Solid, pool};
@@ -76,6 +76,8 @@ impl Interp<'_> {
             Some(data) => (data, false),
             None => self.doc.stream_deflated(s, MAX_WHOLE)?,
         };
+        // `price` solo ve lo que sale: esto es lo que se lee y lo que inflan los filtros de en medio.
+        self.budget.work(reading(self.doc, s, data.inflated))?;
         if data.codec.is_some() {
             return Ok(()); // un flujo de imagen no es contenido
         }

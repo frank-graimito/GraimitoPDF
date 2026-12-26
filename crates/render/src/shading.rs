@@ -1,5 +1,5 @@
 //! Sombreados: operador `sh` y patrones de tipo 2 (§8.7.4), de los objetos del fichero a `gr_paint`.
-use crate::color::{INFLATE, Ink, Space, price};
+use crate::color::{Ink, Space, reading};
 use crate::group::numbers;
 use crate::interp::Interp;
 use crate::tape::{Blend, Order, Shape};
@@ -267,8 +267,9 @@ impl Interp<'_> {
                     6 => MeshKind::Coons { flag_bits: bits(b"BitsPerFlag")? },
                     _ => MeshKind::Tensor { flag_bits: bits(b"BitsPerFlag")? },
                 };
-                let data = doc.stream(o.as_stream().ok_or(BAD)?, MAX_MESH)?;
-                self.budget.work(price(INFLATE * data.inflated))?;
+                let s = o.as_stream().ok_or(BAD)?;
+                let data = doc.stream(s, MAX_MESH)?;
+                self.budget.work(reading(doc, s, data.inflated))?;
                 let data = data.data.into_owned();
                 let len = data.len() as u64;
                 self.budget.work(len)?;

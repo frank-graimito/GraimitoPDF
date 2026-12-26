@@ -248,6 +248,21 @@ mod tests {
         assert!(used > 200 * 10_000 * 3 / 2, "{used}");
     }
 
+    /// Lo que inflan los filtros de en medio no se ve en lo que sale, y un flujo se puede citar miles de veces.
+    #[test]
+    fn discarded_bytes_are_paid() {
+        let blanks =
+            |dict: &str| format!("<<{dict}/Filter[/AHx/AHx]/Length 60000>>stream\n{}\nendstream", "20".repeat(30_000));
+        let used = work(&[blanks("/Subtype/Form/BBox[0 0 9 9]")], "/XObject<</X 5 0 R>>", "/X Do");
+        assert!(used >= 60_000, "{used}");
+        let font = |more: &str| {
+            let res = format!("/Font<</F<</Subtype/Type1/BaseFont/Helvetica{more}>>>>");
+            work(&[blanks("")], &res, "BT /F 9 Tf (a) Tj ET")
+        };
+        let (with, without) = (font("/ToUnicode 5 0 R"), font(""));
+        assert!(with >= without + 60_000, "{with} {without}");
+    }
+
     #[test]
     fn graphics_states_pay_for_their_lists() {
         for list in [format!("/D[[{}]0]", "1 ".repeat(5000)), format!("/BM[{}]", "/Nada ".repeat(5000))] {

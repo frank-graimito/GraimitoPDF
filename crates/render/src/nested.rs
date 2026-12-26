@@ -66,6 +66,9 @@ struct Calls {
     blends: bool,
 }
 
+/// Trabajo de colocar un formulario ya dibujado, y otro tanto por cada una de sus capas.
+const PLACE: u64 = 400;
+
 /// Un formulario dibujado: sus capas, de abajo arriba. Las de un formulario sin grupo traen su fusión.
 struct Drawn {
     layers: Vec<(Arc<Texture>, Option<Blend>)>,
@@ -227,6 +230,7 @@ impl Interp<'_> {
         if self.running.contains(&s.id.num) {
             return Ok(true); // se contiene a sí mismo: se omite
         }
+        self.budget.work(PLACE)?;
         let head = self.head(s)?;
         let Some(bbox) = head.bbox.as_ref().map(|p| p.bounds()).filter(|b| !b.is_empty()) else { return Ok(false) };
         let ctm = head.matrix.map_or(self.gs.ctm, |m| m.then(&self.gs.ctm));
@@ -291,6 +295,7 @@ impl Interp<'_> {
         let Some(drawn) = drawn else { return Ok(false) };
         let Some(inv) = ctm.invert().map(|m| m.then(&drawn.grid)) else { return Ok(false) };
         for (texture, blend) in &drawn.layers {
+            self.budget.work(PLACE)?;
             let b = texture.bounds;
             if b.is_empty() {
                 continue;

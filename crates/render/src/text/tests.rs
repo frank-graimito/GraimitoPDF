@@ -260,8 +260,8 @@ fn letters_are_charged_once_per_page_whatever_is_cached() {
     let (one, many) = (page(1, "(AB) Tj "), page(100, "(AB) Tj "));
     let first = charged(&one);
     assert_eq!(first, charged(&one));
-    // Repetirlas solo cuesta lo escrito: unas 75 unidades por línea.
-    assert!(charged(&many) - first < 10_000);
+    // Repetirlas solo cuesta lo escrito: unas 110 unidades por línea.
+    assert!(charged(&many) - first < 15_000);
     // Tampoco se vuelven a medir las ilegibles al cambiar el espaciado.
     let tiny = |n| charged(&page(n, "/F 0.5 Tf 0 Tc (AB) Tj 1 Tc (AB) Tj "));
     assert!(tiny(100) - tiny(1) < 40_000);

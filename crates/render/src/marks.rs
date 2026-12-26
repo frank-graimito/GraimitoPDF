@@ -91,8 +91,8 @@ impl Marks {
 }
 
 /// Trabajo de leer y ejecutar en serie una palabra que no es un número, un número y un delimitador (`crate::MAX_WORK`).
-pub(crate) const WORD: u64 = 24;
-const NUMBER: u64 = 4;
+pub(crate) const WORD: u64 = 19;
+const NUMBER: u64 = 6;
 const DELIMITER: u64 = 12;
 
 /// Lo que cuesta ejecutar el contenido `d`, en octavos de unidad, si detrás del byte `before`. Se cobra lo que hay
@@ -113,7 +113,7 @@ pub(crate) fn price(before: u8, d: &[u8]) -> u64 {
         n[1] += (start & !letter).count_ones() as u64;
         n[2] += (stop & !blank).count_ones() as u64;
     }
-    d.len() as u64 + 8 * (WORD * n[0] + NUMBER * n[1] + DELIMITER * n[2])
+    4 * d.len() as u64 + 8 * (WORD * n[0] + NUMBER * n[1] + DELIMITER * n[2])
 }
 
 /// Un operador que solo lleva números normales.
@@ -370,8 +370,8 @@ mod tests {
         for i in 1..text.len() {
             assert_eq!(price(b' ', &text[..i]) + price(text[i - 1], &text[i..]), whole, "{i}");
         }
-        assert_eq!(price(b' ', b"q 10 w"), 6 + 8 * (2 * WORD + NUMBER));
-        assert_eq!((price(b' ', &[b' '; 1000]), price(b' ', b"/A[]")), (1000, 4 + 8 * (WORD + 3 * DELIMITER)));
+        assert_eq!(price(b' ', b"q 10 w"), 24 + 8 * (2 * WORD + NUMBER));
+        assert_eq!((price(b' ', &[b' '; 1000]), price(b' ', b"/A[]")), (4000, 16 + 8 * (WORD + 3 * DELIMITER)));
     }
 
     /// Dos números de golpe son los mismos, bit a bit, que leídos por la biblioteca, y solo se renuncia a los raros.

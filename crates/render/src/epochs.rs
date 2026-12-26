@@ -352,6 +352,19 @@ mod tests {
     use super::*;
     use gr_base::{Budget, Matrix};
 
+    /// Cada operando enorme echa a los de antes: retenidos, unos cientos ocupan gigas.
+    #[test]
+    fn huge_operands_replace_each_other() {
+        let doc = gr_doc::Doc::from_bytes(b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj trailer<</Root 1 0 R>>".to_vec()).unwrap();
+        let budget = Budget::new(1 << 30, 1 << 30);
+        let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+        let mut ops = Vec::new();
+        it.run(format!("7 [{}] ", "0 ".repeat(1000)).repeat(9).as_bytes(), &Dict::default(), &mut ops, true).unwrap();
+        assert_eq!(ops.len(), 18);
+        assert_eq!(ops.iter().filter(|o| matches!(o, Obj::Array(_))).count(), 1);
+        assert_eq!(ops.iter().filter(|o| matches!(o, Obj::Null)).count(), 8);
+    }
+
     #[test]
     fn blanks_are_not_carried() {
         let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj trailer<</Root 1 0 R>>";

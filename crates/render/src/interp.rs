@@ -32,6 +32,14 @@ const STACK_SPARE: usize = 4 << 20;
 const MAX_OPERANDS: usize = 4096;
 /// Bytes de un operando escrito desde los que se considera grande.
 const BULKY: usize = 512;
+
+/// Leer las cadenas de `ops`, que van carácter a carácter: `marks::price` no sabe qué bytes son de una.
+fn idle_text(ops: &[Obj]) -> u64 {
+    let len = |o: &Obj| if let Obj::Str(s) = o { s.len() as u64 } else { 0 };
+    let all = ops.iter().map(|o| if let Obj::Array(a) = o { a.iter().map(len).sum() } else { len(o) });
+    all.sum::<u64>() * 3 / 2
+}
+
 /// Trabajo de buscar un recurso por su nombre y de ejecutar un formulario, aparte de su contenido (`crate::MAX_WORK`).
 const LOOKUP: u64 = 64;
 const CALL: u64 = 400;
@@ -194,7 +202,13 @@ impl<'a> Interp<'a> {
                 return Ok(safe);
             }
             match token {
-                Token::Eof => return Ok(content.len()),
+                Token::Eof => {
+                    // Un formulario que acaba sin operador se puede leer muchas veces.
+                    if last {
+                        self.budget.work(idle_text(ops))?;
+                    }
+                    return Ok(content.len());
+                }
                 Token::Keyword(b"true") => ops.push(Obj::Bool(true)),
                 Token::Keyword(b"false") => ops.push(Obj::Bool(false)),
                 Token::Keyword(b"null") => ops.push(Obj::Null),
@@ -206,6 +220,10 @@ impl<'a> Interp<'a> {
                             return Ok(safe);
                         }
                     } else {
+                        // Lo que se escribe ya se paga letra a letra, salvo que un tipo 3 anidado no llegue a dibujarse.
+                        if self.type3.active || !matches!(op, b"Tj" | b"TJ" | b"'" | b"\"") {
+                            self.budget.work(idle_text(ops))?;
+                        }
                         self.op(op, ops, res)?;
                     }
                     ops.clear();
@@ -225,6 +243,7 @@ impl<'a> Interp<'a> {
                                 _ => false,
                             };
                             if lx.pos - from > BULKY && bulky(&o) {
+                                self.budget.work(if let Obj::Str(_) = o { 0 } else { 8 * (lx.pos - from) as u64 })?;
                                 ops.iter_mut().filter(|o| bulky(o)).for_each(|o| *o = Obj::Null);
                             }
                             ops.push(o)
@@ -237,6 +256,7 @@ impl<'a> Interp<'a> {
                         return Ok(safe);
                     }
                     if ops.len() > MAX_OPERANDS {
+                        self.budget.work(idle_text(ops))?;
                         ops.clear();
                         (safe, kept) = (lx.pos, 0);
                     }
@@ -476,6 +496,12 @@ impl<'a> Interp<'a> {
         }
         let ops = std::mem::take(&mut self.grown);
         self.kept -= SEGMENT * ops; // el trazado pasa a ser de la cinta
+        if fill.is_none() && !stroke && self.clip.is_none() {
+            // Sin recorte no queda en ninguna parte: se cobra igual, pero ni se copia ni se suelta su memoria.
+            self.path.clear();
+            (self.cur, self.start) = (None, Point::default());
+            return Ok(());
+        }
         let path = Arc::new(std::mem::take(&mut self.path));
         (self.cur, self.start) = (None, Point::default());
         let clip = self.clip.take();

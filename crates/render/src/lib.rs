@@ -62,9 +62,9 @@ use gr_base::{Budget, Error, Matrix, Result};
 use gr_doc::{Doc, Page};
 
 /// Trabajo por página. **Una unidad vale 1,5 ns de reloj** en un M1 con todos sus núcleos, y agotarlo, unos 15 s: lo que
-/// se hace en serie cobra una por cada 1,5 ns, y lo que se reparte entre los hilos, una por cada 6 o 7 ns de procesador.
-/// Una palabra del contenido son 24 (`marks::price`); un píxel compuesto, 1; un byte inflado o un píxel decodificado, 1 o 2.
-/// Lo que más gasta de los corpus es un sombreado por función a página entera, con 3.100 millones: menos de la tercera parte.
+/// se hace en serie cobra una por cada 1,5 ns, y lo que se reparte, lo de la parte más cargada (`Budget::spread`).
+/// Una palabra del contenido son 19 (`marks::price`); un píxel compuesto, 4; un byte inflado o un píxel decodificado, 1 o 2.
+/// Lo que más gasta de los corpus es un mapa de un giga de contenido, con 3.300 millones: menos de la tercera parte.
 const MAX_WORK: u64 = 10_000_000_000;
 /// Memoria retenida por página (contenido inflado, cinta, pila de estados).
 const MAX_MEM: u64 = 1 << 30;
@@ -202,5 +202,104 @@ pub fn render(doc: &Doc, page: &Page, w: usize, h: usize, opts: &Options) -> Res
             tape.failed()?;
             canvas.finish()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Una página de 100 × 100 puntos con `content`, los recursos `res` y los objetos `objs`, numerados desde el 5.
+    fn doc(objs: &[String], res: &str, content: &str) -> Doc {
+        let mut pdf = format!(
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<<{res}>>>>endobj \
+             4 0 obj<</Length {}>>stream\n{content}\nendstream endobj ",
+            content.len()
+        );
+        for (i, o) in objs.iter().enumerate() {
+            pdf += &format!("{} 0 obj{o} endobj ", i + 5);
+        }
+        Doc::from_bytes((pdf + "trailer<</Root 1 0 R>>").into_bytes()).unwrap()
+    }
+
+    fn form(dict: &str, content: &str) -> String {
+        format!(
+            "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]{dict}/Length {}>>stream\n{content}\nendstream",
+            content.len()
+        )
+    }
+
+    /// Trabajo de interpretarla.
+    fn work(objs: &[String], res: &str, content: &str) -> u64 {
+        let (doc, budget) = (doc(objs, res, content), Budget::new(MAX_MEM, MAX_WORK));
+        interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+        budget.used().1
+    }
+
+    #[test]
+    fn cached_forms_pay_for_their_content_every_time() {
+        let forms = [form("", &" ".repeat(10_000))];
+        let used = work(&forms, "/XObject<</X 5 0 R>>", &"/X Do ".repeat(200));
+        assert!(used > 200 * 10_000 / 2, "{used}");
+        // Y las cadenas, que se leen carácter a carácter, aunque no lleguen a un operador.
+        let forms = [form("", &format!("({})", "a".repeat(10_000)))];
+        let used = work(&forms, "/XObject<</X 5 0 R>>", &"/X Do ".repeat(200));
+        assert!(used > 200 * 10_000 * 3 / 2, "{used}");
+    }
+
+    #[test]
+    fn graphics_states_pay_for_their_lists() {
+        for list in [format!("/D[[{}]0]", "1 ".repeat(5000)), format!("/BM[{}]", "/Nada ".repeat(5000))] {
+            let used = work(&[], &format!("/ExtGState<</G<<{list}>>>>"), &"/G gs ".repeat(100));
+            assert!(used > 100 * 5000 * 4, "{used}");
+        }
+    }
+
+    #[test]
+    fn plans_pay_for_every_form_they_visit() {
+        let names: String = (0..200).map(|i| format!("/F{i} 5 0 R")).collect();
+        let mut forms = vec![form("", "")];
+        forms.extend((0..50).map(|_| form(&format!("/Resources<</XObject<<{names}>>>>"), "/F0 Do")));
+        let roots: String = (0..50).map(|i| format!("/R{i} {} 0 R", i + 6)).collect();
+        let used =
+            work(&forms, &format!("/XObject<<{roots}>>"), &(0..50).map(|i| format!("/R{i} Do ")).collect::<String>());
+        assert!(used > 50 * 200 * 20, "{used}");
+    }
+
+    #[test]
+    fn textures_spend_the_page_budget() {
+        let cell = "1 0 0 rg 0 0 2 2 re f";
+        let pattern = format!(
+            "<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 3 3]/XStep 3/YStep 3/Matrix[.7 .7 -.7 .7 0 0]\
+             /Resources<<>>/Length {}>>stream\n{cell}\nendstream",
+            cell.len()
+        );
+        let used = work(&[pattern], "/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 0 0 100 100 re f");
+        assert!(used > 64 * 64, "{used}");
+    }
+
+    /// Miles de grupos abiertos a la vez son otras tantas capas en cada hilo: a partir de un tope, error limpio.
+    #[test]
+    fn nested_groups_run_out_of_memory_cleanly() {
+        let draw = |deep: usize| {
+            let forms: Vec<String> = (0..deep)
+                .map(|i| {
+                    let (next, call) = if i + 1 < deep { (i + 6, "/G gs /X Do") } else { (5, "/G gs 0 0 90 90 re f") };
+                    let res = format!("/Resources<</ExtGState<</G<</ca .5>>>>/XObject<</X {next} 0 R>>>>");
+                    form(&format!("/Group<</S/Transparency/I true>>{res}"), call)
+                })
+                .collect();
+            let doc = doc(&forms, "/ExtGState<</G<</ca .5>>>>/XObject<</X 5 0 R>>", "/G gs /X Do");
+            let budget = Budget::new(MAX_MEM, MAX_WORK);
+            let tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+            let area = gr_base::IRect::new(0, 0, 100, 100);
+            let (pre, mut layers) = (tape.prepare(&Matrix::IDENTITY, area), vec![gr_comp::Layer::new(area).unwrap()]);
+            // Sitio para diez capas.
+            let budget = Budget::new(10 * 16 * 100 * 100, MAX_WORK);
+            tape.draw_whole(&pre, area, &Matrix::IDENTITY, &mut layers, 0, &budget).map(|_| budget.used().0)
+        };
+        assert_eq!(draw(5), Ok(0));
+        assert_eq!(draw(40).err(), Some(Error::Limit("memoria de la página")));
     }
 }

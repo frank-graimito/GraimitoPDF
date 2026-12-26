@@ -1,13 +1,81 @@
 # GraimitoPDF
 
-Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia. Dibuja páginas a PPM con el protocolo
-de [PDF Arena](https://pdf-arena.com/), donde quiere competir; todavía no se ha presentado.
+> I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
+
+Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
+protocolo de [PDF Arena](https://pdf-arena.com/), donde quiere competir; todavía no se ha presentado.
 
 ```sh
-cargo build --release
-./target/release/graimito fichero.pdf 1008 salida 1 2   # salida_p1.ppm y salida_p2.ppm
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.2 --locked graimito
+graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
-Cómo está hecho: [ARCHITECTURE.md](ARCHITECTURE.md). Estado: [STATUS.md](STATUS.md). Plan: [ROADMAP.md](ROADMAP.md).
+Hace falta Rust 1.100 o posterior. Se desarrolla y se mide en macOS; para Linux compila, pero no se ha probado.
 
-Licencia: MIT o Apache-2.0, a elección de quien lo use.
+## Qué sabe hacer
+
+- **Dibujo**: rellenos y trazos de área exacta, recortes, sombreados de los siete tipos, mosaicos, los 16 modos de fusión, grupos y máscaras suaves.
+- **Texto**: TrueType (con sus instrucciones), CFF, Type 1 y Type 3. Si el PDF no trae la fuente, usa la del sistema o las que lleva dentro.
+- **Imágenes**: JPEG, JPEG 2000, JBIG2 y CCITT, con códecs propios.
+- **Ficheros**: Flate en paralelo, LZW, Brotli, cifrado con contraseña vacía, anotaciones, capas y reparación de documentos rotos.
+- **El dibujo es el mismo con cualquier número de hilos**: nada se decide por el reloj.
+- **Entrada hostil**: memoria y trabajo contados por página. Ante un fichero malicioso da un error limpio en vez de colgarse; las excepciones conocidas están en `STATUS.md`.
+
+No es un visor con ventana, no edita ni extrae texto.
+
+## Cómo va
+
+Versión 0.1.2, medida el 26-12-2026 en un Mac M2 de 8 GB con el corpus y las reglas de la arena de ese día. No son resultados oficiales.
+
+| Prueba | Resultado |
+|---|---:|
+| Monstruos: las 16 sesiones | 16/16 |
+| Conformidad | 99/99 |
+| Ficheros hostiles | 142/142 |
+| PDFs corrientes generados | 320/320 |
+| Páginas de la colección de pdf.js | 790/795 |
+| Páginas de PDFs de internet | 2.425/2.429 |
+| Tiempo de las 16 sesiones | 12,5 s |
+| Memoria máxima en las 16 | 465 MB |
+
+De las nueve páginas que faltan, en ocho no coinciden los tres motores que hacen aquí de jueces, así que no se pueden dar por buenas ni por malas.
+La otra es el grosor de una línea fina.
+
+Son unas 45.000 líneas de Rust en 12 crates, más 8.400 de pruebas (361). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+
+## Cómo se ha hecho
+
+El proyecto nació en parte para aprender a usar bien [Orca](https://github.com/stablyai/orca), que lanza y coordina agentes de programación en
+paralelo. El código lo han escrito agentes; una persona ha puesto el objetivo, los límites y las decisiones importantes. De la primera línea a la
+v0.1.2 ha pasado poco más de un día.
+
+1. **El prompt.** Un documento de contexto (reglas de la arena, metas, qué no se puede hacer) y un encargo: que un agente, Claude Code, llevara la
+   dirección técnica en bucle y preguntara solo lo importante.
+2. **Los encargos.** Ese agente coordinador ha escrito 49, uno por problema. Casi todos llevan lo mismo: la medida de partida, la meta con un número,
+   qué leer antes, qué ficheros tocar, qué se probó ya sin éxito, cómo comprobarlo y cuándo parar. «No se puede, y por esto» también es una respuesta válida.
+3. **Orca.** Cada encargo es un trabajador con su rama y su *worktree*, hasta cuatro a la vez, con Claude, Codex o Cursor. Al acabar avisa al
+   coordinador, que lee el cambio, pasa las pruebas y lo integra. Una cola propia ([scripts/turno.py](scripts/turno.py)) reparte la máquina, para que
+   nadie compile mientras otro mide.
+4. **Modelos compitiendo.** En las funciones PostScript, dos modelos hicieron el mismo encargo por separado y se quedó el más rápido, tras enfrentar
+   uno con otro en 40.000 programas al azar.
+5. **Revisión.** Cuatro rondas de agentes que buscan fallos en el código nuevo y otros que intentan refutarlos: 36 confirmados, 34 arreglados y dos
+   aceptados. Es lo que más ha servido.
+
+El repositorio se publica con el trabajo ya integrado; las ramas de los agentes no se suben.
+
+## Reglas de la casa
+
+- **Nada de reconocer la prueba**: ni semillas, ni nombres de fichero, ni documentos concretos. Cada atajo comprueba una propiedad de los datos y, si no
+  se cumple, sigue el camino general.
+- **Nada de código ajeno**: toda idea, tabla o dato de otros está apuntado en [NOTICE.md](NOTICE.md); entre ellos, los de H1st0ry PDF (MIT o Apache-2.0).
+- **Los intentos fallidos también se guardan**, con sus números, en [DECISIONS.md](DECISIONS.md).
+
+## Más
+
+- [ARCHITECTURE.md](ARCHITECTURE.md): módulos, contratos y reglas numéricas.
+- [ROADMAP.md](ROADMAP.md): plan y criterios para cerrar cada parte.
+- [AGENTS.md](AGENTS.md): las instrucciones que siguen los agentes.
+
+## Licencia
+
+MIT o Apache-2.0, a elección de quien lo use. Las fuentes que lleva dentro, Liberation y Noto, van con la SIL Open Font License 1.1.

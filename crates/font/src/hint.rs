@@ -1460,7 +1460,7 @@ mod tests {
         let glyphs = [simple_glyph(&SQUARE, &[]), composite(&[0], &slow)];
         let data = font_glyphs(&glyphs, &[0xB0, 0, 0x2C, 0x2D], &[], &[]);
         let spec = crate::FontSpec { subtype: "CIDFontType2".into(), program: Some(data.into()), ..Default::default() };
-        let font = crate::Font::load(&spec).unwrap();
+        let font = crate::Font::load(&spec, &mut 0).unwrap();
         // Cada letra cuesta lo mismo se haya sacado ya o no: 32 pasos, un contorno y cuatro puntos.
         let plain = font.drawn(0);
         assert_eq!((plain.glyph, plain.font), (37 * crate::STEP, 0));

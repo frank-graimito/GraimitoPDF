@@ -374,7 +374,7 @@ fn width_tables_count_as_open_fonts() {
         );
         let Obj::Dict(d) = gr_doc::Lexer::new(text.as_bytes(), 0).object(true).unwrap() else { panic!() };
         fonts.open(&doc, &d, &budget).unwrap();
-        let held: usize = fonts.open.iter().map(|f| f.font.tables()).sum();
+        let held: usize = fonts.open.iter().map(|f| f.font.tables).sum();
         assert!(held <= MAX_USED, "{i}: {held}");
     }
     assert!(fonts.first > 0);
@@ -388,4 +388,49 @@ fn letters_waiting_to_be_drawn_take_memory() {
     let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
     crate::interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
     assert!(budget.used().0 >= 24 * n as u64, "{}", budget.used().0);
+}
+
+/// Las listas de una fuente se recorren enteras aunque de ellas solo valgan 256 nombres, y las comparten miles de fuentes.
+#[test]
+fn shared_lists_are_paid_for_by_each_font() {
+    let page = |kind: &str, list: &str| {
+        let fonts = (0..20).map(|i| format!("/F{i} << {kind} /X {i} >> ")).collect::<String>();
+        let shows = (0..20).map(|i| format!("/F{i} 9 Tf (a) Tj ")).collect::<String>();
+        charged(&document(&format!("/Font << {fonts} >>"), &format!("BT {shows} ET"), &[list]))
+    };
+    let simple = "/Subtype /Type1 /BaseFont /Courier /Encoding << /Differences 5 0 R >>";
+    let names = page(simple, &format!("[{}]", "0 /a ".repeat(5000))) - page(simple, "[0 /a]");
+    assert!(names > 20 * 9000 * ITEM, "{names}");
+    let wide = "/Subtype /Type0 /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType2 /W 5 0 R >>]";
+    let widths = page(wide, &format!("[{}]", "0 0 9 ".repeat(5000))) - page(wide, "[0 0 9]");
+    assert!(widths > 20 * 14_000 * ITEM, "{widths}");
+}
+
+/// Un programa Type 1 con una letra, la `a`, de 48.000 tramos que van y vienen.
+fn heavy() -> String {
+    let line = [[189u8, 189, 89, 89].repeat(12), vec![6]].concat(); // 50 50 -50 -50 … hlineto
+    let glyph = [&[139, 139, 13, 139, 139, 21][..], &line.repeat(1000), &[9, 14]].concat();
+    let head = format!("%!PS\n/lenIV -1 def\n/CharStrings 1\n/a {} RD ", glyph.len());
+    let hex = [head.as_bytes(), &glyph, b" ND\n"].concat().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    stream("/Filter /ASCIIHexDecode", &hex)
+}
+
+/// Cada fuente abierta guarda los contornos que ha sacado: miles de letras de cien mil tramos son gigas.
+#[test]
+fn outlines_count_as_open_fonts() {
+    let _alone = lock(&FLOOD);
+    let doc = document(SIMPLE, "", &[&heavy()]);
+    let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    let mut stamps = run::Stamps::default();
+    for i in 0..200 {
+        let text = format!("<</Subtype/Type1/FirstChar 97/Widths[9]/X {i}/FontDescriptor<</Flags 4/FontFile 5 0 R>>>>");
+        let Obj::Dict(d) = gr_doc::Lexer::new(text.as_bytes(), 0).object(true).unwrap() else { panic!() };
+        let (owner, face) = stamps.fonts.open(&doc, &d, &budget).unwrap();
+        let gid = face.decode(b"a").next().unwrap().gid;
+        let path = stamps.outline(&face, owner, gid, &budget).unwrap().unwrap();
+        assert!(path.len() > 48_000);
+        assert!(40 * path.len() * stamps.fonts.open.len() <= MAX_USED + 40 * path.len(), "{i}");
+        // Y los retiene la cinta hasta que se dibujen: a partir de ahí, también se cobran.
+        assert!(budget.used().0 as usize + MAX_USED >= 40 * (i + 1) * path.len(), "{i}");
+    }
 }

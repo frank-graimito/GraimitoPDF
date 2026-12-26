@@ -224,9 +224,9 @@ impl Interp<'_> {
             }
             let Some(bytes) = item.as_str() else { continue };
             if procs.is_none() && ts.mode >= 4 && !bytes.is_empty() {
-                self.text.clip.get_or_insert_with(Path::new);
+                self.text.clip.get_or_insert_with(Default::default);
             }
-            self.budget.work(LETTER * bytes.len() as u64)?;
+            self.budget.work((LETTER + face.search) * bytes.len() as u64)?;
             for glyph in face.decode(bytes) {
                 let word = if glyph.code_len == 1 && face.is_space(glyph.code) { ts.word_space } else { 0. };
                 if let Some(p) = &procs {
@@ -311,8 +311,8 @@ impl Interp<'_> {
             let ahead = AtomicU64::new(self.text.ahead);
             pool::run(closed.len(), |i| {
                 if ahead.load(Relaxed) < MOST_AHEAD {
-                    let ((size, lost), font) = font_of(self.doc, &closed[i].1);
-                    ahead.fetch_add(price(size + EXTRA, &font) + lost, Relaxed);
+                    let ((size, lost), _) = font_of(self.doc, &closed[i].1);
+                    ahead.fetch_add(price(size + EXTRA) + lost, Relaxed);
                 }
             });
             self.text.ahead = ahead.into_inner();
@@ -487,7 +487,7 @@ impl Fonts {
         } else {
             let loaded = font_of(doc, dict);
             let (kept, ((size, lost), font)) = (kept(&loaded) + 4 * key.len() + EXTRA, loaded);
-            budget.work(price(size + 4 * key.len() + EXTRA, &font) + lost)?;
+            budget.work(price(size + 4 * key.len() + EXTRA) + lost)?;
             if self.size + kept > MAX_USED {
                 *self = Self { first: self.first + self.open.len(), ..Self::default() };
             }
@@ -536,9 +536,9 @@ const LETTER: u64 = 24;
 /// Lo que ocupan, además de sus flujos, las tablas de una fuente abierta.
 const EXTRA: usize = 1 << 14;
 
-/// Trabajo de abrir una fuente que ocupa `size`. Interpretar un programa pequeño cuesta más por byte.
-fn price(size: usize, font: &Result<Arc<Font>>) -> u64 {
-    (size + 15 * size.min(1 << 20)) as u64 + font.as_ref().map_or(0, |f| f.work)
+/// Trabajo de abrir una fuente que ocupa `size`, aparte del que dé ella. Interpretar un programa pequeño cuesta más por byte.
+fn price(size: usize) -> u64 {
+    (size + 15 * size.min(1 << 20)) as u64
 }
 
 /// Bytes de fuentes abiertas que retiene `FONTS`, y los que retiene una página: volver a abrir las que está usando se
@@ -555,14 +555,14 @@ static FONTS: LazyLock<Mutex<HashMap<usize, Entry>>> = LazyLock::new(Mutex::defa
 
 /// Lo que retiene en memoria.
 fn kept(((size, _), font): &Loaded) -> usize {
-    size + font.as_ref().map_or(0, |f| f.tables())
+    size + font.as_ref().map_or(0, |f| f.tables)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// La fuente, lo que ocupan sus flujos ya leídos y el trabajo de leerlos que no se ve en eso.
+/// La fuente, lo que ocupan sus flujos ya leídos y el trabajo de abrirla que no se ve en eso.
 fn font_of(doc: &Doc, dict: &Arc<Dict>) -> Loaded {
     let cell = {
         let mut cache = lock(&FONTS);
@@ -581,22 +581,21 @@ fn font_of(doc: &Doc, dict: &Arc<Dict>) -> Loaded {
         let mut spec = specification(doc, dict, &mut lost);
         let size =
             spec.program.iter().chain(&spec.cmap).chain(&spec.use_cmap).chain(&spec.to_unicode).map(|s| s.len()).sum();
-        let cost = (size, lost);
-        if let Ok(f) = Font::load(&spec) {
-            return (cost, Ok(Arc::new(f)));
-        }
-        // Si falla el programa, conservar la codificación y los avances de la página.
-        spec.program = None;
-        let fallback = Font::load(&spec)
+        // Cada intento se paga, también los que no dan una fuente.
+        let mut load = |spec: &FontSpec| Font::load(spec, &mut lost);
+        let font = load(&spec)
+            .or_else(|_| {
+                // Si falla el programa, conservar la codificación y los avances de la página.
+                spec.program = None;
+                load(&spec)
+            })
             .or_else(|_| {
                 spec.to_unicode = None;
-                Font::load(&spec)
+                load(&spec)
             })
-            .or_else(|_| {
-                Font::load(&FontSpec { subtype: spec.subtype, base_font: spec.base_font, ..FontSpec::default() })
-            })
+            .or_else(|_| load(&FontSpec { subtype: spec.subtype, base_font: spec.base_font, ..FontSpec::default() }))
             .map(Arc::new);
-        (cost, fallback)
+        ((size, lost), font)
     })
     .clone()
 }
@@ -609,15 +608,25 @@ fn number(o: &Obj) -> Option<f64> {
     o.as_f64().filter(|n| n.is_finite())
 }
 
-fn array<const N: usize>(doc: &Doc, items: &[Obj]) -> Option<[f64; N]> {
+/// Unidades de `Budget` por elemento de una lista de una fuente, y además si es una cita: detrás puede haber otras sesenta.
+const ITEM: u64 = 8;
+const CHAIN: u64 = 1000;
+
+/// `o`, resuelto. Suma a `lost` lo que cuesta: la misma lista puede servir a miles de fuentes, y cada una la recorre.
+fn look(doc: &Doc, o: &Obj, lost: &mut u64) -> Obj {
+    *lost += ITEM + if matches!(o, Obj::Ref(_)) { CHAIN } else { 0 };
+    doc.resolve(o).unwrap_or_default()
+}
+
+fn array<const N: usize>(doc: &Doc, items: &[Obj], lost: &mut u64) -> Option<[f64; N]> {
     let mut out = [0.; N];
     for (item, v) in items.get(..N)?.iter().zip(&mut out) {
-        *v = number(&doc.resolve(item).ok()?)?;
+        *v = number(&look(doc, item, lost))?;
     }
     Some(out)
 }
 
-/// Los datos de `s`. Suma a `lost` lo que se ha leído e inflado para nada: los filtros de en medio, y todo si falla.
+/// Los datos de `s`. Suma a `lost` lo que se ha leído e inflado sin quedárselo: los filtros de en medio, y todo si falla.
 fn bytes(doc: &Doc, s: &Stream, limit: usize, lost: &mut u64) -> Option<Arc<[u8]>> {
     let d = doc.stream(s, limit + 1);
     *lost += reading(doc, s, d.as_ref().map_or(limit as u64, |d| d.inflated.saturating_sub(d.data.len() as u64)));
@@ -627,26 +636,24 @@ fn bytes(doc: &Doc, s: &Stream, limit: usize, lost: &mut u64) -> Option<Arc<[u8]
 
 /// `W` y `W2` tienen las mismas dos formas: [inicio [lista]] o [inicio fin valor].
 /// Un rango nunca se expande aquí; gr-font limita y cobra el trabajo de los solapamientos.
-fn ranges<const N: usize>(doc: &Doc, obj: &Obj, mut add: impl FnMut(u16, u16, [f64; N])) {
+fn ranges<const N: usize>(doc: &Doc, obj: &Obj, lost: &mut u64, mut add: impl FnMut(u16, u16, [f64; N])) {
     let mut items = obj.as_array().unwrap_or_default();
     let mut left = 1_000_000usize;
     while let [first, next, rest @ ..] = items {
-        let Some(start) = doc.resolve(first).ok().and_then(|v| v.as_int()).and_then(|v| u16::try_from(v).ok()) else {
-            break;
-        };
-        let Ok(next) = doc.resolve(next) else { break };
+        let Some(start) = look(doc, first, lost).as_int().and_then(|v| u16::try_from(v).ok()) else { break };
+        let next = look(doc, next, lost);
         if let Some(list) = next.as_array() {
             for (cid, chunk) in (start..=u16::MAX).zip(list.as_chunks::<N>().0) {
                 let Some(n) = left.checked_sub(1) else { return };
                 left = n;
-                if let Some(v) = array(doc, chunk) {
+                if let Some(v) = array(doc, chunk, lost) {
                     add(cid, cid, v);
                 }
             }
             items = rest;
         } else {
             let Some(end) = next.as_int().and_then(|v| u16::try_from(v).ok()) else { break };
-            let Some(v) = array(doc, rest) else { break };
+            let Some(v) = array(doc, rest, lost) else { break };
             let Some(n) = left.checked_sub(1) else { break };
             left = n;
             add(start, end, v);
@@ -662,15 +669,15 @@ fn encoding(doc: &Doc, mut enc: Obj, spec: &mut FontSpec, lost: &mut u64) {
         let mut names = [const { None }; 256];
         let mut code = 0usize;
         for item in diff.as_array().unwrap_or_default() {
-            let v = doc.resolve(item).unwrap_or_default();
+            let v = look(doc, item, lost);
             if let Some(i) = v.as_int() {
                 code = usize::try_from(i).unwrap_or(256);
             } else if let Some(slot) = names.get_mut(code) {
-                *slot = Some(name(&v));
+                *slot = Some(v);
                 code += 1;
             }
         }
-        spec.differences = names.into_iter().enumerate().filter_map(|(i, n)| Some((i as u8, n?))).collect();
+        spec.differences = names.into_iter().enumerate().filter_map(|(i, v)| Some((i as u8, name(&v?)))).collect();
         return;
     }
     // /UseCMap puede ser otro flujo o un nombre. El `usecmap` dentro del
@@ -702,7 +709,7 @@ fn specification(doc: &Doc, root: &Dict, lost: &mut u64) -> FontSpec {
         base_font: name(&at(d, b"BaseFont")),
         first_char: at(d, b"FirstChar").as_int().and_then(|v| v.try_into().ok()).unwrap_or(0),
         dw: number(&at(d, b"DW")),
-        dw2: at(d, b"DW2").as_array().and_then(|a| array(doc, a)),
+        dw2: at(d, b"DW2").as_array().and_then(|a| array(doc, a, lost)),
         cid_to_gid_map: at(d, b"CIDToGIDMap").as_stream().and_then(|s| bytes(doc, s, 2 << 16, lost)),
         to_unicode: at(root, b"ToUnicode").as_stream().and_then(|s| bytes(doc, s, 16 << 20, lost)),
         ..FontSpec::default()
@@ -717,11 +724,11 @@ fn specification(doc: &Doc, root: &Dict, lost: &mut u64) -> FontSpec {
     if let Some(widths) = at(d, b"Widths").as_array() {
         spec.widths = try_vec(widths.len().min(256), 0.).unwrap_or_default();
         for (w, item) in spec.widths.iter_mut().zip(widths) {
-            *w = doc.resolve(item).ok().and_then(|v| number(&v)).unwrap_or(0.);
+            *w = number(&look(doc, item, lost)).unwrap_or(0.);
         }
     }
-    ranges(doc, &at(d, b"W"), |lo, hi, [w]| spec.w.push((lo, hi, w)));
-    ranges(doc, &at(d, b"W2"), |lo, hi, w| spec.w2.push((lo, hi, w)));
+    ranges(doc, &at(d, b"W"), lost, |lo, hi, [w]| spec.w.push((lo, hi, w)));
+    ranges(doc, &at(d, b"W2"), lost, |lo, hi, w| spec.w2.push((lo, hi, w)));
     if let Some(fd) = at(d, b"FontDescriptor").as_dict() {
         let num = |key: &[u8]| number(&at(fd, key)).unwrap_or(0.);
         spec.descriptor = FontDescriptor {
@@ -731,7 +738,7 @@ fn specification(doc: &Doc, root: &Dict, lost: &mut u64) -> FontSpec {
             missing_width: number(&at(fd, b"MissingWidth")),
             ascent: num(b"Ascent"),
             descent: num(b"Descent"),
-            bbox: at(fd, b"FontBBox").as_array().and_then(|a| array(doc, a)).unwrap_or_default(),
+            bbox: at(fd, b"FontBBox").as_array().and_then(|a| array(doc, a, lost)).unwrap_or_default(),
         };
         if spec.base_font.is_empty() {
             spec.base_font = name(&at(fd, b"FontName"));

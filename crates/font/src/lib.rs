@@ -87,7 +87,7 @@ enum Source {
 }
 
 impl Source {
-    fn load(spec: &FontSpec, choice: &Choice) -> Result<Self> {
+    fn load(spec: &FontSpec, choice: &Choice, work: &mut u64) -> Result<Self> {
         if spec.subtype == "Type3" {
             return Ok(Self::Type3);
         }
@@ -121,6 +121,7 @@ impl Source {
         } else if data.first() == Some(&1) {
             Program::cff(data.clone())
         } else {
+            *work += TYPE1 * data.len() as u64;
             Program::type1(data)
         };
         ps.map(|p| Self::PostScript(Box::new(p))).ok_or(Error::Syntax("programa de fuente"))
@@ -156,10 +157,8 @@ type Hints = Option<(Option<hint::Engine>, u32)>;
 /// Unidades de `Budget` por paso de instrucción o punto leído: el peor cuesta unos 10 ns, y `gr_render` da
 /// 4.000 millones por página, unos 2 s. Una letra corriente son unos 100 pasos: caben dos millones.
 const STEP: u64 = 20;
-/// Por ancho de /W o /W2, que hay que ir a buscar al documento.
-const WIDTH: u64 = 32;
-/// Por byte de CMap, además del que ya se cobra por su tamaño: se trocea en palabras.
-const CMAP: u64 = 3;
+/// Por byte de un programa Type 1, además del que ya se cobra por su tamaño: se trocea en palabras dos veces.
+const TYPE1: u64 = 7;
 
 struct Composite {
     map: CMap,
@@ -178,21 +177,29 @@ pub struct Font {
     alternate: HashMap<u8, &'static [u8]>,
     names: Vec<String>,
     substitute: bool,
-    /// Trabajo de abrirla que su tamaño no dice, en unidades de `Budget`: las letras que hubo que medir, las tablas de
-    /// anchos y lo que un CMap cuesta por byte más que un programa.
-    pub work: u64,
+    /// Bytes que ocupa abierta, aparte de sus flujos: una línea de /W hace tablas de 65.536 anchos, y otra de /Subrs, un
+    /// índice igual de largo.
+    pub tables: usize,
+    /// Trabajo por byte de texto de buscar sus letras en los CMap, en unidades de `Budget`.
+    pub search: u64,
     cache: Mutex<Cache>,
     hints: Mutex<Hints>,
 }
 
 /// Construye una tabla de como máximo 65536 entradas sin coste cuadrático por rangos solapados.
-fn expand<T: Copy, U: Copy>(ranges: &[(u16, u16, T)], default: U, convert: impl Fn(T) -> U) -> Result<Vec<U>> {
+fn expand<T: Copy, U: Copy>(
+    ranges: &[(u16, u16, T)],
+    default: U,
+    convert: impl Fn(T) -> U,
+    cost: &mut u64,
+) -> Result<Vec<U>> {
     let Some(end) = ranges.iter().map(|r| usize::from(r.1)).max() else { return Ok(vec![]) };
     let mut out = try_vec(end + 1, default)?;
     let mut work = 4_000_000usize;
     for &(a, b, v) in ranges {
         if let Some(slice) = out.get_mut(usize::from(a)..=usize::from(b)) {
             work = work.checked_sub(slice.len()).ok_or(Error::Limit("rangos de anchos"))?;
+            *cost += size_of_val(slice) as u64 / 64;
             slice.fill(convert(v));
         }
     }
@@ -200,7 +207,9 @@ fn expand<T: Copy, U: Copy>(ranges: &[(u16, u16, T)], default: U, convert: impl 
 }
 
 impl Font {
-    pub fn load(spec: &FontSpec) -> Result<Self> {
+    /// Suma a `work` el trabajo de abrirla que el tamaño de sus flujos no dice, en unidades de `Budget`, **se pueda abrir o
+    /// no**: trocear programas y CMaps, llenar tablas y medir letras.
+    pub fn load(spec: &FontSpec, work: &mut u64) -> Result<Self> {
         if spec.base_font.len() > 4096
             || spec.differences.len() > 65536
             || spec.use_cmap.len() > 8
@@ -210,7 +219,7 @@ impl Font {
             return Err(Error::Limit("diccionario de fuente"));
         }
         let choice = Choice::new(spec);
-        let source = Source::load(spec, &choice)?;
+        let source = Source::load(spec, &choice, work)?;
         let substitute = spec.program.is_none() && spec.subtype != "Type3";
         let mut font = Self {
             source,
@@ -219,13 +228,14 @@ impl Font {
             alternate: HashMap::new(),
             names: vec![],
             substitute,
-            work: 0,
+            tables: 0,
+            search: 0,
             cache: Mutex::default(),
             hints: Mutex::default(),
         };
         let mut unicode = CMap::default();
         if substitute && let Some(bytes) = &spec.to_unicode {
-            unicode.parse(bytes)?;
+            unicode.parse(bytes, work)?;
         }
         // Un /Encoding que es un flujo no convierte en compuesta a una fuente simple.
         if matches!(spec.subtype.as_str(), "Type0" | "CIDFontType0" | "CIDFontType2")
@@ -237,37 +247,40 @@ impl Font {
                 &spec.encoding
             });
             for stream in &spec.use_cmap {
-                map.parse(stream)?;
+                map.parse(stream, work)?;
             }
             if let Some(stream) = &spec.cmap {
-                map.parse(stream)?;
+                map.parse(stream, work)?;
             }
             map.collection(&spec.ordering);
             let dw = spec.dw.unwrap_or(1000.);
-            let cmaps = spec.use_cmap.iter().chain(&spec.cmap).chain(&spec.to_unicode).map(|s| s.len()).sum::<usize>();
-            font.work += CMAP * cmaps as u64 + WIDTH * (spec.w.len() + spec.w2.len()) as u64;
             font.composite = Some(Composite {
                 map,
                 unicode,
                 gids: spec.cid_to_gid_map.clone(),
-                widths: expand(&spec.w, dw, |v| v)?,
+                widths: expand(&spec.w, dw, |v| v, work)?,
                 dw,
-                vertical: expand(&spec.w2, None, Some)?,
+                vertical: expand(&spec.w2, None, Some, work)?,
                 dw2: spec.dw2.unwrap_or([880., -1000.]),
             });
-            font.work += font.tables() as u64 / 16; // rellenarlas es lo más rápido que hay
         } else {
-            font.simple(spec, &choice, &unicode)?;
+            font.simple(spec, &choice, &unicode, work)?;
         }
+        font.tables = font.names.iter().map(|s| size_of::<String>() + s.len()).sum();
+        if let Source::PostScript(p) = &font.source {
+            font.tables += p.tables();
+        }
+        if let Some(c) = &font.composite {
+            font.tables +=
+                size_of_val(&c.widths[..]) + size_of_val(&c.vertical[..]) + c.map.tables() + c.unicode.tables();
+            let (split, find) = c.map.search();
+            font.search = split + find + c.unicode.search().1;
+        }
+        *work += font.tables as u64 / 16; // rellenarlas es lo más rápido que hay
         Ok(font)
     }
 
-    /// Bytes de las tablas de anchos: una línea de /W las hace de 65.536 entradas.
-    pub fn tables(&self) -> usize {
-        self.composite.as_ref().map_or(0, |c| size_of_val(&c.widths[..]) + size_of_val(&c.vertical[..]))
-    }
-
-    fn simple(&mut self, spec: &FontSpec, choice: &Choice, unicode: &CMap) -> Result<()> {
+    fn simple(&mut self, spec: &FontSpec, choice: &Choice, unicode: &CMap, work: &mut u64) -> Result<()> {
         let enc = match (spec.encoding.as_str(), choice.style) {
             ("", 12) => "SymbolEncoding",
             ("", 13) => "ZapfDingbatsEncoding",
@@ -397,7 +410,7 @@ impl Font {
                     if let Source::PostScript(p) = &self.source {
                         *advances.entry(gid).or_insert_with(|| {
                             let (advance, steps) = p.advance(gid);
-                            self.work += STEP * u64::from(steps);
+                            *work += STEP * u64::from(steps);
                             advance
                         })
                     } else {
@@ -423,13 +436,14 @@ impl Font {
     }
 
     pub fn decode<'a>(&'a self, mut bytes: &'a [u8]) -> impl Iterator<Item = Glyph> + 'a {
+        let cmaps = (self.substitute && self.composite.is_some()).then(|| Some(self.source.face()?.cmaps())).flatten();
         std::iter::from_fn(move || {
             let &first = bytes.first()?;
             let (code, len, cid, gid, width, vertical) = if let Some(c) = &self.composite {
                 let (code, len, cid) = c.map.next(bytes);
                 let gid = if self.substitute {
                     let u = c.unicode.get(len, code).or_else(|| c.map.cid_unicode(cid)).unwrap_or(code);
-                    self.source.face()?.cmaps().unicode(u).unwrap_or(0)
+                    cmaps.as_ref()?.unicode(u).unwrap_or(0)
                 } else if let Some(map) = &c.gids {
                     sfnt::word(map, 2 * usize::from(cid)).unwrap_or(0)
                 } else if let Source::PostScript(p) = &self.source {

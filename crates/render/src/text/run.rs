@@ -1,5 +1,6 @@
 //! Cadenas densas con una sola tinta opaca. Reutilizamos cobertura sólo al
 //! trasladar por píxeles enteros o dentro de una misma columna: sin hinting.
+use super::super::SEGMENT;
 use super::{Blend, Font, Order, Shape};
 use gr_base::{Budget, FillRule, IRect, Matrix, Paint, Path, Rect, Result, Rgba, try_vec};
 use gr_doc::{Bytes, Obj};
@@ -85,6 +86,8 @@ pub(super) struct Stamps {
     /// Contornos ya cobrados, por fuente y letra, y cuántos segmentos suman.
     outlines: HashMap<(usize, u32), Option<Arc<Path>>>,
     segments: usize,
+    /// Bytes de todos los que ha sacado la página.
+    drawn: u64,
 }
 
 impl Stamps {
@@ -111,6 +114,15 @@ impl Stamps {
             self.segments = 0;
         }
         self.segments += n;
+        // Se lo quedan la fuente y las órdenes o los sellos que lo usan, que no cuentan lo que ocupa. Cobrarlo desde el
+        // principio movería el corte de las épocas, y con él el dibujo: solo cuenta lo que ninguna página corriente llega
+        // a sacar.
+        let bytes = SEGMENT * n as u64;
+        self.fonts.size += bytes as usize;
+        self.drawn += bytes;
+        if self.drawn > super::MAX_USED as u64 {
+            budget.take(bytes)?;
+        }
         self.outlines.insert((owner, gid), drawn.path.clone());
         Ok(drawn.path)
     }

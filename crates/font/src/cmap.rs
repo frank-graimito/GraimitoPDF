@@ -3,6 +3,13 @@ use crate::sfnt::{long, word};
 use gr_base::{Error, Result};
 use std::collections::BTreeMap;
 
+/// Unidades de `Budget` por byte de un CMap, además de la que ya se cobra por su tamaño, y por rango que apunta: nueve
+/// nanosegundos el byte si es todo delimitadores, y unos doscientos el rango si van desordenados.
+const BYTE: u64 = 5;
+const RANGE: u64 = 100;
+/// Por `usecmap`: buscar un CMap predefinido son 11 µs, esté o no.
+const NAMED: u64 = 7500;
+
 #[derive(Default)]
 pub(crate) struct Ranges(BTreeMap<u32, (u32, u32)>);
 impl Ranges {
@@ -155,10 +162,29 @@ impl CMap {
         first.unwrap_or((bytes[0].into(), 1, 0))
     }
 
-    pub(crate) fn parse(&mut self, data: &[u8]) -> Result<()> {
+    /// Bytes que ocupan sus rangos, con los nodos del árbol a medio llenar.
+    pub(crate) fn tables(&self) -> usize {
+        self.spaces.iter().chain(&self.maps).map(|r| 32 * r.0.len()).sum()
+    }
+
+    /// Trabajo por byte de texto, en unidades de `Budget`: de partirlo en códigos y de buscarlos. Cada mitad que se
+    /// descarta de una tabla son unos 4 ns; los códigos de las tablas grandes son de dos bytes, pero un byte que no es de
+    /// ninguno prueba las cuatro longitudes.
+    pub(crate) fn search(&self) -> (u64, u64) {
+        let halves = |n: usize| u64::from(n.checked_ilog2().unwrap_or(0));
+        let own = |t: &[Ranges]| t.iter().map(|r| halves(r.0.len())).sum::<u64>();
+        let tried = if self.spaces.iter().all(|s| s.0.is_empty()) { &self.maps } else { &self.spaces };
+        let packed =
+            self.predefined.iter().chain(&self.reverse).flat_map(|p| p.ranges.iter().map(|r| r.len() / 8).max());
+        (3 * own(tried), own(&self.maps) + packed.map(halves).sum::<u64>())
+    }
+
+    /// Suma a `work` lo que cuesta, en unidades de `Budget`, se lea entero o no.
+    pub(crate) fn parse(&mut self, data: &[u8], work: &mut u64) -> Result<()> {
         if data.len() > 16 << 20 {
             return Err(Error::Limit("CMap"));
         }
+        *work += BYTE * data.len() as u64;
         let mut tokens = Tokens(data);
         let mut prev: &[u8] = b"";
         let mut mode: &[u8] = b"";
@@ -170,6 +196,7 @@ impl CMap {
             }
             match token {
                 b"usecmap" => {
+                    *work += NAMED;
                     inherited += 1;
                     if inherited > 8 {
                         return Err(Error::Limit("usecmap"));
@@ -194,6 +221,7 @@ impl CMap {
                     if count > 262144 {
                         return Err(Error::Limit("rangos CMap"));
                     }
+                    *work += RANGE;
                     if mode == b"begincodespacerange" {
                         self.spaces[n - 1].insert(lo, hi, 0);
                         continue;
@@ -208,6 +236,7 @@ impl CMap {
                             if count > 262144 {
                                 return Err(Error::Limit("entradas CMap"));
                             }
+                            *work += RANGE;
                             if let Some(v) = destination(value) {
                                 self.maps[n - 1].insert(code, code, v);
                             }

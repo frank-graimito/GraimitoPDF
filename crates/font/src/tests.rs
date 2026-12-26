@@ -14,12 +14,15 @@ fn embedded(data: &[u8]) -> FontSpec {
 #[test]
 fn simple_and_cache() {
     let bytes = substitute::FACES[0];
-    let font = Font::load(&FontSpec {
-        first_char: 65,
-        widths: vec![737.],
-        differences: vec![(66, "uni0041.alt".into())],
-        ..embedded(bytes)
-    })
+    let font = Font::load(
+        &FontSpec {
+            first_char: 65,
+            widths: vec![737.],
+            differences: vec![(66, "uni0041.alt".into())],
+            ..embedded(bytes)
+        },
+        &mut 0,
+    )
     .unwrap();
     let v: Vec<_> = font.decode(b"AB").collect();
     assert_eq!(v[0].width, 737.);
@@ -30,13 +33,16 @@ fn simple_and_cache() {
     assert!(font.is_space(32));
     assert_eq!(names::unicode("uniééé"), None);
     assert_eq!(names::unicode("u1F600"), Some(0x1f600));
-    let t3 = Font::load(&FontSpec {
-        subtype: "Type3".into(),
-        differences: vec![(42, "custom".into())],
-        widths: vec![300.],
-        first_char: 42,
-        ..Default::default()
-    })
+    let t3 = Font::load(
+        &FontSpec {
+            subtype: "Type3".into(),
+            differences: vec![(42, "custom".into())],
+            widths: vec![300.],
+            first_char: 42,
+            ..Default::default()
+        },
+        &mut 0,
+    )
     .unwrap();
     assert_eq!(t3.glyph_name(42), Some("custom"));
     assert_eq!(t3.decode(b"*").next().unwrap().width, 300.);
@@ -55,17 +61,17 @@ fn symbolic_private_plane_and_post_fallback() {
     spec.descriptor.flags = 4;
     spec.encoding.clear();
     spec.to_unicode = Some(Arc::from(&b"1 beginbfchar <01><0041> endbfchar"[..]));
-    let font = Font::load(&spec).unwrap();
+    let font = Font::load(&spec, &mut 0).unwrap();
     assert_eq!(font.decode(&[1]).next().unwrap().gid, 37);
     spec.descriptor.flags = 32;
     spec.encoding = "WinAnsiEncoding".into();
-    let font = Font::load(&spec).unwrap();
+    let font = Font::load(&spec, &mut 0).unwrap();
     assert_eq!(font.decode(b"A").next().unwrap().gid, 36);
     data[at + 5] = 3;
     data[at + 7] = 1;
     data[at + 18] = 0;
     data[at + 19] = 65;
-    assert_eq!(Font::load(&embedded(&data)).unwrap().decode(b"A").next().unwrap().gid, 37);
+    assert_eq!(Font::load(&embedded(&data), &mut 0).unwrap().decode(b"A").next().unwrap().gid, 37);
 }
 
 #[test]
@@ -78,7 +84,7 @@ fn standard_fonts() {
         ("ZapfDingbats", 33, 974.),
         ("Symbol", 65, 722.),
     ] {
-        let font = Font::load(&FontSpec { base_font: base.into(), ..Default::default() }).unwrap();
+        let font = Font::load(&FontSpec { base_font: base.into(), ..Default::default() }, &mut 0).unwrap();
         let g = font.decode(&[code]).next().unwrap();
         assert_eq!(g.width, w, "{base}");
         assert_ne!(g.gid as u16, 0, "{base}");
@@ -96,7 +102,7 @@ fn mixed_vertical_and_inherited() {
     spec.w = vec![(1, 10, 600.)];
     spec.w2 = vec![(1, 1, [-850., 20., 990.])];
     spec.cid_to_gid_map = Some(Arc::from(&[0, 0, 0, 36, 0, 3][..]));
-    let font = Font::load(&spec).unwrap();
+    let font = Font::load(&spec, &mut 0).unwrap();
     let v: Vec<_> = font.decode(&[32, 129, 35, 129, 36, 129]).collect();
     assert!(font.is_space(32));
     assert_eq!(v.len(), 4);
@@ -114,7 +120,7 @@ fn mixed_vertical_and_inherited() {
     assert_eq!(v[2].gid, 0);
     assert_eq!(v[3].code_len, 1);
     let mut m = CMap::default();
-    m.parse(b"/Identity-V usecmap 1 begincidrange <0010><0020> 7 endcidrange").unwrap();
+    m.parse(b"/Identity-V usecmap 1 begincidrange <0010><0020> 7 endcidrange", &mut 0).unwrap();
     assert_eq!(m.next(&[0, 17]), (17, 2, 8));
     assert!(m.vertical);
     let m = CMap::named("90ms-RKSJ-V");
@@ -130,12 +136,15 @@ fn mixed_vertical_and_inherited() {
 
 #[test]
 fn identity_substitute() {
-    let f = Font::load(&FontSpec {
-        subtype: "Type0".into(),
-        encoding: "Identity-V".into(),
-        to_unicode: Some(Arc::from(&b"1 beginbfrange <0010><0012>[<0041><0042><0043>]endbfrange"[..])),
-        ..Default::default()
-    })
+    let f = Font::load(
+        &FontSpec {
+            subtype: "Type0".into(),
+            encoding: "Identity-V".into(),
+            to_unicode: Some(Arc::from(&b"1 beginbfrange <0010><0012>[<0041><0042><0043>]endbfrange"[..])),
+            ..Default::default()
+        },
+        &mut 0,
+    )
     .unwrap();
     assert!(!f.is_space(32));
     let g = f.decode(&[0, 17]).next().unwrap();
@@ -185,33 +194,40 @@ fn type1(recursive: bool) -> Vec<u8> {
 #[test]
 fn charstrings() {
     for (bytes, scale) in [(cff(), 1.), (type1(false), 2.)] {
-        let f = Font::load(&FontSpec { differences: vec![(65, "box".into())], ..embedded(&bytes) }).unwrap();
+        let mut work = [0; 2];
+        let f =
+            Font::load(&FontSpec { differences: vec![(65, "box".into())], ..embedded(&bytes) }, &mut work[0]).unwrap();
         let g = f.decode(b"A").next().unwrap();
         assert_eq!(g.width, 500. * scale);
         // Sin /Widths hay que interpretar las letras para medirlas; con ellos, no.
         let widths = FontSpec { widths: vec![500.; 256], ..embedded(&bytes) };
-        assert!(f.work > 0 && Font::load(&widths).unwrap().work == 0);
+        Font::load(&widths, &mut work[1]).unwrap();
+        assert!(work[0] > work[1], "{work:?}");
         let b = f.outline(g.gid).unwrap().bounds();
         assert_eq!((b.x1, b.y1), (100. * scale, 100.));
     }
-    let f = Font::load(&embedded(&type1(true))).unwrap();
+    let f = Font::load(&embedded(&type1(true)), &mut 0).unwrap();
     assert!(f.outline(0).is_none());
     let mut corrupt = cff();
     corrupt[37] = 1;
-    assert!(Font::load(&embedded(&corrupt)).is_err());
+    assert!(Font::load(&embedded(&corrupt), &mut 0).is_err());
 }
 
 #[test]
 fn subset_names_and_explicit_cff_map() {
-    let f = Font::load(&FontSpec { differences: vec![(65, "g37".into())], ..embedded(substitute::FACES[0]) }).unwrap();
+    let f = Font::load(&FontSpec { differences: vec![(65, "g37".into())], ..embedded(substitute::FACES[0]) }, &mut 0)
+        .unwrap();
     assert_eq!(f.decode(b"A").next().unwrap().gid, 37);
-    let f = Font::load(&FontSpec {
-        subtype: "Type0".into(),
-        encoding: "Identity-H".into(),
-        cid_to_gid_map: Some(Arc::from([0, 0, 0, 0, 0, 1])),
-        program: Some(Arc::from(cff())),
-        ..Default::default()
-    })
+    let f = Font::load(
+        &FontSpec {
+            subtype: "Type0".into(),
+            encoding: "Identity-H".into(),
+            cid_to_gid_map: Some(Arc::from([0, 0, 0, 0, 0, 1])),
+            program: Some(Arc::from(cff())),
+            ..Default::default()
+        },
+        &mut 0,
+    )
     .unwrap();
     assert_eq!(f.decode(&[0, 2]).next().unwrap().gid, 1);
 }
@@ -237,17 +253,20 @@ fn cid_and_global_subr() {
     ];
     assert_eq!(data.len(), 42);
     data.extend([0, 0, 77, 0, 2, 1, 1, 2, 9, 14, 139, 139, 21, 32, 29, 14, 14, 0, 1, 1, 1, 1, 0, 0, 0]);
-    let font = Font::load(&FontSpec {
-        subtype: "Type0".into(),
-        encoding: "Identity-H".into(),
-        program: Some(Arc::from(data.clone())),
-        ..Default::default()
-    })
+    let font = Font::load(
+        &FontSpec {
+            subtype: "Type0".into(),
+            encoding: "Identity-H".into(),
+            program: Some(Arc::from(data.clone())),
+            ..Default::default()
+        },
+        &mut 0,
+    )
     .unwrap();
     assert_eq!(font.decode(&[0, 77]).next().unwrap().gid, 1);
     assert_eq!(font.outline(1).unwrap().bounds().x1, 100.);
     data[37..40].copy_from_slice(&[32, 29, 11]);
-    let font = Font::load(&embedded(&data)).unwrap();
+    let font = Font::load(&embedded(&data), &mut 0).unwrap();
     assert!(font.outline(1).is_none());
 }
 
@@ -315,12 +334,15 @@ fn mutations() {
         if random() % 7 == 0 {
             d.truncate(random() % d.len());
         }
-        if let Ok(font) = Font::load(&FontSpec {
-            subtype: "Type0".into(),
-            encoding: "Identity-H".into(),
-            program: Some(d.into()),
-            ..Default::default()
-        }) {
+        if let Ok(font) = Font::load(
+            &FontSpec {
+                subtype: "Type0".into(),
+                encoding: "Identity-H".into(),
+                program: Some(d.into()),
+                ..Default::default()
+            },
+            &mut 0,
+        ) {
             black_box(font.outline(gid as u32));
             black_box(font.outline(0));
         }
@@ -359,7 +381,7 @@ fn reference() {
         }
         let data = std::fs::read(&path).unwrap();
         let face = Face::parse(&data).unwrap();
-        let font = Font::load(&embedded(&data)).unwrap();
+        let font = Font::load(&embedded(&data), &mut 0).unwrap();
         let n = u32::from_be_bytes(get(&mut s));
         let mut points = 0;
         for gid in 0..n {
@@ -412,10 +434,10 @@ fn timing() {
     let spec = embedded(&data);
     let start = Instant::now();
     for _ in 0..100 {
-        black_box(Font::load(&spec).unwrap());
+        black_box(Font::load(&spec, &mut 0).unwrap());
     }
     println!("carga {:.3} µs/fuente", start.elapsed().as_secs_f64() * 1e4);
-    let font = Font::load(&spec).unwrap();
+    let font = Font::load(&spec, &mut 0).unwrap();
     let bytes = (32..=255).collect::<Vec<_>>();
     let gids: Vec<_> = font.decode(&bytes).map(|g| g.gid).collect();
     for cold in [true, false] {
@@ -509,12 +531,15 @@ fn leftover_move_operands() {
 
 #[test]
 fn stream_encoding_on_simple_font() {
-    let f = Font::load(&FontSpec {
-        subtype: "Type1".into(),
-        base_font: "Helvetica".into(),
-        cmap: Some(Arc::from(&b"<0043> Tj"[..])),
-        ..Default::default()
-    })
+    let f = Font::load(
+        &FontSpec {
+            subtype: "Type1".into(),
+            base_font: "Helvetica".into(),
+            cmap: Some(Arc::from(&b"<0043> Tj"[..])),
+            ..Default::default()
+        },
+        &mut 0,
+    )
     .unwrap();
     let g: Vec<_> = f.decode(b"AB").collect();
     assert_eq!((g.len(), g[0].width), (2, 667.));
@@ -532,7 +557,7 @@ fn cmap_longer_than_its_table() {
     let mut spec = embedded(&data);
     spec.descriptor.flags = 32;
     spec.encoding = "WinAnsiEncoding".into();
-    assert_eq!(Font::load(&spec).unwrap().decode(b"A").next().unwrap().gid, 37);
+    assert_eq!(Font::load(&spec, &mut 0).unwrap().decode(b"A").next().unwrap().gid, 37);
 }
 
 #[test]
@@ -543,19 +568,22 @@ fn symbol_only_cmap_ignores_names() {
     data[at..at + record.len()].copy_from_slice(&record);
     let mut spec = FontSpec { differences: vec![(1, "A".into())], ..embedded(&data) };
     spec.descriptor.flags = 4;
-    assert_eq!(Font::load(&spec).unwrap().decode(&[1]).next().unwrap().gid, 37);
+    assert_eq!(Font::load(&spec, &mut 0).unwrap().decode(&[1]).next().unwrap().gid, 37);
 }
 
 #[test]
 fn substitute_only_condenses() {
     let bounds = |w| {
-        let f = Font::load(&FontSpec {
-            subtype: "Type1".into(),
-            base_font: "Helvetica".into(),
-            first_char: 72,
-            widths: vec![w],
-            ..Default::default()
-        })
+        let f = Font::load(
+            &FontSpec {
+                subtype: "Type1".into(),
+                base_font: "Helvetica".into(),
+                first_char: 72,
+                widths: vec![w],
+                ..Default::default()
+            },
+            &mut 0,
+        )
         .unwrap();
         f.outline(f.decode(b"H").next().unwrap().gid).unwrap().bounds().x1
     };
@@ -567,7 +595,7 @@ fn substitute_only_condenses() {
 fn truncated_truetype_is_rejected() {
     let data = substitute::FACES[0];
     let glyf = Face::parse(data).unwrap().table(b"glyf").as_ptr() as usize - data.as_ptr() as usize;
-    assert!(Font::load(&embedded(&data[..glyf + 1000])).is_err());
+    assert!(Font::load(&embedded(&data[..glyf + 1000]), &mut 0).is_err());
 }
 
 #[test]
@@ -607,7 +635,7 @@ fn unembedded_cjk_uses_its_collection() {
         ordering: "Japan1".into(),
         ..Default::default()
     };
-    let f = Font::load(&spec).unwrap();
+    let f = Font::load(&spec, &mut 0).unwrap();
     let g = f.decode(&[0, 34]).next().unwrap();
     assert_ne!(g.gid as u16, 0);
     assert!(!f.outline(g.gid).unwrap().is_empty());
@@ -616,18 +644,72 @@ fn unembedded_cjk_uses_its_collection() {
 #[test]
 fn width_tables_are_paid_for() {
     let font = |w: Vec<_>, w2| {
-        Font::load(&FontSpec {
+        let mut work = 0;
+        let spec = FontSpec {
             subtype: "Type0".into(),
             encoding: "Identity-V".into(),
             ordering: "Japan1".into(),
             w,
             w2,
             ..FontSpec::default()
-        })
-        .unwrap()
+        };
+        (Font::load(&spec, &mut work).map_or(0, |f| f.tables), work)
     };
     let none = font(vec![], vec![]);
     let full = font(vec![(0, 65535, 500.)], vec![(0, 65535, [-1000., 500., 880.])]);
-    assert_eq!(none.tables(), 0);
-    assert!(full.tables() >= 65536 * 40 && full.work > none.work + 65536);
+    assert!(none.0 < 1000 && full.0 >= 65536 * 40 && full.1 > none.1 + 65536);
+    // Si no caben, lo hecho hasta ahí también.
+    let failed = font(vec![(0, 65535, 500.); 100], vec![]);
+    assert!(failed.0 == 0 && failed.1 >= 61 * 8192, "{failed:?}");
+}
+
+/// Trocear un programa o un CMap cuesta lo mismo acabe en una fuente o en un error.
+#[test]
+fn broken_streams_are_paid_for() {
+    let paid = |spec: FontSpec| {
+        let mut work = 0;
+        assert!(Font::load(&spec, &mut work).is_err());
+        work
+    };
+    let n = 100_000;
+    assert!(paid(FontSpec { subtype: "Type1".into(), ..embedded(&b"dup ".repeat(n / 4)) }) >= 7 * n as u64);
+    let cmap = |body: &[u8]| Some([body, b" /H usecmap".repeat(9).as_slice()].concat().into());
+    let text = FontSpec { to_unicode: cmap(&b"a b ".repeat(n / 4)), ..FontSpec::default() };
+    assert!(paid(text) >= 5 * n as u64);
+    let codes = b"begincidchar".iter().copied().chain(b"<01>1 ".repeat(n)).collect::<Vec<_>>();
+    assert!(paid(FontSpec { subtype: "Type0".into(), cmap: cmap(&codes), ..FontSpec::default() }) >= 130 * n as u64);
+}
+
+/// Una línea de /Subrs y los nombres de un Type 3 ocupan un mega por fuente, y no salen en el tamaño de sus flujos.
+#[test]
+fn indexes_and_names_are_counted() {
+    let program = b"%!PS\n/lenIV -1 def\n/Subrs 1\ndup 65535 0 RD  NP\n/CharStrings 1\n/a 2 RD \x8b\x0e ND\n";
+    let spec = FontSpec { subtype: "Type1".into(), ..embedded(program) };
+    assert!(Font::load(&spec, &mut 0).unwrap().tables >= 65536 * 16);
+    let differences = (0..=255).map(|c| (c, "x".repeat(4000))).collect();
+    let spec = FontSpec { subtype: "Type3".into(), differences, ..FontSpec::default() };
+    assert!(Font::load(&spec, &mut 0).unwrap().tables >= 256 * 4000);
+}
+
+/// Buscar cada letra en un CMap propio cuesta más cuantos más rangos tenga; en los de siempre, nada que cobrar.
+#[test]
+fn searching_a_cmap_is_priced_by_its_size() {
+    let search = |encoding: &str, cmap: Option<String>| {
+        let spec = FontSpec {
+            subtype: "Type0".into(),
+            encoding: encoding.into(),
+            cmap: cmap.map(|s| s.into_bytes().into()),
+            ..FontSpec::default()
+        };
+        Font::load(&spec, &mut 0).unwrap().search
+    };
+    let codes =
+        |n: u32, len: usize| (0..n).map(|i| format!("<{0:01$x}><{0:01$x}>", 2 * i, 2 * len)).collect::<String>();
+    assert_eq!(search("Identity-H", None), 0);
+    let space = "begincodespacerange <0000><ffff> endcodespacerange begincidchar ";
+    let maps = search("", Some(format!("{space}{}", codes(4096, 2))));
+    assert_eq!(maps, 12);
+    // Si son las longitudes lo que hay que mirar, un byte suelto las prueba todas.
+    let spaces = search("", Some(format!("begincodespacerange <00><00>{}{}", codes(4096, 2), codes(4096, 3))));
+    assert_eq!(spaces, 72);
 }

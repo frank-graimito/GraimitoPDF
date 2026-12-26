@@ -25,7 +25,7 @@ impl Procedures {
         Some(Self {
             matrix: at(b"FontMatrix")
                 .as_array()
-                .and_then(|a| array(doc, a))
+                .and_then(|a| array(doc, a, &mut 0))
                 .map(matrix)
                 .unwrap_or(Matrix::new(0.001, 0., 0., 0.001, 0., 0.)),
             resources: at(b"Resources"),

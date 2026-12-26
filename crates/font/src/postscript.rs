@@ -28,6 +28,16 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    /// Bytes que ocupa aparte de los de su flujo. Cada nombre y cada CID llevan además su sitio en la tabla.
+    pub(crate) fn tables(&self) -> usize {
+        let ranges = |i: &Index| size_of_val(&i[..]);
+        ranges(&self.glyphs)
+            + ranges(&self.global)
+            + self.private.iter().map(|p| size_of::<Private>() + ranges(&p.subrs)).sum::<usize>()
+            + self.names.keys().map(|s| 64 + s.len()).sum::<usize>()
+            + 8 * self.cids.len()
+            + self.select.len()
+    }
     /// El contorno y los pasos que ha costado.
     pub(crate) fn outline(&self, gid: u16) -> (Option<Path>, u32) {
         let (drawn, work) = self.draw(gid);

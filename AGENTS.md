@@ -3,7 +3,7 @@
 Motor PDF propio en Rust para competir en [PDF Arena](https://github.com/devruso-php-caca/pdf-arena). Sin MuPDF, PDFium
 ni otros motores. Documentación y comentarios en español; identificadores en inglés.
 
-**Objetivo**: corrección total (R 16/16, C 99/99, E 127/127, P 320/320, D 3.245/3.245) y la mejor Interactividad, que desde
+**Objetivo**: corrección total (R 16/16, C 99/99, E 142/142, P 320/320, D 3.224/3.224) y la mejor Interactividad, que desde
 el 25-12-2026 es 3/4 PDFs corrientes de internet (pasar, abrir y ampliar) y 1/4 pergamino y Abismo; después, más fidelidad que
 nadie. Un caso perdido de C, E o P cuesta más que toda la fidelidad que queda por ganar. Metas
 internas: 16 sesiones en < 3 s y < 500 MB en un M1 Pro.

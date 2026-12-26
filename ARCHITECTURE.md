@@ -28,7 +28,9 @@ fichero ─ doc ──────────────► render (intérpret
 - **`Paint`**: `row(x, y, out)` da RGBA premultiplicado con la muestra en el centro del píxel. La implementan color plano,
   sombreados, imágenes y patrones. No puede depender de cómo se reparta la página.
 - **`Path`** en f64. **`Matrix`**: `cm` es `m.then(&ctm)`.
-- **`pool::run/map`**: hilos persistentes; anidado se ejecuta en serie.
+- **`pool::run/map`**: hilos persistentes; anidado se ejecuta en serie. `map_open` sí reparte dentro de otro reparto, para pocas tareas de tamaños
+  muy distintos. `beside` va haciendo en los hilos libres lo que apunte el que interpreta: es solo un adelanto, y **no puede cambiar ni el
+  dibujo, ni el error, ni lo que se cobra**. Quien espera ayuda solo en lo que cuelga de su propio reparto.
 - **`Budget`**: memoria y trabajo contados por página. Una unidad es nanosegundo y medio. Los códecs (`*_counted`) dicen los
   nanosegundos que han costado, salga o no la imagen, y `Loader::pay` los cobra una vez por imagen, sin mirar qué hilo la leyó.
   Una función cuesta lo que ejecuta en 256 puntos fijos (`Function::weigh`), y una pintura, lo que diga `Paint::cost`.

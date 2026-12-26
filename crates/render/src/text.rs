@@ -484,13 +484,13 @@ impl Fonts {
         let i = if let Some(&i) = self.same.get(&key) {
             i
         } else {
-            let (size, font) = font_of(doc, dict);
-            let size = size + 4 * key.len() + EXTRA;
-            budget.work(price(size, &font))?;
-            if self.size + size > MAX_USED {
+            let loaded = font_of(doc, dict);
+            let (kept, (size, font)) = (kept(&loaded) + 4 * key.len() + EXTRA, loaded);
+            budget.work(price(size + 4 * key.len() + EXTRA, &font))?;
+            if self.size + kept > MAX_USED {
                 *self = Self { first: self.first + self.open.len(), ..Self::default() };
             }
-            self.size += size;
+            self.size += kept;
             self.open.push(Opened { font: font?, decided: false, letters: None, paid: [false; 256] });
             let i = self.first + self.open.len() - 1;
             self.same.insert(key, i);
@@ -550,6 +550,11 @@ type Loaded = (usize, Result<Arc<Font>>);
 type Entry = (Weak<Dict>, Arc<OnceLock<Loaded>>);
 static FONTS: LazyLock<Mutex<HashMap<usize, Entry>>> = LazyLock::new(Mutex::default);
 
+/// Lo que retiene en memoria.
+fn kept((size, font): &Loaded) -> usize {
+    size + font.as_ref().map_or(0, |f| f.tables())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -561,7 +566,7 @@ fn font_of(doc: &Doc, dict: &Arc<Dict>) -> Loaded {
         let id = Arc::as_ptr(dict) as usize;
         if !cache.contains_key(&id) {
             cache.retain(|_, (owner, _)| owner.strong_count() != 0);
-            let retained: usize = cache.values().filter_map(|(_, cell)| cell.get().map(|v| v.0)).sum();
+            let retained: usize = cache.values().filter_map(|(_, cell)| cell.get().map(kept)).sum();
             if cache.len() >= 128 || retained >= MAX_OPEN {
                 cache.clear();
             }

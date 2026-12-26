@@ -612,3 +612,22 @@ fn unembedded_cjk_uses_its_collection() {
     assert_ne!(g.gid as u16, 0);
     assert!(!f.outline(g.gid).unwrap().is_empty());
 }
+
+#[test]
+fn width_tables_are_paid_for() {
+    let font = |w: Vec<_>, w2| {
+        Font::load(&FontSpec {
+            subtype: "Type0".into(),
+            encoding: "Identity-V".into(),
+            ordering: "Japan1".into(),
+            w,
+            w2,
+            ..FontSpec::default()
+        })
+        .unwrap()
+    };
+    let none = font(vec![], vec![]);
+    let full = font(vec![(0, 65535, 500.)], vec![(0, 65535, [-1000., 500., 880.])]);
+    assert_eq!(none.tables(), 0);
+    assert!(full.tables() >= 65536 * 40 && full.work > none.work + 65536);
+}

@@ -355,3 +355,32 @@ fn fonts_opened_ahead_are_bounded() {
     let opened = opened.count();
     assert!(opened <= most && (opened > 1 || pool::threads() == 1), "{opened} {most}");
 }
+
+/// Dos líneas de /W y /W2 son dos megas y medio de tablas: cuentan en lo que se tiene abierto.
+#[test]
+fn width_tables_count_as_open_fonts() {
+    let doc = document(SIMPLE, "", &[]);
+    let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    let mut fonts = Fonts::default();
+    for i in 0..300 {
+        let text = format!(
+            "<</Subtype/Type0/Encoding/Identity-V/X {i}/DescendantFonts[<</Subtype/CIDFontType2/W[0 65535 500]\
+             /W2[0 65535 -1000 500 880]>>]>>"
+        );
+        let Obj::Dict(d) = gr_doc::Lexer::new(text.as_bytes(), 0).object(true).unwrap() else { panic!() };
+        fonts.open(&doc, &d, &budget).unwrap();
+        let held: usize = fonts.open.iter().map(|f| f.font.tables()).sum();
+        assert!(held <= MAX_USED, "{i}: {held}");
+    }
+    assert!(fonts.first > 0);
+}
+
+/// Cada letra de una cadena densa se guarda hasta que se dibuja: a 24 bytes, una cadena de treinta millones son 700 MB.
+#[test]
+fn letters_waiting_to_be_drawn_take_memory() {
+    let n = 60_000;
+    let doc = document(SIMPLE, &format!("BT /F 5 Tf .001 Tz ({}) Tj ET", "a".repeat(n)), &[]);
+    let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    crate::interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+    assert!(budget.used().0 >= 24 * n as u64, "{}", budget.used().0);
+}

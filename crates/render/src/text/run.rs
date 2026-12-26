@@ -278,7 +278,7 @@ impl Run {
         let Some(area) = self.area else { return Ok(None) };
         let n = area.width() * area.height();
         budget.work((n + self.samples) as u64)?;
-        budget.take((4 * n) as u64)?;
+        budget.take((4 * n + size_of_val(&self.placements[..])) as u64)?;
         let ink = Ink { placements: self.placements, area, values: Lazy::default() };
         Ok(Some(Strip { area, ink: Arc::new(ink), baseline }))
     }

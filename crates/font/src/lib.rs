@@ -156,6 +156,10 @@ type Hints = Option<(Option<hint::Engine>, u32)>;
 /// Unidades de `Budget` por paso de instrucción o punto leído: el peor cuesta unos 10 ns, y `gr_render` da
 /// 4.000 millones por página, unos 2 s. Una letra corriente son unos 100 pasos: caben dos millones.
 const STEP: u64 = 20;
+/// Por ancho de /W o /W2, que hay que ir a buscar al documento.
+const WIDTH: u64 = 32;
+/// Por byte de CMap, además del que ya se cobra por su tamaño: se trocea en palabras.
+const CMAP: u64 = 3;
 
 struct Composite {
     map: CMap,
@@ -174,7 +178,8 @@ pub struct Font {
     alternate: HashMap<u8, &'static [u8]>,
     names: Vec<String>,
     substitute: bool,
-    /// Trabajo de abrirla que no depende de su tamaño, en unidades de `Budget`: las letras que hubo que medir.
+    /// Trabajo de abrirla que su tamaño no dice, en unidades de `Budget`: las letras que hubo que medir, las tablas de
+    /// anchos y lo que un CMap cuesta por byte más que un programa.
     pub work: u64,
     cache: Mutex<Cache>,
     hints: Mutex<Hints>,
@@ -239,6 +244,8 @@ impl Font {
             }
             map.collection(&spec.ordering);
             let dw = spec.dw.unwrap_or(1000.);
+            let cmaps = spec.use_cmap.iter().chain(&spec.cmap).chain(&spec.to_unicode).map(|s| s.len()).sum::<usize>();
+            font.work += CMAP * cmaps as u64 + WIDTH * (spec.w.len() + spec.w2.len()) as u64;
             font.composite = Some(Composite {
                 map,
                 unicode,
@@ -248,10 +255,16 @@ impl Font {
                 vertical: expand(&spec.w2, None, Some)?,
                 dw2: spec.dw2.unwrap_or([880., -1000.]),
             });
+            font.work += font.tables() as u64 / 16; // rellenarlas es lo más rápido que hay
         } else {
             font.simple(spec, &choice, &unicode)?;
         }
         Ok(font)
+    }
+
+    /// Bytes de las tablas de anchos: una línea de /W las hace de 65.536 entradas.
+    pub fn tables(&self) -> usize {
+        self.composite.as_ref().map_or(0, |c| size_of_val(&c.widths[..]) + size_of_val(&c.vertical[..]))
     }
 
     fn simple(&mut self, spec: &FontSpec, choice: &Choice, unicode: &CMap) -> Result<()> {

@@ -139,7 +139,9 @@ fn walk(
     it.settle()?;
     it.images.at_once = true;
     it.annotations(page, res.as_dict().unwrap_or(&empty));
-    Ok(it.finish())
+    let done = it.finish();
+    doc.check()?; // si no se han podido cargar todos los objetos, a cuáles les ha tocado depende de los hilos
+    Ok(done)
 }
 
 /// Bytes de una página cuya memoria se estrena mientras se interpreta.

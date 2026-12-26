@@ -795,6 +795,8 @@ impl Interp<'_> {
             clip: None,
         };
         self.gs.smask = Some(Arc::new(SoftMask {
+            depth: 1,
+            orders: 64,
             dict: dict.clone(),
             ctm: place.ctm,
             tape: Tape { orders: vec![order], ..Tape::default() },

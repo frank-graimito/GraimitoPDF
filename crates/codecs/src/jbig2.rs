@@ -7,13 +7,14 @@ use crate::ccitt::{self, Params as CcittParams};
 use crate::{Bitmap, alloc};
 use gr_base::{Error, Result, try_vec};
 use std::cell::Cell;
+use std::rc::Rc;
 
 const MAX_SEGS: usize = 1 << 16;
 const MAX_SYMS: u32 = 1 << 20;
 const FILE_ID: [u8; 8] = [0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Los de la imagen y lo que queda por dibujar contando todos los símbolos y regiones: un diccionario puede declarar miles
-/// de símbolos enormes, y al decodificador aritmético nunca se le acaban los datos.
+/// Los de la imagen y el trabajo que queda, en píxeles decodificados: un diccionario puede declarar miles de símbolos
+/// enormes, una región citar mil veces el mismo, y al decodificador aritmético nunca se le acaban los datos.
 struct Limits {
     image: crate::Limits,
     left: Cell<u64>,
@@ -21,7 +22,7 @@ struct Limits {
 
 impl Limits {
     fn charge(&self, pixels: u64) -> Result<()> {
-        self.left.set(self.left.get().checked_sub(pixels).ok_or(Error::Limit("píxeles de JBIG2"))?);
+        self.left.set(self.left.get().checked_sub(pixels).ok_or(Error::Limit("trabajo de JBIG2"))?);
         Ok(())
     }
 }
@@ -61,17 +62,29 @@ struct Page {
     aux: Vec<Aux>,
 }
 
-struct Aux {
-    seg: u32,
-    bm: Bm,
+impl Page {
+    /// Alarga una página de alto desconocido. Crece de forma amortizada: puede venir en miles de bandas.
+    fn grow(&mut self, h: u32, limits: &Limits) -> Result<()> {
+        let n = limits.check_bytes(limits.check_pixels(self.w, h)?)?;
+        self.bits.try_reserve(n - self.bits.len()).map_err(|_| Error::Limit("memoria"))?;
+        self.bits.resize(n, self.def_pix);
+        self.h = h;
+        Ok(())
+    }
 }
 
+struct Aux {
+    seg: u32,
+    bm: Rc<Bm>,
+}
+
+/// Lo que un segmento puede citar muchas veces va compartido: copiarlo en cada cita no tendría tope.
 enum Payload {
     None,
-    Symbols(Vec<Bm>),
-    Pats(Vec<Bm>),
-    Region(Bm),
-    Table(Huff),
+    Symbols(Vec<Rc<Bm>>),
+    Pats(Rc<[Bm]>),
+    Region(Rc<Bm>),
+    Table(Rc<Huff>),
     GbCtx(Vec<u8>, Vec<u8>),
 }
 
@@ -80,7 +93,6 @@ struct Seg {
     payload: Payload,
 }
 
-#[derive(Clone)]
 struct Bm {
     w: u32,
     h: u32,
@@ -184,7 +196,7 @@ impl Decoder {
             51 | 52 | 62 => {}
             53 => {
                 let t = Huff::from_table(data)?;
-                self.segs.push(Seg { num: hdr.num, payload: Payload::Table(t) });
+                self.segs.push(Seg { num: hdr.num, payload: Payload::Table(Rc::new(t)) });
                 return Ok(());
             }
             _ => return Err(Error::Syntax("JBIG2 tipo")),
@@ -214,11 +226,7 @@ impl Decoder {
         if w == 0 || (!unknown_h && h == 0) {
             return Err(Error::Syntax("JBIG2 página vacía"));
         }
-        if !unknown_h {
-            self.limits.check_pixels(w, h)?;
-        } else if w as u64 > self.limits.max_pixels {
-            return Err(Error::Limit("píxeles"));
-        }
+        self.limits.charge(self.limits.check_pixels(w, h)?)?;
         let n = (w as usize).checked_mul(h as usize).ok_or(Error::Limit("JBIG2"))?;
         let mut bits = alloc(n, &self.limits)?;
         let def_pix = (flags >> 2) & 1;
@@ -242,25 +250,18 @@ impl Decoder {
         {
             let nh = y.saturating_add(1);
             if nh > page.h {
-                self.limits.check_pixels(page.w, nh)?;
-                let n = (page.w as usize).checked_mul(nh as usize).ok_or(Error::Limit("JBIG2"))?;
-                let mut bits = alloc(n, &self.limits)?;
-                bits[..page.bits.len()].copy_from_slice(&page.bits);
-                if page.def_pix != 0 {
-                    bits[page.bits.len()..].fill(1);
-                }
-                page.bits = bits;
-                page.h = nh;
+                page.grow(nh, &self.limits)?;
             }
         }
         Ok(())
     }
 
     fn find(&self, num: u32) -> Result<&Seg> {
+        self.limits.charge(1 + self.segs.len() as u64 / 8)?;
         self.segs.iter().find(|s| s.num == num).ok_or(Error::Syntax("JBIG2 referencia"))
     }
 
-    fn tables_of(&self, refs: &[u32]) -> Result<Vec<Huff>> {
+    fn tables_of(&self, refs: &[u32]) -> Result<Vec<Rc<Huff>>> {
         let mut t = Vec::new();
         for &n in refs {
             if let Ok(s) = self.find(n)
@@ -272,7 +273,7 @@ impl Decoder {
         Ok(t)
     }
 
-    fn symbols_of(&self, refs: &[u32]) -> Result<Vec<Bm>> {
+    fn symbols_of(&self, refs: &[u32]) -> Result<Vec<Rc<Bm>>> {
         let mut v = Vec::new();
         for &n in refs {
             if let Ok(s) = self.find(n)
@@ -281,6 +282,7 @@ impl Decoder {
                 if v.len().saturating_add(sy.len()) > MAX_SYMS as usize {
                     return Err(Error::Limit("JBIG2 símbolos"));
                 }
+                self.limits.charge(sy.len() as u64)?;
                 v.extend(sy.iter().cloned());
             }
         }
@@ -617,7 +619,6 @@ fn cx_zero(n: usize, limits: &Limits) -> Result<Vec<u8>> {
 
 // --- Huffman (T.88 anexo B) ---
 
-#[derive(Clone)]
 struct Huff {
     lines: Vec<HLine>,
 }
@@ -632,6 +633,12 @@ struct HLine {
 }
 
 impl Huff {
+    fn new(mut lines: Vec<HLine>) -> Result<Self> {
+        assign_codes(&mut lines)?;
+        lines.sort_by_key(|l| (l.preflen, l.code));
+        Ok(Huff { lines })
+    }
+
     fn decode(&self, bits: &mut BitIn) -> Result<Option<i32>> {
         let mut v = 0u32;
         let mut len = 0u8;
@@ -641,15 +648,17 @@ impl Huff {
             if len > 32 {
                 return Err(Error::Syntax("JBIG2 Huffman"));
             }
-            for line in &self.lines {
-                if line.preflen == len && line.code == v {
-                    if line.kind == 3 {
-                        return Ok(None);
-                    }
-                    let off = if line.rangelen == 0 { 0 } else { bits.bits(line.rangelen)? as i32 };
-                    let val = if line.kind == 1 { line.low.wrapping_sub(off) } else { line.low.wrapping_add(off) };
-                    return Ok(Some(val));
+            // Una tabla propia puede tener miles de líneas: no se recorren todas en cada bit.
+            let i = self.lines.partition_point(|l| (l.preflen, l.code) < (len, v));
+            if let Some(line) = self.lines.get(i)
+                && (line.preflen, line.code) == (len, v)
+            {
+                if line.kind == 3 {
+                    return Ok(None);
                 }
+                let off = if line.rangelen == 0 { 0 } else { bits.bits(line.rangelen)? as i32 };
+                let val = if line.kind == 1 { line.low.wrapping_sub(off) } else { line.low.wrapping_add(off) };
+                return Ok(Some(val));
             }
         }
     }
@@ -687,16 +696,14 @@ impl Huff {
             let p = bits.bits(htps)? as u8;
             lines.push(HLine { preflen: p, rangelen: 0, low: 0, kind: 3, code: 0 });
         }
-        assign_codes(&mut lines)?;
-        Ok(Huff { lines })
+        Huff::new(lines)
     }
 
     fn standard(id: u8) -> Result<Self> {
         let (_oob, raw) = std_table(id)?;
-        let mut lines: Vec<HLine> =
+        let lines: Vec<HLine> =
             raw.iter().map(|&(preflen, rangelen, low, kind)| HLine { preflen, rangelen, low, kind, code: 0 }).collect();
-        assign_codes(&mut lines)?;
-        Ok(Huff { lines })
+        Huff::new(lines)
     }
 }
 
@@ -711,12 +718,12 @@ fn assign_codes(lines: &mut [HLine]) -> Result<()> {
     let mut first = [0u32; 33];
     hist[0] = 0;
     for len in 1..=32 {
-        first[len] = (first[len - 1] + hist[len - 1]) << 1;
+        first[len] = first[len - 1].wrapping_add(hist[len - 1]) << 1;
         let mut code = first[len];
         for l in lines.iter_mut() {
             if l.preflen as usize == len {
                 l.code = code;
-                code += 1;
+                code = code.wrapping_add(1);
             }
         }
     }
@@ -938,22 +945,20 @@ const T15: [(u8, u8, i32, u8); 13] = [
 impl Huff {
     fn standard_full(id: u8) -> Result<Self> {
         if id == 12 {
-            let mut lines: Vec<HLine> = T12
+            let lines: Vec<HLine> = T12
                 .iter()
                 .chain(T12B.iter())
                 .map(|&(preflen, rangelen, low, kind)| HLine { preflen, rangelen, low, kind, code: 0 })
                 .collect();
-            assign_codes(&mut lines)?;
-            return Ok(Huff { lines });
+            return Huff::new(lines);
         }
         if id == 13 {
-            let mut lines: Vec<HLine> = T13
+            let lines: Vec<HLine> = T13
                 .iter()
                 .chain([(7u8, 32u8, 141i32, 2u8)].iter())
                 .map(|&(preflen, rangelen, low, kind)| HLine { preflen, rangelen, low, kind, code: 0 })
                 .collect();
-            assign_codes(&mut lines)?;
-            return Ok(Huff { lines });
+            return Huff::new(lines);
         }
         Huff::standard(id)
     }
@@ -1368,7 +1373,7 @@ struct TextParams<'a> {
     h: u32,
     ninst: u32,
     strips: u32,
-    syms: &'a [Bm],
+    syms: &'a [Rc<Bm>],
     def_pix: u8,
     comb: u8,
     transp: bool,
@@ -1399,17 +1404,29 @@ fn comb_pix(op: u8, a: u8, b: u8) -> u8 {
     }
 }
 
-fn draw_bm(dst: &mut Bm, src: &Bm, x0: i32, y0: i32, op: u8) {
-    for y in 0..src.h as i32 {
-        for x in 0..src.w as i32 {
-            let dx = x0 + x;
-            let dy = y0 + y;
-            if dx >= 0 && dy >= 0 && dx < dst.w as i32 && dy < dst.h as i32 {
-                let i = dy as usize * dst.w as usize + dx as usize;
-                dst.p[i] = comb_pix(op, dst.p[i], src.get(x, y));
-            }
+fn draw_bm(dst: &mut Bm, src: &Bm, x0: i32, y0: i32, op: u8, limits: &Limits) -> Result<()> {
+    limits.charge(combine(&mut dst.p, dst.w, dst.h, src, x0, y0, op) / 8 + 8)
+}
+
+/// Combina `src` en (`x0`, `y0`) de un mapa de `w` × `h`. Devuelve cuántos píxeles ha tocado.
+fn combine(dst: &mut [u8], w: u32, h: u32, src: &Bm, x0: i32, y0: i32, op: u8) -> u64 {
+    let clip = |at: i32, n: u32, max: u32| {
+        let at = at as i64;
+        (at.clamp(0, max as i64), (at + n as i64).clamp(0, max as i64))
+    };
+    let ((l, r), (t, b)) = (clip(x0, src.w, w), clip(y0, src.h, h));
+    if l >= r || t >= b {
+        return 0;
+    }
+    let n = (r - l) as usize;
+    for y in t..b {
+        let from = (y - y0 as i64) as usize * src.w as usize + (l - x0 as i64) as usize;
+        let to = y as usize * w as usize + l as usize;
+        for (d, &s) in dst[to..to + n].iter_mut().zip(&src.p[from..from + n]) {
+            *d = comb_pix(op, *d, s);
         }
     }
+    (r - l) as u64 * (b - t) as u64
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1427,7 +1444,7 @@ fn decode_text(
     let mut codes: Vec<_> = p.symcodes.unwrap_or_default().iter().zip(0..).map(|(&(l, c), i)| (l, c, i)).collect();
     codes.sort_unstable();
     let dt0 = if p.huff { p.dt.unwrap().decode(bits)?.unwrap_or(0) } else { ia_decode(mq, &mut ia.iadt)?.unwrap_or(0) };
-    let mut stript = -dt0.saturating_mul(p.strips as i32);
+    let mut stript = dt0.saturating_mul(p.strips as i32).saturating_neg();
     let mut firsts = 0i32;
     let mut ninst = 0u32;
     let mut guard = 0u32;
@@ -1468,6 +1485,7 @@ fn decode_text(
             if idi as usize >= p.syms.len() {
                 return Err(Error::Syntax("JBIG2 símbolo"));
             }
+            limits.charge(32)?;
             let mut ib = p.syms[idi as usize].clone();
             let ri = if !p.refine {
                 0
@@ -1502,19 +1520,23 @@ fn decode_text(
                     rsize = p.rsize.unwrap().decode(bits)?.unwrap_or(0).max(0) as usize;
                     bits.align();
                 }
-                let rw = (ib.w as i32 + rdw).max(0) as u32;
-                let rh = (ib.h as i32 + rdh).max(0) as u32;
-                let rdx0 = (rdw >> 1) + rdx;
-                let rdy0 = (rdh >> 1) + rdy;
+                let rw = (ib.w as i32).saturating_add(rdw).max(0) as u32;
+                let rh = (ib.h as i32).saturating_add(rdh).max(0) as u32;
+                let rdx0 = (rdw >> 1).wrapping_add(rdx);
+                let rdy0 = (rdh >> 1).wrapping_add(rdy);
                 if p.huff {
                     let start = bits.pos;
                     let end = start.saturating_add(rsize).min(data.len());
                     let mut sub = Mq::new(&data[start..end.max(start + 1).min(data.len())])?;
-                    ib = decode_refine(&mut sub, gr, rw, rh, p.rtempl, &ib, rdx0, rdy0, false, p.ratx, p.raty, limits)?;
+                    ib = Rc::new(decode_refine(
+                        &mut sub, gr, rw, rh, p.rtempl, &ib, rdx0, rdy0, false, p.ratx, p.raty, limits,
+                    )?);
                     bits.pos = end;
                     bits.bit = 0;
                 } else {
-                    ib = decode_refine(mq, gr, rw, rh, p.rtempl, &ib, rdx0, rdy0, false, p.ratx, p.raty, limits)?;
+                    ib = Rc::new(decode_refine(
+                        mq, gr, rw, rh, p.rtempl, &ib, rdx0, rdy0, false, p.ratx, p.raty, limits,
+                    )?);
                 }
             }
             let wi = ib.w as i32;
@@ -1527,7 +1549,7 @@ fn decode_text(
             }
             let si = curs;
             let (x0, y0) = place_symbol(p.transp, p.refcorner, si, ti, wi, hi);
-            draw_bm(&mut reg, &ib, x0, y0, p.comb);
+            draw_bm(&mut reg, &ib, x0, y0, p.comb, limits)?;
             if !p.transp && (p.refcorner == 0 || p.refcorner == 1) {
                 curs = curs.saturating_add(wi - 1);
             }
@@ -1548,11 +1570,11 @@ fn place_symbol(transp: bool, corner: u8, s: i32, t: i32, w: i32, h: i32) -> (i3
     let (mut x, mut y) = if transp { (t, s) } else { (s, t) };
     match corner {
         1 => {}
-        3 => x -= w - 1,
-        0 => y -= h - 1,
+        3 => x = x.saturating_sub(w - 1),
+        0 => y = y.saturating_sub(h - 1),
         _ => {
-            x -= w - 1;
-            y -= h - 1;
+            x = x.saturating_sub(w - 1);
+            y = y.saturating_sub(h - 1);
         }
     }
     (x, y)
@@ -1582,7 +1604,7 @@ fn decode_symbol_dict(
     data: &[u8],
     huff: bool,
     refagg: bool,
-    insyms: &[Bm],
+    mut syms: Vec<Rc<Bm>>,
     nnew: u32,
     nex: u32,
     tables: &SymHuff<'_>,
@@ -1594,17 +1616,17 @@ fn decode_symbol_dict(
     gb: &mut [u8],
     gr: &mut [u8],
     limits: &Limits,
-) -> Result<Vec<Bm>> {
+) -> Result<Vec<Rc<Bm>>> {
     if nnew > MAX_SYMS || nex > MAX_SYMS {
         return Err(Error::Limit("JBIG2 símbolos"));
     }
     let mut bits = BitIn::new(data);
     let mut mq = if huff { Mq { data, bp: 0, c: 0, a: 0x8000, ct: 0 } } else { Mq::new(data)? };
-    let nsyms_max = (insyms.len() as u32).saturating_add(nnew);
-    let scl = ceil_log2(nsyms_max);
+    // Los que entran y, detrás, los nuevos.
+    let scl = ceil_log2((syms.len() as u32).saturating_add(nnew));
     let mut ia = Iadec::new(scl, limits)?;
-    let mut news = Vec::new();
-    news.try_reserve_exact(nnew as usize).map_err(|_| Error::Limit("memoria"))?;
+    let std = AggHuff::new()?;
+    syms.try_reserve_exact(nnew as usize).map_err(|_| Error::Limit("memoria"))?;
     let mut widths = Vec::new();
     let mut hcheight = 0i32;
     let mut nsd = 0u32;
@@ -1629,6 +1651,7 @@ fn decode_symbol_dict(
         loop {
             let dw = if huff { tables.dw.unwrap().decode(&mut bits)? } else { ia_decode(&mut mq, &mut ia.iadw)? };
             let Some(dw) = dw else { break };
+            limits.charge(32)?;
             symw = symw.saturating_add(dw);
             if !(0..=1 << 16).contains(&symw) {
                 return Err(Error::Syntax("JBIG2 ancho"));
@@ -1642,9 +1665,8 @@ fn decode_symbol_dict(
                     &mut ia,
                     huff,
                     refagg,
-                    insyms,
-                    &news,
-                    nnew,
+                    &syms,
+                    scl,
                     symw as u32,
                     hcheight as u32,
                     templ,
@@ -1653,11 +1675,12 @@ fn decode_symbol_dict(
                     ratx,
                     raty,
                     tables,
+                    &std,
                     gb,
                     gr,
                     limits,
                 )?;
-                news.push(bm);
+                syms.push(Rc::new(bm));
             } else {
                 widths.push(symw as u32);
             }
@@ -1668,22 +1691,23 @@ fn decode_symbol_dict(
         }
         if huff && !refagg {
             let bmsize = tables.bmsize.unwrap().decode(&mut bits)?.unwrap_or(0);
+            let bmsize = usize::try_from(bmsize).map_err(|_| Error::Syntax("JBIG2 MMR"))?;
             bits.align();
             let collective = if bmsize == 0 {
                 let stride = (totw as u32).div_ceil(8) as usize;
                 let nbytes = stride.checked_mul(hcheight as usize).ok_or(Error::Limit("JBIG2"))?;
-                if bits.pos + nbytes > data.len() {
+                if bits.pos.saturating_add(nbytes) > data.len() {
                     return Err(Error::Syntax("JBIG2 colectivo"));
                 }
                 let raw = &data[bits.pos..bits.pos + nbytes];
                 bits.pos += nbytes;
                 unpack_rows(raw, totw as u32, hcheight as u32, limits)?
             } else {
-                if bits.pos + bmsize as usize > data.len() {
+                if bits.pos + bmsize > data.len() {
                     return Err(Error::Syntax("JBIG2 MMR"));
                 }
-                let raw = &data[bits.pos..bits.pos + bmsize as usize];
-                bits.pos += bmsize as usize;
+                let raw = &data[bits.pos..bits.pos + bmsize];
+                bits.pos += bmsize;
                 decode_mmr(raw, totw as u32, hcheight as u32, limits)?
             };
             bits.align();
@@ -1701,13 +1725,13 @@ fn decode_symbol_dict(
                         s.set(x, y, collective.get(x0 as i32 + x, y));
                     }
                 }
-                news.push(s);
+                syms.push(Rc::new(s));
                 x0 += w;
             }
         }
     }
     // exportación
-    let total = insyms.len() + news.len();
+    let total = syms.len();
     let mut flags = try_vec(total, 0u8)?;
     let mut exi = 0usize;
     let mut cur = 0u8;
@@ -1717,21 +1741,14 @@ fn decode_symbol_dict(
         if g2 > total as u32 + 8 {
             return Err(Error::Syntax("JBIG2 export"));
         }
-        let run = if huff {
-            Huff::standard_full(1)?.decode(&mut bits)?.unwrap_or(0)
-        } else {
-            ia_decode(&mut mq, &mut ia.iaex)?.unwrap_or(0)
-        };
+        let run =
+            if huff { std.t1.decode(&mut bits)?.unwrap_or(0) } else { ia_decode(&mut mq, &mut ia.iaex)?.unwrap_or(0) };
         if run < 0 {
             return Err(Error::Syntax("JBIG2 export"));
         }
-        let run = run as usize;
-        for k in 0..run {
-            if exi + k < total {
-                flags[exi + k] = cur;
-            }
-        }
-        exi = exi.saturating_add(run);
+        let run = (run as usize).min(total - exi);
+        flags[exi..exi + run].fill(cur);
+        exi += run;
         cur ^= 1;
         if run == 0 {
             // evita bucle infinito en flujos hostiles
@@ -1740,16 +1757,7 @@ fn decode_symbol_dict(
             }
         }
     }
-    let mut out = Vec::new();
-    for (i, &f) in flags.iter().enumerate() {
-        if f == 1 {
-            if i < insyms.len() {
-                out.push(insyms[i].clone());
-            } else {
-                out.push(news[i - insyms.len()].clone());
-            }
-        }
-    }
+    let out: Vec<_> = syms.into_iter().zip(&flags).filter(|(_, f)| **f == 1).map(|(s, _)| s).collect();
     if out.len() as u32 != nex && out.is_empty() && nex > 0 {
         return Err(Error::Syntax("JBIG2 export"));
     }
@@ -1761,6 +1769,22 @@ struct SymHuff<'a> {
     dw: Option<&'a Huff>,
     bmsize: Option<&'a Huff>,
     agg: Option<&'a Huff>,
+}
+
+/// Las tablas normalizadas que usan los símbolos hechos con otros (6.5.8.2).
+struct AggHuff {
+    t1: Huff,
+    t6: Huff,
+    t8: Huff,
+    t11: Huff,
+    t15: Huff,
+}
+
+impl AggHuff {
+    fn new() -> Result<Self> {
+        let t = Huff::standard_full;
+        Ok(AggHuff { t1: t(1)?, t6: t(6)?, t8: t(8)?, t11: t(11)?, t15: t(15)? })
+    }
 }
 
 fn unpack_rows(raw: &[u8], w: u32, h: u32, limits: &Limits) -> Result<Bm> {
@@ -1783,9 +1807,8 @@ fn decode_sym_bm(
     ia: &mut Iadec,
     huff: bool,
     refagg: bool,
-    insyms: &[Bm],
-    news: &[Bm],
-    nnew: u32,
+    syms: &[Rc<Bm>],
+    scl: u8,
     w: u32,
     h: u32,
     _templ: u8,
@@ -1794,6 +1817,7 @@ fn decode_sym_bm(
     ratx: [i8; 2],
     raty: [i8; 2],
     tables: &SymHuff<'_>,
+    std: &AggHuff,
     gb: &mut [u8],
     gr: &mut [u8],
     limits: &Limits,
@@ -1806,57 +1830,29 @@ fn decode_sym_bm(
     if ninst <= 0 {
         return Err(Error::Syntax("JBIG2 agregación"));
     }
-    let mut all = Vec::new();
-    all.extend(insyms.iter().cloned());
-    all.extend(news.iter().cloned());
-    let scl = ceil_log2((insyms.len() as u32).saturating_add(nnew));
     if ninst == 1 {
-        let idi = if huff {
-            let nb = ceil_log2((insyms.len() as u32).saturating_add(nnew).max(1));
-            bits.bits(nb)?
-        } else {
-            iaid_decode(mq, &mut ia.iaid, scl)
-        };
-        if idi as usize >= all.len() {
-            return Err(Error::Syntax("JBIG2 ref"));
-        }
-        let t15 = Huff::standard_full(15)?;
-        let rdx = if huff { t15.decode(bits)?.unwrap_or(0) } else { ia_decode(mq, &mut ia.iardx)?.unwrap_or(0) };
-        let rdy = if huff { t15.decode(bits)?.unwrap_or(0) } else { ia_decode(mq, &mut ia.iardy)?.unwrap_or(0) };
+        let idi = if huff { bits.bits(scl)? } else { iaid_decode(mq, &mut ia.iaid, scl) };
+        let refr = syms.get(idi as usize).ok_or(Error::Syntax("JBIG2 ref"))?;
+        let rdx = if huff { std.t15.decode(bits)?.unwrap_or(0) } else { ia_decode(mq, &mut ia.iardx)?.unwrap_or(0) };
+        let rdy = if huff { std.t15.decode(bits)?.unwrap_or(0) } else { ia_decode(mq, &mut ia.iardy)?.unwrap_or(0) };
         if huff {
-            let t1 = Huff::standard_full(1)?;
-            let sz = t1.decode(bits)?.unwrap_or(0).max(0) as usize;
+            let sz = std.t1.decode(bits)?.unwrap_or(0).max(0) as usize;
             bits.align();
             let start = bits.pos;
             let end = start.saturating_add(sz).min(data.len());
             let mut sub = Mq::new(&data[start..end])?;
-            let refr =
-                decode_refine(&mut sub, gr, w, h, rtempl, &all[idi as usize], rdx, rdy, false, ratx, raty, limits)?;
+            let bm = decode_refine(&mut sub, gr, w, h, rtempl, refr, rdx, rdy, false, ratx, raty, limits)?;
             bits.pos = end;
             bits.bit = 0;
-            return Ok(refr);
+            return Ok(bm);
         }
-        let refr = decode_refine(mq, gr, w, h, rtempl, &all[idi as usize], rdx, rdy, false, ratx, raty, limits)?;
-        return Ok(refr);
+        return decode_refine(mq, gr, w, h, rtempl, refr, rdx, rdy, false, ratx, raty, limits);
     }
-    let t6 = Huff::standard_full(6)?;
-    let t8 = Huff::standard_full(8)?;
-    let t11 = Huff::standard_full(11)?;
-    let t15 = Huff::standard_full(15)?;
-    let t1 = Huff::standard_full(1)?;
+    // Todos los identificadores miden lo mismo: el código es el propio número.
     let mut codes = Vec::new();
     if huff {
-        let nb = ceil_log2((insyms.len() as u32).saturating_add(nnew).max(1));
-        let mut lens = vec![nb; all.len()];
-        let mut dummy = Vec::new();
-        for _ in 0..all.len() {
-            dummy.push(HLine { preflen: nb, rangelen: 0, low: 0, kind: 0, code: 0 });
-        }
-        assign_codes(&mut dummy)?;
-        for (i, l) in dummy.iter().enumerate() {
-            codes.push((l.preflen, l.code));
-            let _ = (i, &mut lens);
-        }
+        limits.charge(syms.len() as u64)?;
+        codes = (0..syms.len() as u32).map(|i| (scl, i)).collect();
     }
     let p = TextParams {
         huff,
@@ -1865,20 +1861,20 @@ fn decode_sym_bm(
         h,
         ninst: ninst as u32,
         strips: 1,
-        syms: &all,
+        syms,
         def_pix: 0,
         comb: 0,
         transp: false,
         refcorner: 1,
         dsoffset: 0,
-        fs: Some(&t6),
-        ds: Some(&t8),
-        dt: Some(&t11),
-        rdw: Some(&t15),
-        rdh: Some(&t15),
-        rdx: Some(&t15),
-        rdy: Some(&t15),
-        rsize: Some(&t1),
+        fs: Some(&std.t6),
+        ds: Some(&std.t8),
+        dt: Some(&std.t11),
+        rdw: Some(&std.t15),
+        rdh: Some(&std.t15),
+        rdx: Some(&std.t15),
+        rdy: Some(&std.t15),
+        rsize: Some(&std.t1),
         rtempl,
         ratx,
         raty,
@@ -1907,19 +1903,6 @@ fn pack_bitmap(page: &Page, limits: &Limits) -> Result<Bitmap> {
     Ok(Bitmap { width: page.w, height: page.h, stride, data })
 }
 
-fn combine_page(page: &mut Page, bm: &Bm, x: i32, y: i32, op: u8) {
-    for yy in 0..bm.h as i32 {
-        for xx in 0..bm.w as i32 {
-            let dx = x + xx;
-            let dy = y + yy;
-            if dx >= 0 && dy >= 0 && dx < page.w as i32 && dy < page.h as i32 {
-                let i = dy as usize * page.w as usize + dx as usize;
-                page.bits[i] = comb_pix(op, page.bits[i], bm.get(xx, yy));
-            }
-        }
-    }
-}
-
 fn read_region(r: &mut Reader) -> Result<(u32, u32, i32, i32, u8)> {
     Ok((r.u32()?, r.u32()?, r.i32()?, r.i32()?, r.u8()? & 7))
 }
@@ -1933,15 +1916,7 @@ impl Decoder {
             if !page.unknown_h {
                 return Ok(());
             }
-            self.limits.check_pixels(page.w, y2)?;
-            let n = (page.w as usize).checked_mul(y2 as usize).ok_or(Error::Limit("JBIG2"))?;
-            let mut bits = alloc(n, &self.limits)?;
-            bits[..page.bits.len()].copy_from_slice(&page.bits);
-            if page.def_pix != 0 {
-                bits[page.bits.len()..].fill(1);
-            }
-            page.bits = bits;
-            page.h = y2;
+            page.grow(y2, &self.limits)?;
         }
         Ok(())
     }
@@ -1988,16 +1963,17 @@ impl Decoder {
             aty[1] = r.i8()?;
         }
         let body = r.rest();
-        let refr = if hdr.refs.is_empty() { self.page_slice(x, y, w, h)? } else { self.aux_or_region(hdr.refs[0])? };
+        let refr =
+            if hdr.refs.is_empty() { Rc::new(self.page_slice(x, y, w, h)?) } else { self.aux_or_region(hdr.refs[0])? };
         let mut mq = Mq::new(body)?;
         let mut cx = cx_zero(1 << 13, &self.limits)?;
         let bm = decode_refine(&mut mq, &mut cx, w, h, templ, &refr, 0, 0, tpgr, atx, aty, &self.limits)?;
         if hdr.kind == 40 {
-            self.replace_aux(hdr, bm, x, y)?;
+            self.replace_aux(hdr, Rc::new(bm), x, y)?;
         } else if hdr.refs.is_empty() {
             self.ensure_page_h((y as u32).saturating_add(h))?;
             if let Some(page) = self.page.as_mut() {
-                combine_page(page, &bm, x, y, 4);
+                combine(&mut page.bits, page.w, page.h, &bm, x, y, 4);
             }
         } else {
             self.place_region(hdr, bm, x, y, op, w, h)?;
@@ -2021,7 +1997,7 @@ impl Decoder {
         Ok(bm)
     }
 
-    fn aux_or_region(&self, num: u32) -> Result<Bm> {
+    fn aux_or_region(&self, num: u32) -> Result<Rc<Bm>> {
         if let Some(page) = &self.page
             && let Some(a) = page.aux.iter().find(|a| a.seg == num)
         {
@@ -2039,7 +2015,7 @@ impl Decoder {
         }
     }
 
-    fn replace_aux(&mut self, hdr: &Header, bm: Bm, _x: i32, _y: i32) -> Result<()> {
+    fn replace_aux(&mut self, hdr: &Header, bm: Rc<Bm>, _x: i32, _y: i32) -> Result<()> {
         if let Some(&r) = hdr.refs.first() {
             self.drop_aux(r);
         }
@@ -2054,20 +2030,20 @@ impl Decoder {
     fn place_region(&mut self, hdr: &Header, bm: Bm, x: i32, y: i32, op: u8, w: u32, h: u32) -> Result<()> {
         let intermediate = matches!(hdr.kind, 4 | 20 | 36 | 40);
         if intermediate {
-            self.replace_aux(hdr, bm, x, y)?;
+            self.replace_aux(hdr, Rc::new(bm), x, y)?;
             return Ok(());
         }
         self.ensure_page_h((y.max(0) as u32).saturating_add(h))?;
         if let Some(page) = self.page.as_mut() {
-            combine_page(page, &bm, x, y, op);
+            combine(&mut page.bits, page.w, page.h, &bm, x, y, op);
         }
-        self.segs.push(Seg { num: hdr.num, payload: Payload::Region(bm) });
+        self.segs.push(Seg { num: hdr.num, payload: Payload::Region(Rc::new(bm)) });
         let _ = w;
         Ok(())
     }
 
-    fn pick_table(std_id: u8, user: bool, custom: &mut std::vec::IntoIter<Huff>) -> Result<Huff> {
-        if user { custom.next().ok_or(Error::Syntax("JBIG2 tabla")) } else { Huff::standard_full(std_id) }
+    fn pick_table(std_id: u8, user: bool, custom: &mut std::vec::IntoIter<Rc<Huff>>) -> Result<Rc<Huff>> {
+        if user { custom.next().ok_or(Error::Syntax("JBIG2 tabla")) } else { Huff::standard_full(std_id).map(Rc::new) }
     }
 
     fn sym_dict(&mut self, hdr: &Header, data: &[u8]) -> Result<()> {
@@ -2105,7 +2081,7 @@ impl Decoder {
         let nex = r.u32()?;
         let nnew = r.u32()?;
         let body = r.rest();
-        let insyms = self.symbols_of(&hdr.refs)?;
+        let syms = self.symbols_of(&hdr.refs)?;
         let custom = self.tables_of(&hdr.refs)?;
         let mut cit = custom.into_iter();
         let dh =
@@ -2124,12 +2100,12 @@ impl Decoder {
         } else {
             cx_zero(1 << 13, &self.limits)?
         };
-        let tables = SymHuff { dh: dh.as_ref(), dw: dw.as_ref(), bmsize: bmsize.as_ref(), agg: agg.as_ref() };
+        let tables = SymHuff { dh: dh.as_deref(), dw: dw.as_deref(), bmsize: bmsize.as_deref(), agg: agg.as_deref() };
         let exported = decode_symbol_dict(
             body,
             huff,
             refagg,
-            &insyms,
+            syms,
             nnew,
             nex,
             &tables,
@@ -2142,10 +2118,10 @@ impl Decoder {
             &mut gr,
             &self.limits,
         )?;
-        let payload = if ctx_retain { Payload::GbCtx(gb, gr) } else { Payload::None };
         self.segs.push(Seg { num: hdr.num, payload: Payload::Symbols(exported) });
         if ctx_retain {
-            self.segs.push(Seg { num: hdr.num, payload });
+            self.limits.charge((gb.len() + gr.len()) as u64)?;
+            self.segs.push(Seg { num: hdr.num, payload: Payload::GbCtx(gb, gr) });
         }
         Ok(())
     }
@@ -2275,14 +2251,14 @@ impl Decoder {
             transp,
             refcorner,
             dsoffset: dsoff,
-            fs: fs.as_ref(),
-            ds: ds.as_ref(),
-            dt: dt.as_ref(),
-            rdw: rdw.as_ref(),
-            rdh: rdh.as_ref(),
-            rdx: rdx.as_ref(),
-            rdy: rdy.as_ref(),
-            rsize: rsize.as_ref(),
+            fs: fs.as_deref(),
+            ds: ds.as_deref(),
+            dt: dt.as_deref(),
+            rdw: rdw.as_deref(),
+            rdh: rdh.as_deref(),
+            rdx: rdx.as_deref(),
+            rdy: rdy.as_deref(),
+            rsize: rsize.as_deref(),
             rtempl,
             ratx,
             raty,
@@ -2324,7 +2300,7 @@ impl Decoder {
             }
             pats.push(p);
         }
-        self.segs.push(Seg { num: hdr.num, payload: Payload::Pats(pats) });
+        self.segs.push(Seg { num: hdr.num, payload: Payload::Pats(pats.into()) });
         Ok(())
     }
 
@@ -2360,8 +2336,8 @@ impl Decoder {
             let mut sk = Bm::new(hgw, hgh, 0, &self.limits)?;
             for mg in 0..hgh as i32 {
                 for ng in 0..hgw as i32 {
-                    let xx = (hgx + mg * hry + ng * hrx) >> 8;
-                    let yy = (hgy + mg * hrx - ng * hry) >> 8;
+                    let xx = hgx.wrapping_add(mg.wrapping_mul(hry)).wrapping_add(ng.wrapping_mul(hrx)) >> 8;
+                    let yy = hgy.wrapping_add(mg.wrapping_mul(hrx)).wrapping_sub(ng.wrapping_mul(hry)) >> 8;
                     if xx + pw as i32 <= 0 || xx >= w as i32 || yy + ph as i32 <= 0 || yy >= h as i32 {
                         sk.set(ng, mg, 1);
                     }
@@ -2369,17 +2345,19 @@ impl Decoder {
             }
             hskip = Some(sk);
         }
+        // Cada celda ocupa cuatro bytes, aunque con un solo patrón no haya planos que leer.
+        self.limits.charge((hgw as u64).saturating_mul(hgh as u64).saturating_mul(4))?;
         let bpp = ceil_log2(pats.len() as u32);
         let body = r.rest();
         let gi = decode_gray(body, hgw, hgh, bpp, mmr, templ, hskip.as_ref(), &self.limits)?;
         let mut reg = Bm::new(w, h, def_pix, &self.limits)?;
         for mg in 0..hgh as i32 {
             for ng in 0..hgw as i32 {
-                let xx = (hgx + mg * hry + ng * hrx) >> 8;
-                let yy = (hgy + mg * hrx - ng * hry) >> 8;
+                let xx = hgx.wrapping_add(mg.wrapping_mul(hry)).wrapping_add(ng.wrapping_mul(hrx)) >> 8;
+                let yy = hgy.wrapping_add(mg.wrapping_mul(hrx)).wrapping_sub(ng.wrapping_mul(hry)) >> 8;
                 let idx = gi[mg as usize * hgw as usize + ng as usize] as usize;
                 if idx < pats.len() {
-                    draw_bm(&mut reg, &pats[idx], xx, yy, comb);
+                    draw_bm(&mut reg, &pats[idx], xx, yy, comb, &self.limits)?;
                 }
             }
         }

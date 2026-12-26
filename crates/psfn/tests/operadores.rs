@@ -322,6 +322,12 @@ fn hostile_programs() {
     // Muchísimos módulos distintos.
     let moduli: String = (0..60_000).map(|i| format!("dup mul 7 add {} mod ", 2 + i % 18_000)).collect();
     assert!(eval(&type4(&[[0.0, 9.0]], 1, &format!("{{ cvi {moduli} }}")), &[3.0]).is_ok());
+    // Doscientos mil restos en cadena: cada uno se queda en el registro del anterior y la pila no lo nota.
+    for tail in ["65535 and", "65536 mod"] {
+        let chain: String =
+            (0..200_000).map(|i| format!("{} mul {} add {tail} ", 3 + 2 * (i % 16_000), 1 + i % 60_000)).collect();
+        assert!(eval(&type4(&[[0.0, 1.0]], 1, &format!("{{ 65535 mul cvi 65535 and {chain} }}")), &[0.37]).is_ok());
+    }
     // Sin optimizar tarda más; lo que se vigila es que no sea cuadrático.
     assert!(time.elapsed().as_secs() < 60, "{:?}", time.elapsed());
 }

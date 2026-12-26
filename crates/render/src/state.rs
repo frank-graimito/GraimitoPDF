@@ -33,6 +33,9 @@ pub fn blend_mode(name: &[u8]) -> Option<Mode> {
 /// Máscara suave tal como la deja `gs`: su diccionario y la CTM de ese momento, que es en la que se dibuja,
 /// y lo que hace falta para dibujarla (mask.rs).
 pub struct SoftMask {
+    /// Máscaras una dentro de otra, contando esta, y órdenes que se preparan con ella, contando las de las demás.
+    pub depth: usize,
+    pub orders: u64,
     pub dict: Arc<Dict>,
     pub ctm: Matrix,
     /// El grupo /G ya interpretado, en píxeles de página.

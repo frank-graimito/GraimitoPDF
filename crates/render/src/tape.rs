@@ -754,7 +754,7 @@ impl Tape {
         for (at, _) in open {
             groups[at] = page;
         }
-        // La anidación de máscaras está acotada por la del intérprete, que es quien las crea.
+        // Las máscaras de dentro de otras las acota y las cobra quien las crea (mask.rs).
         let mut masks = HashMap::new();
         for sm in self.blends().filter_map(|b| b.smask.as_ref()) {
             masks.entry(Arc::as_ptr(sm) as usize).or_insert_with(|| sm.tape.prepare(m, page));

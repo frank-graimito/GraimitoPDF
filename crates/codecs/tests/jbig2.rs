@@ -115,3 +115,67 @@ fn mutations() {
         let _ = jbig2::decode(&data, globals, limits);
     }
 }
+
+/// Un segmento: tipo, a quién cita y datos.
+fn segment(num: u32, kind: u8, refs: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s = num.to_be_bytes().to_vec();
+    s.push(kind);
+    s.extend((0xE000_0000 | refs.len() as u32).to_be_bytes());
+    s.resize(s.len() + (refs.len() + 1).div_ceil(8), 0);
+    s.extend(refs);
+    s.push(1);
+    s.extend((data.len() as u32).to_be_bytes());
+    s.extend(data);
+    s
+}
+
+fn words(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+fn bits(s: &str) -> Vec<u8> {
+    let s: Vec<_> = s.bytes().filter(|b| *b != b' ').collect();
+    s.chunks(8).map(|c| c.iter().enumerate().fold(0, |v, (i, b)| v | ((b - b'0') << (7 - i)))).collect()
+}
+
+/// Una página de 64 × 64 y un diccionario (el segmento 1) con un solo símbolo blanco de 8.192 × 8.192: 1 KB de MMR.
+fn huge_symbol() -> Vec<u8> {
+    let page = [words(&[64, 64, 0, 0]), vec![0, 0, 0]].concat();
+    let sizes = format!("11111{:032b} 111110{:032b} 111111 110{:016b}", 8192 - 76, 8192 - 75, 1024 - 272);
+    let dict = [vec![0, 1], words(&[1, 1]), bits(&sizes), vec![0xFF; 1024], bits("00000 00001")].concat();
+    [segment(0, 48, &[], &page), segment(1, 0, &[], &dict)].concat()
+}
+
+fn region(w: u32, h: u32) -> Vec<u8> {
+    [words(&[w, h, 0, 0]), vec![0]].concat()
+}
+
+/// Una región de texto Huffman de `side` píxeles de lado que dibuja `n` veces el símbolo 0 de `syms`, cada una en su fila.
+fn text(side: u32, syms: usize, len: usize, n: u32) -> Vec<u8> {
+    let run: String = (0..35).map(|i| if i == len { "0001" } else { "0000" }).collect();
+    let ids = bits(&(run + &"0".repeat(syms)));
+    let draw = format!("0 00 0000000 {} 01", "0".repeat(len));
+    let body = bits(&("0".to_string() + &draw.repeat(n as usize)));
+    [region(side, side), vec![0, 0x11, 0, 0], words(&[n]), ids, body].concat()
+}
+
+/// Citar mil veces un símbolo enorme no lo copia mil veces: serían 64 GB.
+#[test]
+fn repeated_references_are_shared() {
+    let data = [huge_symbol(), segment(2, 6, &[1; 1000], &text(64, 1000, 10, 1))].concat();
+    let bm = jbig2::decode(&data, None, Limits::default()).unwrap();
+    assert_eq!((bm.width, bm.height), (64, 64));
+}
+
+/// Y dibujarlo trescientas, o llenar una rejilla sin fin con un solo patrón, se corta por trabajo.
+#[test]
+fn repeated_drawing_is_charged() {
+    let limit = |segments: &[Vec<u8>]| {
+        let r = jbig2::decode(&segments.concat(), None, Limits::default());
+        assert!(matches!(r, Err(gr_base::Error::Limit(_))), "{:?}", r.err());
+    };
+    limit(&[huge_symbol(), segment(2, 6, &[1], &text(8192, 1, 1, 300))]);
+    let pattern = [vec![0, 8, 8], words(&[0]), vec![0; 8]].concat();
+    let grid = [region(64, 64), vec![0], words(&[u32::MAX, u32::MAX, 0, 0, 0]), vec![0; 8]].concat();
+    limit(&[huge_symbol(), segment(2, 16, &[], &pattern), segment(3, 22, &[2], &grid)]);
+}

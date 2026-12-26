@@ -705,3 +705,32 @@ fn nested_clip_edge_in_knockout() {
     let img = draw_at(&doc, 1);
     assert_eq!(img.at(10, 50), [128, 0, 0]);
 }
+
+/// `floors` pisos de `wide` máscaras suaves, cada una con las del piso de abajo dentro, y la página las pone todas de abajo arriba.
+fn mask_tower(floors: usize, wide: usize) -> Result<Vec<u8>, gr_base::Error> {
+    let gs = |floor: usize, i: usize| 5 + 2 * (floor * wide + i);
+    let names = |floor: usize| (0..wide).map(|i| format!("/M{floor}x{i} {} 0 R ", gs(floor, i))).collect::<String>();
+    let used = |floor: usize| (0..wide).map(|i| format!("/M{floor}x{i} gs 0 0 90 90 re f ")).collect::<String>();
+    let mut extra = Vec::new();
+    for floor in 0..floors {
+        let (inner, content) = if floor > 0 { (names(floor - 1), used(floor - 1)) } else { Default::default() };
+        for i in 0..wide {
+            extra.push(format!("<< /SMask << /S /Alpha /G {} 0 R >> >>", gs(floor, i) + 1));
+            let dict = format!("{GROUP} /Resources << /ExtGState << {inner} >> >>");
+            extra.push(form(&dict, &(content.clone() + "0 0 80 80 re f")));
+        }
+    }
+    let all: String = (0..floors).map(names).collect();
+    let content: String = (0..floors).map(used).collect();
+    let doc = pdf(&format!("/Resources << /ExtGState << {all} >> >>"), &content, &extra);
+    render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: Some(1) })
+}
+
+/// Las de la caché también cuentan: ni una cadena de mil agota la pila, ni veintiocho pisos de dos se preparan 2^28 veces.
+#[test]
+fn cached_masks_count_as_nested() {
+    assert!(mask_tower(20, 1).is_ok());
+    assert!(mask_tower(6, 2).is_ok());
+    assert!(matches!(mask_tower(1000, 1), Err(gr_base::Error::Limit(_))));
+    assert!(matches!(mask_tower(28, 2), Err(gr_base::Error::Limit(_))));
+}

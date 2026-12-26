@@ -1,4 +1,7 @@
 # Estado de GraimitoPDF
+- **Medida oficial** (v0.1.3, 26-12-2026, M1 Pro de 32 GB, semilla 937559943): **99,57 %, primera de 45** (Teseo 99,01, H1st0ry 98,82, Darkline 98,35).
+  R 16/16, C 99/99, E 142/142 y fuzzing 150/150, P 320/320, D 794/795 y 2.428/2.429, Interactividad y Fidelidad 99 %. Las 16 sesiones suman 10,2 s y la que
+  más memoria pide es Abismo, 528 MB. Las dos páginas de D que faltan son `standard_fonts` y `7132432|2`.
 - **Fecha**: 26-12-2026. Rama `main`.
 - **Hito**: 3b (PDFs corrientes) y la revisión del código nuevo, cerrados: versión 0.1.3, que respecto a la 0.1.2 solo cambia pruebas. Presentada
   a la arena el 26-12-2026.

@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const MAX_MARKED: usize = 4096;
-const MAX_VE: usize = 32;
+/// Grupos dentro de grupos, por referencias y por expresiones: lo que pase de aquí se da por visible.
+const MAX_NESTED: usize = 32;
 const MAX_OCGS: usize = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +26,7 @@ pub(crate) struct State {
     /// OCMD/VE ya evaluados: un ciclo no puede ramificar 8^16 veces.
     memo: HashMap<u32, bool>,
     visiting: HashSet<u32>,
+    depth: usize,
 }
 
 impl State {
@@ -97,15 +99,26 @@ impl Interp<'_> {
             if let Some(&v) = self.layers.memo.get(&r.num) {
                 return Ok(v);
             }
-            if !self.layers.visiting.insert(r.num) {
+            if self.layers.depth >= MAX_NESTED || !self.layers.visiting.insert(r.num) {
                 return Ok(true);
             }
-            let v = self.oc_visible_fresh(oc)?;
+            let v = self.oc_nested(|me| me.oc_visible_fresh(oc))?;
             self.layers.visiting.remove(&r.num);
             self.layers.memo.insert(r.num, v);
             return Ok(v);
         }
-        self.oc_visible_fresh(oc)
+        self.oc_nested(|me| me.oc_visible_fresh(oc))
+    }
+
+    /// Una sola cuenta para los dos caminos que se llaman entre sí: cada objeto puede remitir a otro, sin fin.
+    fn oc_nested(&mut self, f: impl FnOnce(&mut Self) -> Result<bool>) -> Result<bool> {
+        if self.layers.depth >= MAX_NESTED {
+            return Ok(true);
+        }
+        self.layers.depth += 1;
+        let v = f(self);
+        self.layers.depth -= 1;
+        v
     }
 
     fn oc_visible_fresh(&mut self, oc: &Obj) -> Result<bool> {
@@ -116,7 +129,7 @@ impl Interp<'_> {
             || dict.get(b"VE").is_some()
             || dict.get(b"P").is_some()
         {
-            return self.ocmd_visible(dict, 0);
+            return self.ocmd_visible(dict);
         }
         Ok(self.group_on(oc, dict))
     }
@@ -175,12 +188,9 @@ impl Interp<'_> {
         true
     }
 
-    fn ocmd_visible(&mut self, dict: &Dict, depth: usize) -> Result<bool> {
-        if depth > MAX_VE {
-            return Ok(true);
-        }
+    fn ocmd_visible(&mut self, dict: &Dict) -> Result<bool> {
         if let Some(ve) = dict.get(b"VE") {
-            return self.ve_visible(ve, depth);
+            return self.ve_visible(ve);
         }
         let groups = self.doc.at(dict, b"OCGs")?;
         let flags: Vec<bool> = match &groups {
@@ -200,27 +210,24 @@ impl Interp<'_> {
         })
     }
 
-    fn ve_visible(&mut self, ve: &Obj, depth: usize) -> Result<bool> {
-        if depth > MAX_VE {
-            return Ok(true);
-        }
+    fn ve_visible(&mut self, ve: &Obj) -> Result<bool> {
         self.budget.work(1)?;
         if let Some(r) = ve.as_ref() {
             if let Some(&v) = self.layers.memo.get(&r.num) {
                 return Ok(v);
             }
-            if !self.layers.visiting.insert(r.num) {
+            if self.layers.depth >= MAX_NESTED || !self.layers.visiting.insert(r.num) {
                 return Ok(true);
             }
-            let v = self.ve_visible_fresh(ve, depth)?;
+            let v = self.oc_nested(|me| me.ve_visible_fresh(ve))?;
             self.layers.visiting.remove(&r.num);
             self.layers.memo.insert(r.num, v);
             return Ok(v);
         }
-        self.ve_visible_fresh(ve, depth)
+        self.oc_nested(|me| me.ve_visible_fresh(ve))
     }
 
-    fn ve_visible_fresh(&mut self, ve: &Obj, depth: usize) -> Result<bool> {
+    fn ve_visible_fresh(&mut self, ve: &Obj) -> Result<bool> {
         let resolved = self.doc.resolve(ve)?;
         if resolved.as_dict().is_some() {
             return self.oc_visible(ve);
@@ -228,10 +235,10 @@ impl Interp<'_> {
         let Some(list) = resolved.as_array() else { return Ok(true) };
         let Some(op) = list.first().and_then(Obj::as_name) else { return Ok(true) };
         match op {
-            b"Not" => Ok(!self.ve_item(list.get(1), depth + 1)?),
+            b"Not" => Ok(!self.ve_item(list.get(1))?),
             b"And" => {
                 for item in list.iter().skip(1).take(MAX_OCGS) {
-                    if !self.ve_item(Some(item), depth + 1)? {
+                    if !self.ve_item(Some(item))? {
                         return Ok(false);
                     }
                 }
@@ -239,7 +246,7 @@ impl Interp<'_> {
             }
             b"Or" => {
                 for item in list.iter().skip(1).take(MAX_OCGS) {
-                    if self.ve_item(Some(item), depth + 1)? {
+                    if self.ve_item(Some(item))? {
                         return Ok(true);
                     }
                 }
@@ -249,10 +256,10 @@ impl Interp<'_> {
         }
     }
 
-    fn ve_item(&mut self, item: Option<&Obj>, depth: usize) -> Result<bool> {
+    fn ve_item(&mut self, item: Option<&Obj>) -> Result<bool> {
         let Some(item) = item else { return Ok(true) };
         let resolved = self.doc.resolve(item)?;
-        if resolved.as_array().is_some() { self.ve_visible(item, depth) } else { self.oc_visible(item) }
+        if resolved.as_array().is_some() { self.ve_visible(item) } else { self.oc_visible(item) }
     }
 }
 
@@ -415,6 +422,24 @@ mod tests {
             &extra,
         );
         assert_eq!(count(&px, BLUE), 100 * 100);
+    }
+
+    /// Cien mil grupos en cadena, cada uno remitiendo al siguiente: ni agota la pila ni oculta nada.
+    #[test]
+    fn long_chain_keeps_the_stack() {
+        for link in ["/OCGs {} 0 R", "/VE [/Not {} 0 R]"] {
+            let chain: Vec<_> = (0..100_000)
+                .map(|i| format!("<< /Type /OCMD {} >>", link.replace("{}", &(i + 6).to_string())))
+                .collect();
+            let chain: Vec<_> = chain.iter().map(String::as_str).chain(["<< /Type /OCG >>"]).collect();
+            let px = draw(
+                "/OCProperties << /OCGs [5 0 R] /D << >> >>",
+                "/MediaBox [0 0 100 100] /Resources << /Properties << /C 5 0 R >> >>",
+                "/OC /C BDC EMC 1 0 0 rg 0 0 100 100 re f",
+                &chain,
+            );
+            assert_eq!(count(&px, RED), 100 * 100);
+        }
     }
 
     #[test]

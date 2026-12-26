@@ -57,8 +57,21 @@ impl Interp<'_> {
         let tape = self.aside(m, None, |it| it.form(&group, &Dict::default()));
         self.fx.masking -= 1;
         let tape = tape?;
+        // Una máscara de la caché trae las suyas: `masking` no las ve, y prepararlas y soltarlas es recursivo.
+        let inner: std::collections::HashMap<_, _> =
+            tape.blends().filter_map(|b| b.smask.as_ref()).map(|m| (Arc::as_ptr(m), m)).collect();
+        let depth = 1 + inner.values().map(|m| m.depth).max().unwrap_or(0);
+        if depth > MAX_MASKS {
+            return Err(Error::Limit("máscaras anidadas"));
+        }
+        // Cada una se vuelve a preparar en todas las que la usan: con dos por piso, el doble en cada uno.
+        let again = inner.values().fold(0u64, |n, m| n.saturating_add(m.orders));
+        self.budget.work(again.saturating_mul(256))?;
+        let orders = again.saturating_add(64 + tape.orders.len() as u64);
         let mask = Arc::new(SoftMask {
             dict: dict.clone(),
+            depth,
+            orders,
             ctm: m,
             tape,
             luminosity: self.doc.at(dict, b"S")?.as_name() == Some(b"Luminosity"),

@@ -3,7 +3,7 @@
 > I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
 
 Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
-protocolo de [PDF Arena](https://pdf-arena.com/), donde se presenta a competir.
+protocolo de [PDF Arena](https://pdf-arena.com/), donde el 26-12-2026 entró en primer lugar, con un 99,57 %.
 
 ```sh
 cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.3 --locked graimito
@@ -25,21 +25,23 @@ No es un visor con ventana, no edita ni extrae texto.
 
 ## Cómo va
 
-Medido con la 0.1.2 el 26-12-2026 en un Mac M2 de 8 GB, con el corpus y las reglas de la arena de ese día. La 0.1.3 solo cambia las pruebas. No son resultados oficiales.
+Resultados oficiales de la 0.1.3 en PDF Arena, medidos por la arena el 26-12-2026 en un M1 Pro de 32 GB.
 
 | Prueba | Resultado |
 |---|---:|
+| **Nota** | **99,57 %** |
 | Monstruos: las 16 sesiones | 16/16 |
 | Conformidad | 99/99 |
-| Ficheros hostiles | 142/142 |
+| Ficheros hostiles | 142/142 y 150/150 de fuzzing |
 | PDFs corrientes generados | 320/320 |
-| Páginas de la colección de pdf.js | 790/795 |
-| Páginas de PDFs de internet | 2.425/2.429 |
-| Tiempo de las 16 sesiones | 12,5 s |
-| Memoria máxima en las 16 | 465 MB |
+| Páginas de la colección de pdf.js | 794/795 |
+| Páginas de PDFs de internet | 2.428/2.429 |
+| Interactividad | 99 % |
+| Fidelidad | 99 % |
+| Tiempo de las 16 sesiones | 10,2 s |
+| Memoria máxima en las 16 | 528 MB |
 
-De las nueve páginas que faltan, en ocho no coinciden los tres motores que hacen aquí de jueces, así que no se pueden dar por buenas ni por malas.
-La otra es el grosor de una línea fina.
+Las dos páginas que faltan son una de fuentes estándar sin incrustar y otra en la que difiere el grosor de una línea fina.
 
 Son unas 45.000 líneas de Rust en 12 crates, más 8.400 de pruebas (361). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 

@@ -296,7 +296,8 @@ impl<'a> Lower<'a> {
                 Prim::Sub | Prim::Abs => !narrow && self.uses[at] == 1,
                 _ => false,
             };
-            let depth = 1 + self.late[n.a as usize].max(self.late[n.b as usize]);
+            let late = |i: u32| self.late[self.alias[i as usize] as usize];
+            let depth = 1 + late(n.a).max(late(n.b));
             if can && depth <= 4 {
                 self.late[at] = depth;
             } else if narrow {

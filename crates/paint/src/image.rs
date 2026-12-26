@@ -302,6 +302,16 @@ impl<const C: usize> Source<C> {
 }
 
 impl<const C: usize> Plane<C> {
+    /// [`Paint::cost`] de este plano, medido: 0,7 ns por píxel si ya está reducido, 6 si se amplía y 36 si está girado y
+    /// hay que promediar.
+    fn cost(&self) -> u64 {
+        match self.map {
+            Map::Nothing | Map::Straight { u: Axis::Cells { .. }, v: Axis::Cells { .. }, .. } => 1,
+            Map::Skew { reduce: true, .. } => 24,
+            _ => 5,
+        }
+    }
+
     fn row(&self, x: i32, y: i32, out: &mut [[f32; C]]) {
         if let (Some(source), Map::Straight { u, v, .. }) = (&self.source, &self.map)
             && let (Axis::Center { start: first, .. }, Axis::Center { start: top, .. }) = (u, v)
@@ -1248,6 +1258,10 @@ impl Paint for Image {
     fn opaque(&self) -> bool {
         self.alpha.is_none() && self.color.opaque
     }
+
+    fn cost(&self) -> u64 {
+        self.color.cost() + self.alpha.as_ref().map_or(0, Plane::cost)
+    }
 }
 
 /// Máscara de estarcido: deja pasar `ink`, que puede ser un color plano o cualquier otra pintura.
@@ -1274,5 +1288,9 @@ impl Paint for Stencil {
             self.mask.row(x.wrapping_add((b * BATCH) as i32), y, a);
             out.iter_mut().zip(&*a).for_each(|(o, &[a])| o.iter_mut().for_each(|v| *v *= a));
         }
+    }
+
+    fn cost(&self) -> u64 {
+        self.mask.cost() + if self.ink.solid().is_some() { 0 } else { self.ink.cost() }
     }
 }

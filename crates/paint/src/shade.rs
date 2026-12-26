@@ -404,4 +404,9 @@ impl Paint for Shading {
                 && self.to.is_some()
                 && matches!(self.kind, Kind::Line { extend: [true, true], len2, .. } if len2.is_finite()))
     }
+
+    /// La geometría, 7 a 10 ns; cada instrucción de función, de 0,4 a 2.
+    fn cost(&self) -> u64 {
+        self.ramp.cost().saturating_add(6)
+    }
 }

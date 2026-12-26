@@ -884,6 +884,10 @@ impl Paint for MeshPaint {
     fn opaque(&self) -> bool {
         self.outside[3] == 1.0
     }
+
+    fn cost(&self) -> u64 {
+        1
+    }
 }
 
 #[cfg(test)]

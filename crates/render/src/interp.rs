@@ -61,6 +61,9 @@ fn weight((ops, points): (u64, u64)) -> u64 {
     SEGMENT * ops + GIANT.1 * points.saturating_sub(GIANT.0)
 }
 
+/// Un encargo para otro hilo (ver [`pool::beside`]).
+pub(crate) type Errand = Box<dyn FnOnce(&Doc) + Send>;
+
 pub(crate) struct Interp<'a> {
     pub doc: &'a Doc,
     pub budget: &'a Budget,
@@ -101,6 +104,8 @@ pub(crate) struct Interp<'a> {
     pub(crate) shadings: crate::shading::Shadings,
     /// Imágenes descomprimidas (image.rs).
     pub(crate) images: crate::image::Images,
+    /// Lo que otros hilos pueden ir haciendo mientras tanto.
+    pub(crate) beside: Option<&'a pool::Queue<Errand>>,
     /// Transparencia y patrones (group.rs).
     pub(crate) fx: crate::group::Fx,
     /// Mientras se mira si un formulario se puede guardar (repeat.rs) y nada lo impide: si los recursos son suyos.
@@ -161,6 +166,7 @@ impl<'a> Interp<'a> {
             colors: Default::default(),
             shadings: Default::default(),
             images: Default::default(),
+            beside: None,
             fx: Default::default(),
             pure: None,
             peak: 0,

@@ -124,10 +124,25 @@ fn walk(
     k: Option<Option<usize>>,
     budget: &Budget,
 ) -> Result<(Tape, Option<tape::Canvas>)> {
+    gr_base::pool::beside(
+        |errand: interp::Errand| errand(doc),
+        |beside| walk_beside(doc, page, (w, h), k, budget, beside),
+    )
+}
+
+fn walk_beside(
+    doc: &Doc,
+    page: &Page,
+    (w, h): (usize, usize),
+    k: Option<Option<usize>>,
+    budget: &Budget,
+    beside: &gr_base::pool::Queue<interp::Errand>,
+) -> Result<(Tape, Option<tape::Canvas>)> {
     let mut it = interp::Interp::new(doc, budget, base_matrix(page, w, h));
     it.fx.page = Some(gr_base::Rect { x0: 0.0, y0: 0.0, x1: w as f64, y1: h as f64 });
     if let Some(k) = k {
         it.target = Some((w, h, k));
+        it.beside = Some(beside);
         it.tape.direct = true;
         // Sin escala forzada, los píxeles donde coinciden bordes se repasan por muestras (samples.rs).
         it.tape.fine = k.is_none();
@@ -139,6 +154,7 @@ fn walk(
     it.page(page.dict.get(b"Contents").unwrap_or(&gr_doc::Obj::Null), res.as_dict().unwrap_or(&empty))?;
     it.end_group(group);
     // Un fallo del contenido es de la página; el de una anotación se queda en ella.
+    beside.finish();
     it.settle()?;
     it.images.at_once = true;
     it.annotations(page, res.as_dict().unwrap_or(&empty))?;
@@ -333,6 +349,44 @@ mod tests {
         let doc = doc(&[pattern], "/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 0 0 1 1 re f");
         let tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &Budget::new(MAX_MEM, 1 << 20)).unwrap();
         assert_eq!(tape.orders.len(), 1);
+    }
+
+    /// Con hilos libres se adelantan las imágenes y el aplanado; dentro de un reparto, nada. Sale
+    /// el mismo dibujo o el mismo error, y se cobra lo mismo.
+    #[test]
+    fn work_done_ahead_changes_nothing() {
+        let image = |dict: &str, data: String| {
+            let head = "/Subtype/Image/Width 80/Height 80/BitsPerComponent 8/ColorSpace/DeviceGray";
+            format!("<<{head}{dict}/Length {}>>stream\n{data}\nendstream", data.len())
+        };
+        let noise = |n: usize| (0..6400).map(|i| format!("{:02x}", (i * i / 7 + i * n) % 251)).collect::<String>();
+        let objs = [
+            image("/Filter/AHx", noise(1)),
+            image("/Filter/AHx/SMask 5 0 R", noise(3)),
+            image("/Filter/DCTDecode", noise(5)),
+            image("/Filter[/AHx/DCTDecode]", noise(7)),
+        ];
+        let res = "/XObject<</A 5 0 R/B 6 0 R/C 7 0 R/D 8 0 R>>";
+        let place =
+            |i: usize| format!("q 40 {} 9 40 {} {} cm /{} Do Q ", i % 5, 9 * i, 7 * i, ["A", "B", "C", "D"][i % 4]);
+        let shape =
+            |i: usize| format!("{} {} m 9 9 {i} 8 20 {} c 5 5 l 7 {i} l 8 8 l 1 1 l h f ", i % 90, i % 70, i % 60);
+        let content = [(0..9).map(place).collect(), (0..300).map(shape).collect::<String>()];
+        let doc = doc(&objs, res, &content.concat());
+        let draw = |most: u64| {
+            let budget = Budget::new(MAX_MEM, most);
+            let page = doc.page(0).unwrap();
+            let done = walk(&doc, &page, (300, 300), Some(None), &budget)
+                .and_then(|(tape, _)| tape.replay_on(Vec::new(), 300, 300, 1, &budget));
+            (done.map_err(|e| format!("{e:?}")), budget.used().1)
+        };
+        for most in [MAX_WORK, 300_000, 30_000] {
+            let alone = gr_base::pool::map(2, |_| draw(most)).pop().unwrap();
+            for _ in 0..5 {
+                assert!(draw(most) == alone);
+            }
+        }
+        assert!(draw(MAX_WORK).0.is_ok() && draw(30_000).0.is_err());
     }
 
     /// Miles de grupos abiertos a la vez son otras tantas capas en cada hilo: a partir de un tope, error limpio.

@@ -24,6 +24,13 @@ const MAX_PRECINCTS: usize = 1 << 21;
 const ALL_PRECINCTS: usize = 1 << 24;
 /// Cambios de progresión de una tesela; los demás se ignoran. OpenJPEG no pasa de 32, y cada uno mira todos los precintos.
 const MAX_POC: usize = 64;
+/// Segmentos entre todas las cabeceras: unos pocos y, por tesela, otros tantos. Un COD copia lo suyo en cada componente.
+const MAX_MARKERS: usize = 1 << 18;
+/// Subbandas de un componente, y pasos de cuantificación que se miran.
+const MAX_BANDS: usize = 3 * 32 + 1;
+/// Lo que puede costar leer las cabeceras de los paquetes de una tesela, en ns, y las de todas, repartido por igual. Al
+/// pasarse, como si se acabaran los datos: con un byte se anuncia que un millón de bloques no trae nada, y así por capa.
+const MAX_HEADERS: [u64; 2] = [8_000_000_000, 32_000_000_000];
 
 /// Color y, si el fichero lo trae, opacidad: un byte por píxel.
 pub struct Decoded {
@@ -43,7 +50,8 @@ pub fn decode_with(data: &[u8], want: usize, indexed: bool, limits: Limits) -> R
     decode_counted(data, want, indexed, limits).0
 }
 
-/// Como [`decode_with`], con lo que ha costado: lo que suma cada tesela (ver [`Tile::cost`]) y 3 ns por muestra.
+/// Como [`decode_with`], con lo que ha costado: lo que suma cada tesela (ver [`Tile::cost`]), 3 ns por muestra y, por
+/// segmento de cabecera y por tesela, lo de cada componente.
 pub fn decode_counted(data: &[u8], want: usize, indexed: bool, limits: Limits) -> (Result<Decoded>, u64) {
     let cost = AtomicU64::new(data.len() as u64);
     let done = split_jp2(data).and_then(|(cs, jp2)| {
@@ -230,11 +238,12 @@ impl Quant {
     fn parse(b: &[u8]) -> Result<Quant> {
         let (&s, rest) = b.split_first().ok_or(BAD)?;
         let steps = match s & 31 {
-            0 => rest.iter().map(|&v| (v >> 3, 0)).collect(),
+            0 => rest.iter().take(MAX_BANDS).map(|&v| (v >> 3, 0)).collect(),
             1 | 2 => rest
                 .as_chunks::<2>()
                 .0
                 .iter()
+                .take(MAX_BANDS)
                 .map(|v| (v[0] >> 3, u16::from(v[0] & 7) << 8 | u16::from(v[1])))
                 .collect(),
             _ => return Err(BAD),
@@ -407,6 +416,12 @@ fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<P
         return Err(BAD);
     }
     let (mut pos, mut siz, mut params, mut ppm) = (2, None, None, Vec::new());
+    let mut left = MAX_MARKERS;
+    let mut segment = |comps: usize| {
+        cost.fetch_add(40 * comps as u64, Relaxed);
+        left = left.checked_sub(1).ok_or(BAD)?;
+        Ok::<(), Error>(())
+    };
     // Cabecera principal: hasta el primer SOT.
     loop {
         let m = match d.get(pos..pos + 2) {
@@ -418,6 +433,7 @@ fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<P
         }
         let len = be16(d, pos + 2)? as usize;
         let b = d.get(pos + 4..pos + 2 + len).ok_or(BAD)?;
+        segment(params.as_ref().map_or(1, |p: &Params| p.coding.len()))?;
         if m == 0x51 {
             let s = parse_siz(b, limits)?;
             params = Some(Params::new(s.comps.len()));
@@ -469,6 +485,7 @@ fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<P
                     if len < 2 || p + 2 + len > end {
                         return Err(BAD);
                     }
+                    segment(params.coding.len())?;
                     markers.push((m, p + 4..p + 2 + len));
                     p += 2 + len;
                 }
@@ -500,11 +517,11 @@ fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<P
     let planes: Vec<Mutex<Plane>> = planes.into_iter().map(Mutex::new).collect();
     // Lo que no cabe en su parte se repetirá: no cuenta como coste, que no puede depender de cuántos hilos haya.
     let tile = |i: usize, share: usize| {
-        let mut tile = Tile { d, ..Tile::default() };
+        let mut tile = Tile { d, most: MAX_HEADERS[0].min(MAX_HEADERS[1] / tiles.len() as u64), ..Tile::default() };
         let most = (MAX_PRECINCTS / share).min(ALL_PRECINCTS / tiles.len());
         let done = decode_tile(&mut tile, &siz, &params, (&ppm, &sections), tiles[i], &planes, (limits, share, most));
         if share == 1 || !matches!(done, Err(Error::Limit(_))) {
-            cost.fetch_add(tile.cost(), Relaxed);
+            cost.fetch_add(tile.cost() + 100 * params.coding.len() as u64, Relaxed);
         }
         done
     };
@@ -722,6 +739,9 @@ struct Tile<'a> {
     precs: Vec<Prec>,
     /// Bloque, pasadas y bytes de cada segmento anunciado en la cabecera del paquete en curso.
     pending: Vec<(usize, u32, usize)>,
+    /// Lo que ha costado leer las cabeceras de los paquetes, y lo que puede costar.
+    headers: u64,
+    most: u64,
 }
 
 fn up(v: u32, k: u32) -> u32 {
@@ -980,12 +1000,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Tile<'_> {
-    /// Lo que cuesta, en nanosegundos: cada subbanda, precinto y bloque, y cada muestra de un bloque en cada pasada, que al
-    /// decodificador aritmético nunca se le acaban los datos.
+    /// Lo que cuesta, en nanosegundos: cada subbanda, precinto y bloque, cada muestra de un bloque en cada pasada, que al
+    /// decodificador aritmético nunca se le acaban los datos, y las cabeceras de los paquetes: 10 por cada uno,
+    /// 40 por byte y 20 por cada bloque de los que habla.
     fn cost(&self) -> u64 {
         let passes = |c: &Cblk| c.chunks.iter().map(|c| u64::from(c.passes)).sum::<u64>();
         let samples: u64 = self.cblks.iter().map(|c| u64::from(c.w) * u64::from(c.h) * passes(c)).sum();
-        20 * self.bands.len() as u64 + 100 * (self.precs.len() + self.cblks.len()) as u64 + samples
+        20 * self.bands.len() as u64 + 100 * (self.precs.len() + self.cblks.len()) as u64 + samples + self.headers
     }
 
     /// Paquetes de una progresión. `false` si los datos se acabaron.
@@ -1009,6 +1030,7 @@ impl Tile<'_> {
             }
         };
         list.sort_by_key(key);
+        self.headers += 100 * list.len() as u64;
         match pg.order {
             // LRCP: capa, resolución, componente, precinto.
             0 => (0..layers).all(|l| list.iter().all(|&i| self.packet(i, l, rd))),
@@ -1026,7 +1048,11 @@ impl Tile<'_> {
 
     /// Lee el paquete de la capa `layer` del precinto `pi` (B.10). `false` si no quedan datos.
     fn packet(&mut self, pi: usize, layer: u32, rd: &mut Reader) -> bool {
+        if self.headers > self.most {
+            return false;
+        }
         if layer < self.precs[pi].done {
+            self.headers += 2;
             return true; // ya vino en una progresión anterior
         }
         self.precs[pi].done = layer + 1;
@@ -1043,7 +1069,9 @@ impl Tile<'_> {
             return false;
         }
         let mut bits = Bits { d: src, pos: start, cur: 0, left: 0 };
-        if self.header(pi, layer, &mut bits).is_err() {
+        let read = self.header(pi, layer, &mut bits);
+        self.headers += 10 + 40 * (bits.pos - start) as u64;
+        if read.is_err() {
             return false;
         }
         let mut hend = bits.finish().min(src.len());
@@ -1071,6 +1099,7 @@ impl Tile<'_> {
         let prec = &self.precs[pi];
         let style = self.comps[prec.comp].style;
         for pb in &mut self.pbands[prec.pbands.clone()] {
+            self.headers += 20 * u64::from(pb.ncw * pb.nch);
             for i in 0..pb.ncw * pb.nch {
                 let (x, y, index) = (i % pb.ncw, i / pb.ncw, pb.first + i as usize);
                 let cb = &mut self.cblks[index];
@@ -1923,5 +1952,11 @@ mod tests {
         let mut p = Params::new(1);
         (0..3).for_each(|_| p.marker(0x5F, &[0, 0, 0, 1, 1, 1, 0].repeat(50)).unwrap());
         assert_eq!(p.poc.len(), MAX_POC);
+    }
+
+    /// Los pasos de cuantificación se copian en cada componente de cada tesela: solo los que hacen falta.
+    #[test]
+    fn only_useful_steps_are_kept() {
+        assert!([0x20, 0x21, 0x22].iter().all(|&s| Quant::parse(&vec![s; 60_000]).unwrap().steps.len() == MAX_BANDS));
     }
 }

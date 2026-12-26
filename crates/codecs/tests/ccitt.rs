@@ -192,3 +192,14 @@ fn packed_limit() {
     assert_eq!(ccitt::decode(&[255], &p).unwrap().data.len(), 16);
     assert!(ccitt::decode(&[255], &Params { rows: 9, ..p }).is_err());
 }
+
+/// Lo escrito se cuenta aunque al final no quepa y no salga nada, y cada fila cuesta aunque sea de un píxel.
+#[test]
+fn failures_and_rows_are_counted() {
+    let limits = Limits { max_pixels: 1 << 20, ..Limits::default() };
+    let p = Params { k: -1, columns: 1 << 20, rows: 0, limits, ..Params::default() };
+    let (image, ns) = ccitt::decode_counted(&[255; 9], &p);
+    assert!(image.is_err() && ns >= (1 << 20) / 5, "{ns}");
+    let (image, ns) = ccitt::decode_counted(&[255; 1000], &Params { columns: 1, rows: 7000, ..p });
+    assert!(image.unwrap().data.len() == 7000 && ns >= 7000 * 20, "{ns}");
+}

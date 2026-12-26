@@ -339,6 +339,8 @@ struct Decoder<'a> {
     adobe: Option<u8>,
     /// Bloques que han recorrido los barridos.
     walked: u64,
+    /// Tablas de Huffman hechas.
+    built: u32,
     /// Lo que ha costado hasta aquí (ver [`decode_scaled_counted`]).
     cost: &'a mut u64,
 }
@@ -348,6 +350,8 @@ struct Decoder<'a> {
 /// recorren una enorme cien mil. Al pasarse vale lo leído hasta ahí.
 const MAX_WALKS: u64 = 64;
 const FREE_WALK: u64 = 1 << 22;
+/// Tablas de Huffman que se hacen. Un progresivo corriente trae unas decenas; en medio giga caben treinta millones.
+const MAX_TABLES: u32 = 1 << 16;
 
 /// Decodifica un JPEG a muestras intercaladas.
 pub fn decode(data: &[u8], limits: Limits) -> Result<Image8> {
@@ -362,9 +366,11 @@ pub fn decode_scaled(data: &[u8], limits: Limits, shrink: usize) -> Result<(Imag
 }
 
 /// Como [`decode_scaled`], con lo que ha costado. Por byte, 7 ns en secuencial y 25 en progresivo, que se lee en un
-/// solo hilo; por bloque que recorre un barrido, 3; y la décima parte de uno por byte de planos, coeficientes e imagen.
+/// solo hilo; por barrido, 400, y por bloque que recorre, 3; por tabla de Huffman, 1.000; y la décima parte de uno por byte de
+/// planos, coeficientes e imagen.
 pub fn decode_scaled_counted(data: &[u8], limits: Limits, shrink: usize) -> (Result<(Image8, [u32; 2])>, u64) {
-    let mut cost = data.len() as u64 / 2;
+    // Con las cuatro tablas de serie.
+    let mut cost = 4000 + data.len() as u64 / 2;
     (read(data, limits, shrink, &mut cost), cost)
 }
 
@@ -386,6 +392,7 @@ fn read(data: &[u8], limits: Limits, shrink: usize, cost: &mut u64) -> Result<(I
         jfif: false,
         adobe: None,
         walked: 0,
+        built: 0,
         cost,
     };
     let mut pos = 0;
@@ -481,6 +488,11 @@ impl Decoder<'_> {
             if class > 1 || t > 3 || n > 256 {
                 return Err(BAD);
             }
+            self.built += 1;
+            if self.built > MAX_TABLES {
+                return Err(BAD);
+            }
+            *self.cost += 1000;
             let table = Some(Huff::build(bits, vals)?);
             if class == 0 {
                 self.dc[t] = table
@@ -618,7 +630,7 @@ impl Decoder<'_> {
         }
         let starts = self.intervals(start, total.div_ceil(step))?;
         let end = scan_end(self.d, start);
-        *self.cost += (total * each) as u64 * 3 + (end - start) as u64 * if self.progressive { 24 } else { 6 };
+        *self.cost += 400 + (total * each) as u64 * 3 + (end - start) as u64 * if self.progressive { 24 } else { 6 };
         if self.progressive {
             for (i, &pos) in starts.iter().enumerate().filter(|s| *s.1 != usize::MAX) {
                 let (mut bits, mut eobrun, mut pred) = (Bits::new(self.d, pos), 0u32, [0i32; 4]);

@@ -275,3 +275,34 @@ fn precincts_are_capped_over_all_tiles() {
     let (image, ns) = jpx::decode_counted(&precincts(64, 724), 0, false, Limits::default());
     assert!(matches!(image, Err(gr_base::Error::Limit(_))) && ns > 0, "{ns}");
 }
+
+/// Una imagen de `side` × `side` con bloques de 4 × 4 y 65.535 capas, `cod` veces ese COD, y `data` detrás.
+fn layered(comps: u8, side: u32, cod: usize, data: &[u8]) -> Vec<u8> {
+    let mut d = vec![0xFF, 0x4F, 0xFF, 0x51, 0, 38 + 3 * comps, 0, 0];
+    [side, side, 0, 0, side, side, 0, 0].iter().for_each(|v| d.extend(v.to_be_bytes()));
+    d.extend([0, comps]);
+    d.extend([7, 1, 1].repeat(comps as usize));
+    d.extend([0xFF, 0x52, 0, 13, 1, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 1, 0xFF].repeat(cod));
+    d.extend([0xFF, 0x5C, 0, 4, 0x40, 64, 0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0x93]);
+    d.extend(data);
+    d
+}
+
+/// Con un byte se dice de un millón de bloques que no traen nada, y así en cada capa: se paga por bloque.
+#[test]
+fn packet_headers_are_paid_by_block() {
+    let read = |data: &[u8]| jpx::decode_counted(&layered(1, 512, 1, data), 0, false, Limits::default());
+    let ((none, before), (some, after)) = (read(&[]), read(&[0xAA; 200]));
+    assert!(none.is_ok() && some.is_ok() && after - before > 20 * 128 * 128 * 20, "{before} {after}");
+}
+
+/// Cada COD copia lo suyo en todos los componentes: se paga, y con un cuarto de millón ya no es una imagen.
+#[test]
+fn header_segments_are_paid_and_capped() {
+    let read = |n: usize| {
+        let (image, ns) = jpx::decode_counted(&layered(3, 8, n, &[]), 0, false, Limits::default());
+        (image.is_ok(), ns)
+    };
+    let (few, many) = (read(1000), read((1 << 18) + 1));
+    assert!(few.0 && few.1 > 1000 * 3 * 40 && !many.0, "{few:?} {many:?}");
+}

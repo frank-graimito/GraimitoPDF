@@ -474,3 +474,18 @@ fn failures_are_counted() {
     let small = Limits { max_bytes: 1000, ..Limits::default() };
     assert!(matches!(dct::decode_scaled_counted(&jpeg, small, 1), (Err(_), 1..)));
 }
+
+/// Hacer una tabla de Huffman cuesta mucho más que leerla: se cobran, y las de sobra no se hacen.
+#[test]
+fn tables_are_paid_and_capped() {
+    let jpeg = flat_jpeg(16, 16, [(1, 1); 3], |_, _, _| 90);
+    let tables = [vec![0], vec![1], vec![0; 16]].concat().repeat(1000);
+    let segment = [&[0xff, 0xc4][..], &(tables.len() as u16 + 2).to_be_bytes(), &tables].concat();
+    let read = |n: usize| {
+        let data = [&jpeg[..2], &segment.repeat(n), &jpeg[2..]].concat();
+        let (image, ns) = dct::decode_scaled_counted(&data, Limits::default(), 1);
+        (image.is_ok(), ns)
+    };
+    let (few, many) = (read(1), read(70));
+    assert!(few.0 && few.1 > 1_000_000 && !many.0 && many.1 > 65_000_000, "{few:?} {many:?}");
+}

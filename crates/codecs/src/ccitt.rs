@@ -325,15 +325,15 @@ pub fn decode(data: &[u8], p: &Params) -> Result<Bitmap> {
     decode_counted(data, p).0
 }
 
-/// Como [`decode`], con lo que ha costado: 25 ns por byte leído y 0,2 por cada uno que sale.
+/// Como [`decode`], con lo que ha costado, salga o no: 25 ns por byte leído, 20 por fila y 0,2 por cada byte que sale.
 pub fn decode_counted(data: &[u8], p: &Params) -> (Result<Bitmap>, u64) {
-    let mut bits = Bits { d: data, at: 0 };
-    let done = lines(&mut bits, p);
-    let out = done.as_ref().map_or(0, |b| b.data.len() as u64);
-    (done, (bits.at / 8) as u64 * 25 + out / 5)
+    let (mut bits, mut rows, mut wrote) = (Bits { d: data, at: 0 }, 0, 0);
+    let done = lines(&mut bits, p, (&mut rows, &mut wrote));
+    (done, (bits.at / 8) as u64 * 25 + u64::from(rows) * 20 + wrote as u64 / 5)
 }
 
-fn lines(bits: &mut Bits, p: &Params) -> Result<Bitmap> {
+/// Deja en `rows` y en `wrote` las filas que ha leído y los bytes que ha escrito.
+fn lines(bits: &mut Bits, p: &Params, (rows, wrote): (&mut u32, &mut usize)) -> Result<Bitmap> {
     let columns = if p.columns == 0 { 1728 } else { p.columns };
     // Un byte por cada ocho muestras. La lista de cambios de una fila sigue limitada por su ancho.
     let stride = (columns as usize).div_ceil(8);
@@ -343,9 +343,8 @@ fn lines(bits: &mut Bits, p: &Params) -> Result<Bitmap> {
     let mut out: Vec<u8> = Vec::new();
     // Cambios de color de la línea anterior y de la actual. La de antes de la primera es toda blanca.
     let (mut prev, mut cur) = (vec![columns; 3], Vec::new());
-    let mut rows = 0;
     // Sin /Rows, las líneas que den los datos.
-    while (rows < p.rows || p.rows == 0) && !bits.done() {
+    while (*rows < p.rows || p.rows == 0) && !bits.done() {
         // Delante de cada línea puede haber un fin de línea, con ceros de relleno si las líneas se alinean a
         // byte; sin él, la alineación se salta aquí. Dos seguidos cierran el bloque (T.4 §4.1.4, T.6 §2.4.1).
         let align_first = p.encoded_byte_align && !(p.end_of_line && p.k >= 0);
@@ -374,7 +373,7 @@ fn lines(bits: &mut Bits, p: &Params) -> Result<Bitmap> {
                 }
                 tag == 1
             }
-            1.. => rows % p.k as u32 == 0,
+            1.. => *rows % p.k as u32 == 0,
             _ => false,
         };
         cur.clear();
@@ -383,10 +382,11 @@ fn lines(bits: &mut Bits, p: &Params) -> Result<Bitmap> {
             break; // solo quedaba relleno
         }
         // A la salida: blanco, y cada par de cambios es una carrera negra.
-        p.limits.check_pixels(stride as u32, rows + 1)?;
+        p.limits.check_pixels(stride as u32, *rows + 1)?;
         out.try_reserve(stride).map_err(|_| Error::Limit("memoria"))?;
         out.resize(out.len() + stride, white);
-        let row = &mut out[rows as usize * stride..];
+        *wrote = out.len();
+        let row = &mut out[*rows as usize * stride..];
         for pair in cur.chunks(2) {
             let (from, to) = (pair[0] as usize, pair.get(1).map_or(columns, |&v| v) as usize);
             let edge = from.next_multiple_of(8);
@@ -396,19 +396,20 @@ fn lines(bits: &mut Bits, p: &Params) -> Result<Bitmap> {
                 (to / 8 * 8..to).for_each(|x| row[x / 8] ^= 0x80 >> (x % 8));
             }
         }
-        rows += 1;
+        *rows += 1;
         if line.is_err() && (p.k < 0 || !resync(bits)) {
             break;
         }
         cur.extend([columns; 3]);
         std::mem::swap(&mut prev, &mut cur);
     }
-    let rows = if p.rows == 0 { rows } else { p.rows };
+    let rows = if p.rows == 0 { *rows } else { p.rows };
     if rows == 0 {
         return Err(BAD);
     }
     out.try_reserve(rows as usize * stride - out.len()).map_err(|_| Error::Limit("memoria"))?;
     out.resize(rows as usize * stride, white);
+    *wrote = out.len();
     Ok(Bitmap { width: columns, height: rows, stride, data: out })
 }
 

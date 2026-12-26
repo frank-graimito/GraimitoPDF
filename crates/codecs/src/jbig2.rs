@@ -71,6 +71,7 @@ impl Page {
     /// Alarga una página de alto desconocido. Crece de forma amortizada: puede venir en miles de bandas.
     fn grow(&mut self, h: u32, limits: &Limits) -> Result<()> {
         let n = limits.check_bytes(limits.check_pixels(self.w, h)?)?;
+        limits.charge((n - self.bits.len()) as u64)?;
         self.bits.try_reserve(n - self.bits.len()).map_err(|_| Error::Limit("memoria"))?;
         self.bits.resize(n, self.def_pix);
         self.h = h;
@@ -171,6 +172,8 @@ impl Decoder {
                 return Err(Error::Limit("JBIG2 segmentos"));
             }
             let hdr = parse_header(r)?;
+            // Se guardan todas: cada cita, cuatro bytes de un byte del fichero.
+            self.limits.charge(8 * hdr.refs.len() as u64)?;
             let eof = hdr.kind == 51;
             hdrs.push(hdr);
             if eof {
@@ -201,6 +204,8 @@ impl Decoder {
             51 | 52 | 62 => {}
             53 => {
                 let t = Huff::from_table(data)?;
+                // Ordenarla y repartir los códigos, 70 ns por línea; y se queda hasta el final.
+                self.limits.charge(16 * t.lines.len() as u64)?;
                 self.segs.push(Seg { num: hdr.num, payload: Payload::Table(Rc::new(t)) });
                 return Ok(());
             }
@@ -617,8 +622,11 @@ impl<'a> Mq<'a> {
     }
 }
 
+/// Contextos a cero. Un segmento de veinte bytes pide 64 KB, y se cobra con ellos lo demás que cuesta aunque no traiga
+/// nada, que son 5 µs.
 fn cx_zero(n: usize, limits: &Limits) -> Result<Vec<u8>> {
     limits.check_bytes(n as u64)?;
+    limits.charge(n as u64 / 128)?;
     try_vec(n, 0u8)
 }
 
@@ -2235,6 +2243,7 @@ impl Decoder {
         let mut codes = Vec::new();
         let mut body_off = r.pos;
         if huff {
+            self.limits.charge(8 * syms.len() as u64)?;
             let (c, used) = decode_symid_table(&data[r.pos..], syms.len() as u32)?;
             codes = c;
             body_off = r.pos + used;

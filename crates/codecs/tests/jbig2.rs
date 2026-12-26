@@ -179,3 +179,19 @@ fn repeated_drawing_is_charged() {
     let grid = [region(64, 64), vec![0], words(&[u32::MAX, u32::MAX, 0, 0, 0]), vec![0; 8]].concat();
     limit(&[huge_symbol(), segment(2, 16, &[], &pattern), segment(3, 22, &[2], &grid)]);
 }
+
+/// Lo que un segmento de unos bytes hace por dentro también se paga: alargar una página, pedir contextos y ordenar tablas.
+#[test]
+fn tiny_segments_are_charged() {
+    let limit = |data: &[u8]| {
+        let r = jbig2::decode(data, None, Limits::default());
+        assert!(matches!(r, Err(gr_base::Error::Limit(_))), "{:?}", r.err());
+    };
+    let page = |h: u32| segment(0, 48, &[], &[words(&[1 << 14, h, 0, 0]), vec![0, 0, 0]].concat());
+    limit(&[page(u32::MAX), segment(0, 50, &[], &words(&[(1 << 14) - 1]))].concat().repeat(3));
+    let table = segment(1, 53, &[], &[vec![0], words(&[0, 65_535]), vec![0xAA; 16_384], vec![0xFF]].concat());
+    limit(&table.repeat(600));
+    let dict = segment(1, 0, &[], &[vec![4, 0, 3, 0xFF], words(&[0, 0]), vec![0]].concat());
+    let (image, ns) = jbig2::decode_counted(&[page(8), dict.repeat(1000)].concat(), None, Limits::default());
+    assert!(image.is_ok() && ns > 1000 * 4000, "{ns}");
+}

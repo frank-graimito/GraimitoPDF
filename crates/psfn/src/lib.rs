@@ -157,11 +157,11 @@ impl Function {
         Ok(Function(Arc::new(Inner { domain, range, outputs, kind, load: OnceLock::new() })))
     }
 
-    /// Operaciones por punto. En una cosida contamos la búsqueda y la pieza
-    /// más cara, pues solo se evalúa una de ellas.
+    /// Lo que cuesta un punto con el intérprete, a nanosegundo y medio la unidad. En una cosida contamos la búsqueda y la
+    /// pieza más cara, pues solo se evalúa una de ellas.
     pub fn cost(&self) -> u64 {
         match &self.0.kind {
-            Kind::PostScript(p) => p.code.len() as u64,
+            Kind::PostScript(p) => 8 * p.code.len() as u64,
             Kind::Sampled { size, .. } => (1 << size.len()) * self.outputs() as u64,
             Kind::Stitching { functions, .. } => {
                 functions.len() as u64 + functions.iter().map(Self::cost).max().unwrap_or(0)
@@ -331,7 +331,7 @@ pub struct Compiled {
 impl Compiled {
     /// Trabajo por muestra del camino que realmente se usará, medido si se ha llamado a [`Function::weigh`].
     pub fn cost(&self) -> u64 {
-        let full = || self.prog.as_ref().map_or_else(|| self.f.cost(), code::Compiled::cost);
+        let full = || self.prog.as_ref().map_or_else(|| 4 * self.f.cost(), code::Compiled::cost);
         self.f.0.load.get().copied().unwrap_or_else(full)
     }
 

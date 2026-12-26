@@ -282,7 +282,7 @@ impl Interp<'_> {
                 let mesh = Mesh::new(&look, spec, &Matrix::IDENTITY, m)?;
                 let area = mesh.bounds().intersect(area);
                 let pixels = (area.width() as u64).saturating_mul(area.height() as u64);
-                self.budget.work(mesh.cost().saturating_mul(pixels).div_ceil(16))?;
+                self.budget.work(mesh.cost().saturating_mul(pixels).div_ceil(8))?;
                 let size = pixels.saturating_mul(8);
                 self.budget.take(len.saturating_add(size))?;
                 let paint = mesh.raster(area, self.budget);

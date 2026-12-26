@@ -432,7 +432,7 @@ impl ColorSpace {
                 }
                 let last = (*hival).clamp(0, 255) as usize;
                 let n = base.comps();
-                budget.work(base.batch_cost().saturating_mul(last as u64 + 1).div_ceil(16))?;
+                budget.work(base.batch_cost().saturating_mul(last as u64 + 1).div_ceil(8))?;
                 budget.take(12 * (last as u64 + 1))?;
                 let decode = base.decode(8);
                 // Entradas que faltan: ceros.

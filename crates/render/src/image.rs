@@ -1179,10 +1179,12 @@ impl Loader<'_> {
             _ => None,
         };
         let convert = |space: &ColorSpace, w: usize, h: usize| {
-            let (pixels, batch) = ((w as u64).saturating_mul(h as u64), space.batch_cost());
+            // Con un solo componente se convierte una tabla con todos sus valores, no cada píxel.
+            let most = if space.comps() == 1 { 1 << c.head.bits.clamp(8, 16) } else { u64::MAX };
+            let (pixels, batch) = ((w as u64).saturating_mul(h as u64).min(most), space.batch_cost());
             // Sin función de tinta puede haber igual una cuenta larga por muestra; entre todos los hilos, la cuarta parte.
             let own = if batch == 0 { price(space.pixel_time().saturating_mul(pixels) / 4) } else { 0 };
-            self.budget.work(batch.saturating_mul(pixels).div_ceil(16).saturating_add(own))
+            self.budget.work(batch.saturating_mul(pixels).div_ceil(8).saturating_add(own))
         };
         let Some(source) = source else {
             let Some((data, cs)) = ready else { return Err(BAD) };

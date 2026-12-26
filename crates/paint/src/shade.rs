@@ -402,6 +402,6 @@ impl Paint for Shading {
 
     /// La geometría, de 7 a 10 ns; lo demás son las funciones.
     fn cost(&self) -> u64 {
-        6 + self.ramp.cost() / 4
+        6 + self.ramp.cost() / 2
     }
 }

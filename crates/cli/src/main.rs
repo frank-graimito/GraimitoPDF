@@ -5,6 +5,7 @@
 //! escribir el PPM queda fuera. Un fallo es una línea con `error` y salida distinta de 0, nunca una señal.
 #[cfg(target_os = "macos")]
 mod large;
+mod net;
 
 use gr_base::Error;
 use gr_doc::Doc;
@@ -71,8 +72,12 @@ fn run(args: &[OsString]) -> i32 {
         error("abrir", 0, "LADO_PX no es un tamaño válido");
         return 1;
     };
+    net::watch(error);
+    net::begin("abrir", 0);
     let t = Instant::now();
-    let doc = match guarded(|| Doc::open(&args[1])) {
+    let opened = guarded(|| Doc::open(&args[1]));
+    net::end();
+    let doc = match opened {
         Ok(doc) => doc,
         Err(e) => {
             error("abrir", 0, &e);
@@ -90,6 +95,7 @@ fn run(args: &[OsString]) -> i32 {
             failures += 1;
             continue;
         }
+        net::begin("pagina", n);
         let t = Instant::now();
         let drawn = guarded(|| {
             let page = doc.page(n as usize - 1)?;
@@ -101,6 +107,7 @@ fn run(args: &[OsString]) -> i32 {
             Ok((wpt, hpt, w, h, render(&doc, &page, w, h, &Options::default())?))
         });
         let s = t.elapsed().as_secs_f64();
+        net::end();
         match drawn {
             Ok((wpt, hpt, w, h, rgb)) => {
                 emit(&format!(

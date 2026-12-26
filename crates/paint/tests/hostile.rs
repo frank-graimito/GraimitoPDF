@@ -170,7 +170,8 @@ fn one(seed: u64, digest: &mut DefaultHasher) -> bool {
             // Marcas válidas casi siempre: si no, todo son triángulos sueltos.
             data.iter_mut().step_by(7).for_each(|b| *b &= 0x43);
             let m = if r.below(2) == 0 { matrix(r) } else { Matrix::IDENTITY };
-            let Ok(mesh) = Mesh::new(&l, MeshSpec { kind, coord_bits, comp_bits, decode, data }, &m, &Matrix::IDENTITY)
+            let Ok(mesh) =
+                Mesh::new(&l, MeshSpec { kind, coord_bits, comp_bits, decode, data }, &m, &Matrix::IDENTITY, &budget)
             else {
                 return false;
             };
@@ -268,7 +269,7 @@ fn heavy() -> u64 {
         (MeshKind::Coons { flag_bits: 8 }, vec![0.0, 280.0, 0.0, 280.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
     ] {
         let spec = MeshSpec { kind, coord_bits: 16, comp_bits: 8, decode, data: data.clone() };
-        let mesh = Mesh::new(&l, spec, &Matrix::IDENTITY, &Matrix::IDENTITY).unwrap();
+        let mesh = Mesh::new(&l, spec, &Matrix::IDENTITY, &Matrix::IDENTITY, &Budget::new(u64::MAX, u64::MAX)).unwrap();
         let p = mesh.raster(IRect::new(0, 0, 300, 300), &Budget::new(u64::MAX, u64::MAX)).unwrap();
         (0..300).flat_map(|y| row(&p, 0, y, 300)).for_each(|c| c.map(f32::to_bits).hash(&mut d));
     }

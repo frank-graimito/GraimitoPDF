@@ -34,6 +34,13 @@ const MAX_LEVEL: u32 = 9;
 /// Lo que puede apartarse la rejilla de la superficie, en píxeles.
 const TOLERANCE: f64 = 0.05;
 
+/// Lo que cuestan las cosas, medido en un hilo, en unidades de [`Budget`]: leer un vértice; cada fila de la caja de un
+/// triángulo, toque o no algún centro, y si es de los enormes; y una casilla de la rejilla de un parche.
+const VERTEX: u64 = 4;
+const ROW: u64 = 6;
+const HUGE_ROW: u64 = 54;
+const CELL: u64 = 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshKind {
     /// Tipo 4: triángulos sueltos o en tira.
@@ -164,6 +171,8 @@ pub struct Mesh {
     ramp: Option<Ramp>,
     frame: Frame,
     to: Option<ToShading>,
+    /// Lo que se ha cobrado por el índice.
+    held: u64,
 }
 
 impl Mesh {
@@ -172,8 +181,14 @@ impl Mesh {
         self.ramp.as_ref().map_or_else(|| self.space.batch_cost(), Ramp::cost)
     }
 
-    /// `ctm` y `base`, como en [`crate::Shading::new`].
-    pub fn new(look: &Look, spec: MeshSpec, ctm: &Matrix, base: &Matrix) -> Result<Self> {
+    /// Memoria que cobró [`Self::new`], para devolverla con ella.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// `ctm` y `base`, como en [`crate::Shading::new`]. `budget` paga el índice: de un flujo de medio giga, el de sus parches
+    /// son varios más.
+    pub fn new(look: &Look, spec: MeshSpec, ctm: &Matrix, base: &Matrix, budget: &Budget) -> Result<Self> {
         let ramp = if look.functions.is_empty() { None } else { Some(Ramp::new(look, 1)?) };
         let comps = if ramp.is_some() { 1 } else { look.space.comps() };
         let MeshSpec { kind, coord_bits, comp_bits, decode, mut data } = spec;
@@ -218,11 +233,12 @@ impl Mesh {
             ramp,
             frame: Frame::new(look),
             to: ToShading::new(ctm, base),
+            held: 0,
         };
         match kind {
-            MeshKind::Free { .. } => mesh.index_free()?,
-            MeshKind::Lattice { columns } => mesh.index_lattice(columns)?,
-            _ => mesh.index_patches()?,
+            MeshKind::Free { .. } => mesh.index_free(budget)?,
+            MeshKind::Lattice { columns } => mesh.index_lattice(columns, budget)?,
+            _ => mesh.index_patches(budget)?,
         }
         Ok(mesh)
     }
@@ -262,6 +278,17 @@ impl Mesh {
         let mut c = [0.0; C];
         self.color(i * self.stride * 8 + (self.flag_bits + 2 * self.coord_bits) as usize, &mut c);
         c
+    }
+
+    /// Leer un parche: sus puntos y los colores de sus esquinas.
+    fn patch_cost(&self) -> u64 {
+        80 + 8 * self.comps as u64
+    }
+
+    fn hold(&mut self, bytes: usize, budget: &Budget) -> Result<()> {
+        budget.take(bytes as u64)?;
+        self.held += bytes as u64;
+        Ok(())
     }
 
     fn push(&mut self, chunk: Chunk) -> Result<()> {
@@ -305,7 +332,7 @@ impl Mesh {
         Ok((at, t))
     }
 
-    fn index_free(&mut self) -> Result<()> {
+    fn index_free(&mut self, budget: &Budget) -> Result<()> {
         let (mut at, mut before) = (0, [0; 3]);
         while at < self.len / self.stride {
             let (mut span, mut count) = (Span::EMPTY, 0);
@@ -314,6 +341,8 @@ impl Mesh {
                 count += 1;
                 Ok(())
             })?;
+            budget.work((next - at) as u64 * (VERTEX + 2))?;
+            self.hold(size_of::<Chunk>(), budget)?;
             self.push(Chunk { pixels: span.pixels(), at, count, before })?;
             (at, before) = (next, last);
         }
@@ -334,9 +363,12 @@ impl Mesh {
         })
     }
 
-    fn index_lattice(&mut self, columns: usize) -> Result<()> {
+    fn index_lattice(&mut self, columns: usize, budget: &Budget) -> Result<()> {
         let rows = self.len / self.stride / columns;
         let cells = rows.saturating_sub(1) * (columns - 1);
+        // Dos vértices por celda, y entre cuatro hilos.
+        budget.work(cells as u64 * VERTEX / 2)?;
+        self.hold(cells.div_ceil(CELLS) * size_of::<Chunk>(), budget)?;
         let this = &*self;
         // De 64 en 64 trozos, para no crear una tarea por cada uno.
         const GROUP: usize = 64 * CELLS;
@@ -408,7 +440,7 @@ impl Mesh {
         Some((q, next))
     }
 
-    fn index_patches(&mut self) -> Result<()> {
+    fn index_patches(&mut self, budget: &Budget) -> Result<()> {
         let (mut at, mut before) = (0, None);
         loop {
             let (start, first) = (at, before.clone());
@@ -422,6 +454,8 @@ impl Mesh {
             if count == 0 {
                 return Ok(());
             }
+            budget.work(count as u64 * self.patch_cost())?;
+            self.hold(size_of::<Chunk>() + size_of::<Option<Patch>>(), budget)?;
             self.carry.try_reserve(1).map_err(|_| Error::Limit("memoria"))?;
             self.carry.push(first);
             self.push(Chunk { pixels: span.pixels(), at: start, count, before: [0; 3] })?;
@@ -439,43 +473,41 @@ impl Mesh {
     }
 
     /// Dibuja la parte de la malla que cae en `area`, en paralelo. Los píxeles no dependen de cómo se reparta
-    /// la página en áreas; `budget` paga por triángulo y por píxel pintado.
+    /// la página en áreas; `budget` paga por triángulo, por fila que se mira y por píxel pintado.
     pub fn raster(&self, area: IRect, budget: &Budget) -> Result<MeshPaint> {
         let wide = area.width();
         let size = wide.checked_mul(area.height()).ok_or(Error::Limit("memoria"))?;
         let mut px = try_vec(size, [0u16; 4])?;
         if size > 0 {
-            let failed = Mutex::new(None);
             let strips: Vec<_> = px.chunks_mut(wide * ROWS).map(Mutex::new).collect();
-            pool::run(strips.len(), |i| {
+            budget.spread(strips.len(), |i, budget| {
                 let y0 = area.y0 + (i * ROWS) as i32;
                 let part = IRect { y0, y1: area.y1.min(y0.saturating_add(ROWS as i32)), ..area };
                 let mut out = strips[i].lock().unwrap_or_else(|e| e.into_inner());
-                let done = match self.comps {
+                match self.comps {
                     0..=1 => self.strip::<1>(part, &mut out, budget),
                     2..=3 => self.strip::<3>(part, &mut out, budget),
                     4 => self.strip::<4>(part, &mut out, budget),
                     _ => self.strip::<MAX_COMPS>(part, &mut out, budget),
-                };
-                if let Err(e) = done {
-                    failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                 }
-            });
-            if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                return Err(e);
-            }
+            })?;
         }
         Ok(MeshPaint { area, px, outside: self.frame.outside() })
     }
 
     fn strip<const C: usize>(&self, area: IRect, out: &mut [[u16; 4]], budget: &Budget) -> Result<()> {
-        let mut s = Strip::<C> { area, px: try_vec(area.width() * area.height(), [f32::NAN; C])?, painted: 0 };
+        let mut s = Strip::<C> { area, px: try_vec(area.width() * area.height(), [f32::NAN; C])?, painted: 0, work: 0 };
         let (mut top, mut low) = (Vec::new(), Vec::new());
         for (k, chunk) in self.chunks.iter().enumerate() {
             if chunk.pixels.intersect(area).is_empty() {
                 continue;
             }
-            let mut work = chunk.count as u64;
+            let work = match self.kind {
+                // Una celda son dos vértices nuevos y dos triángulos.
+                MeshKind::Free { .. } => 2 * VERTEX,
+                MeshKind::Lattice { .. } => 3 * VERTEX,
+                _ => self.patch_cost(),
+            };
             match self.kind {
                 MeshKind::Free { .. } => {
                     self.free(chunk.at, chunk.count, chunk.before, |t, p| {
@@ -513,8 +545,9 @@ impl Mesh {
                     }
                 }
             }
-            work += std::mem::take(&mut s.painted);
-            budget.work(work)?;
+            // Cada píxel que se pinta interpola todos sus componentes.
+            let painted = std::mem::take(&mut s.painted) * (C as u64).max(4);
+            budget.work(work * chunk.count as u64 + std::mem::take(&mut s.work) + painted)?;
         }
         self.resolve(&s, out);
         Ok(())
@@ -580,6 +613,8 @@ struct Strip<const C: usize> {
     area: IRect,
     px: Vec<[f32; C]>,
     painted: u64,
+    /// Lo que cuesta lo que se ha mirado, sin contar los píxeles pintados.
+    work: u64,
 }
 
 macro_rules! fill_with {
@@ -662,6 +697,8 @@ impl<const C: usize> Strip<C> {
         if turn == 0 {
             return;
         }
+        // Los colores de tres vértices, y las filas de la caja: una astilla de esquina a esquina no pinta nada y las tiene todas.
+        self.work += 6 * C as u64 + r.height() as u64 * if small { ROW } else { HUGE_ROW };
         let c = colors();
         let (p, c) = if turn > 0 { (p, c) } else { ([p[0], p[2], p[1]], [c[0], c[2], c[1]]) };
         if small { self.fill_small(p, c, r) } else { self.fill_large(p, c, r) }
@@ -819,7 +856,7 @@ impl<'a, const C: usize> Grid<'a, C> {
         let n = 1usize << self.level;
         let mut rows = [0; 32];
         if n > 32 && self.q.p.as_flattened().iter().all(|p| p.x.abs() < 1e10 && p.y.abs() < 1e10) {
-            budget.work(self.blocks(self.q.p, [0, 0, n], s.area, &mut rows))?;
+            budget.work(CELL * self.blocks(self.q.p, [0, 0, n], s.area, &mut rows))?;
         } else {
             rows[..n.div_ceil(16)].fill(u32::MAX >> (32 - n.div_ceil(16)));
         }
@@ -830,7 +867,7 @@ impl<'a, const C: usize> Grid<'a, C> {
                 continue;
             }
             let h = n.min(16);
-            budget.work((2 * h * h) as u64 * mask.count_ones() as u64)?;
+            budget.work((CELL as usize * h * h) as u64 * mask.count_ones() as u64)?;
             for j in r * 16..=r * 16 + h {
                 let row = self.q.p.map(|p| curve(&p, j as f64 / n as f64));
                 let mut bits = mask;
@@ -902,7 +939,7 @@ mod tests {
     }
 
     fn cover(area: IRect, count: &mut [u32], tri: [Pos; 3]) {
-        let mut s = Strip::<1> { area, px: vec![[f32::NAN]; count.len()], painted: 0 };
+        let mut s = Strip::<1> { area, px: vec![[f32::NAN]; count.len()], painted: 0, work: 0 };
         s.fill(tri, || [[0.25], [0.5], [1.0]]);
         for (n, p) in count.iter_mut().zip(&s.px) {
             if !p[0].is_nan() {
@@ -974,7 +1011,8 @@ fn huge_patch_skips_distant_cells() {
     let area = IRect::new(-16, -16, 16, 16);
     let mut grid = Grid::<1>::new(&patch, 0., area);
     grid.level = MAX_LEVEL;
-    let mut strip = Strip { area, px: vec![[f32::NAN]; 1024], painted: 0 };
-    grid.fill(&mut strip, &Budget::new(0, 20000)).unwrap();
+    let mut strip = Strip { area, px: vec![[f32::NAN]; 1024], painted: 0, work: 0 };
+    // De las 262.144 casillas, menos de 10.000.
+    grid.fill(&mut strip, &Budget::new(0, 10_000 * CELL)).unwrap();
     assert_eq!(strip.painted, 1024);
 }

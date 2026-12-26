@@ -64,7 +64,7 @@ impl Writer {
         let mut decode = vec![0.0, 100.0, 0.0, 100.0];
         decode.extend([0.0, 1.0].repeat(comps));
         let spec = MeshSpec { kind, coord_bits: self.coord, comp_bits: self.comp, decode, data: self.bits.bytes() };
-        Mesh::new(look, spec, &Matrix::IDENTITY, &Matrix::IDENTITY).unwrap()
+        Mesh::new(look, spec, &Matrix::IDENTITY, &Matrix::IDENTITY, &Budget::new(u64::MAX, u64::MAX)).unwrap()
     }
 }
 
@@ -475,4 +475,38 @@ fn no_cracks_between_patches() {
         assert_eq!(got.iter().position(|p| p[3] != 1.0), None, "{case}");
         assert!(got.iter().all(|p| (p[1] - 128.0 / 255.0).abs() < 1e-4));
     }
+}
+
+/// Lo que cuesta una malla no son solo sus píxeles: el índice de unos parches diminutos, y las filas que cruza una astilla
+/// que no toca el centro de ninguno.
+#[test]
+fn index_and_slivers_are_paid() {
+    let mut w = Writer::new(8, 16, 8);
+    w.bits.0.resize(8 * 20_000 * 61, false);
+    let spec = |kind, data| MeshSpec {
+        kind,
+        coord_bits: 16,
+        comp_bits: 8,
+        decode: [0.0, 100.0, 0.0, 100.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0].into(),
+        data,
+    };
+    let new = |spec, budget: &Budget| Mesh::new(&rgb(), spec, &Matrix::IDENTITY, &Matrix::IDENTITY, budget);
+    let patches = || spec(MeshKind::Coons { flag_bits: 8 }, w.bits.bytes());
+    let budget = Budget::new(u64::MAX, u64::MAX);
+    let mesh = new(patches(), &budget).unwrap();
+    assert!(mesh.held() > 100_000 && budget.used().0 == mesh.held() && budget.used().1 > 20_000 * 80);
+    assert!(new(patches(), &Budget::new(mesh.held() / 2, u64::MAX)).is_err());
+
+    let mut w = Writer::new(0, 16, 8);
+    for i in 0..2000 {
+        for (x, y) in [(0.0, 0.0), (100.0, 100.0)] {
+            w.point(Point { x: x + (i % 2) as f64 / 1000.0, y });
+            w.color(&[0.5; 3]);
+        }
+    }
+    let budget = Budget::new(u64::MAX, u64::MAX);
+    let mesh = new(spec(MeshKind::Lattice { columns: 2 }, w.bits.bytes()), &budget).unwrap();
+    let before = budget.used().1;
+    mesh.raster(AREA, &budget).unwrap();
+    assert!(budget.used().1 - before > 2 * 1999 * 100, "{}", budget.used().1 - before);
 }

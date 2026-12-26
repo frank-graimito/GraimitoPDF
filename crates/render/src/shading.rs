@@ -75,7 +75,8 @@ impl Interp<'_> {
         if self.layers_hidden() {
             return Ok(());
         }
-        self.budget.take(size_of::<Order>() as u64)?;
+        // Con su trazado y su pintura, que son de cada orden.
+        self.budget.take(size_of::<Order>() as u64 + 256)?;
         let gs = &self.gs;
         self.tape.orders.push(Order {
             path: Arc::new(path),
@@ -280,14 +281,17 @@ impl Interp<'_> {
                     decode: numbers(b"Decode")?,
                     data,
                 };
-                let mesh = Mesh::new(&look, spec, &Matrix::IDENTITY, m)?;
+                // Los datos y el índice se van al acabar de dibujarla.
+                self.budget.take(len)?;
+                let mesh =
+                    Mesh::new(&look, spec, &Matrix::IDENTITY, m, self.budget).inspect_err(|_| self.budget.give(len))?;
                 let area = mesh.bounds().intersect(area);
                 let pixels = (area.width() as u64).saturating_mul(area.height() as u64);
-                self.budget.work(mesh.cost().saturating_mul(pixels).div_ceil(8))?;
+                self.budget.work(mesh.cost().saturating_mul(pixels).div_ceil(8).saturating_add(pixels))?;
                 let size = pixels.saturating_mul(8);
-                self.budget.take(len.saturating_add(size))?;
+                self.budget.take(size)?;
                 let paint = mesh.raster(area, self.budget);
-                self.budget.give(if paint.is_err() { len + size } else { len });
+                self.budget.give(len + mesh.held() + if paint.is_err() { size } else { 0 });
                 return Ok(Arc::new(paint?));
             }
             _ => return Err(BAD),

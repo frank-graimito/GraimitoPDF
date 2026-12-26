@@ -68,11 +68,11 @@ fn meshes() {
     let look = Look { space: space(ColorSpec::Rgb), functions: vec![], background: None, bbox: None };
     let decode = [0.0, N as f64, 0.0, N as f64, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0].to_vec();
     let spec = MeshSpec { kind: MeshKind::Lattice { columns: V }, coord_bits: 16, comp_bits: 8, decode, data };
+    let budget = Budget::new(u64::MAX, u64::MAX);
     let t = Instant::now();
-    let mesh = Mesh::new(&look, spec, &Matrix::IDENTITY, &Matrix::IDENTITY).unwrap();
+    let mesh = Mesh::new(&look, spec, &Matrix::IDENTITY, &Matrix::IDENTITY, &budget).unwrap();
     println!("malla de 18 M: índice {:.3} s", t.elapsed().as_secs_f64());
     let tris = 2.0 * ((V - 1) * (V - 1)) as f64;
-    let budget = Budget::new(u64::MAX, u64::MAX);
     let s = best(|| drop(black_box(mesh.raster(AREA, &budget).unwrap())));
     println!("malla de 18 M con {} hilos: {s:.3} s, {:.0} M triángulos/s", pool::threads(), tris / s / 1e6);
 }

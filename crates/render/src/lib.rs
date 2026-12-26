@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(tape.orders.len(), 1);
     }
 
-    /// Con hilos libres se adelantan las imágenes y el aplanado; dentro de un reparto, nada. Sale
+    /// Con hilos libres se adelantan las imágenes, la tinta de las letras y el aplanado; dentro de un reparto, nada. Sale
     /// el mismo dibujo o el mismo error, y se cobra lo mismo.
     #[test]
     fn work_done_ahead_changes_nothing() {
@@ -366,12 +366,14 @@ mod tests {
             image("/Filter/DCTDecode", noise(5)),
             image("/Filter[/AHx/DCTDecode]", noise(7)),
         ];
-        let res = "/XObject<</A 5 0 R/B 6 0 R/C 7 0 R/D 8 0 R>>";
+        let res = "/Font<</F<</Subtype/Type1/BaseFont/Times-Roman>>>>/XObject<</A 5 0 R/B 6 0 R/C 7 0 R/D 8 0 R>>";
         let place =
             |i: usize| format!("q 40 {} 9 40 {} {} cm /{} Do Q ", i % 5, 9 * i, 7 * i, ["A", "B", "C", "D"][i % 4]);
+        let text = |i: usize| format!("BT /F 2.{} Tf 3 {} Td (Letras menudas y seguidas {i}) Tj ET ", i % 9, 2 * i);
         let shape =
             |i: usize| format!("{} {} m 9 9 {i} 8 20 {} c 5 5 l 7 {i} l 8 8 l 1 1 l h f ", i % 90, i % 70, i % 60);
-        let content = [(0..9).map(place).collect(), (0..300).map(shape).collect::<String>()];
+        let content =
+            [(0..9).map(place).collect(), (0..40).map(text).collect(), (0..300).map(shape).collect::<String>()];
         let doc = doc(&objs, res, &content.concat());
         let draw = |most: u64| {
             let budget = Budget::new(MAX_MEM, most);

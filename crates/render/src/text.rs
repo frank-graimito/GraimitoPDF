@@ -289,9 +289,14 @@ impl Interp<'_> {
             }
         }
         let gs = &self.gs;
-        if let Some(strip) = run.finish(self.budget, baseline)? {
+        if let Some(mut strip) = run.finish(self.budget, baseline)? {
+            // Una textura se dibuja enseguida: no hay nada que adelantar.
+            if let Some(beside) = self.beside.filter(|_| !self.fx.inside) {
+                strip.start(beside);
+            }
             strip.emit(&mut self.tape.orders, gs, self.budget, baseline)?;
             if let Some(key) = line {
+                strip.fresh.clear(); // ya los paga la primera
                 self.text.stamps.last = Some((key, self.text.tm.e, strip));
             }
         }

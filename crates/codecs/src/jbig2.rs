@@ -36,14 +36,19 @@ impl std::ops::Deref for Limits {
 
 /// Decodifica un flujo JBIG2. `globals` es `/JBIG2Globals` si existe.
 pub fn decode(data: &[u8], globals: Option<&[u8]>, limits: crate::Limits) -> Result<Bitmap> {
+    decode_counted(data, globals, limits).0
+}
+
+/// Como [`decode`], con lo que ha costado: cada píxel decodificado, 8 ns y siempre en un hilo (los
+/// 2^29 de `left` tardan 3 s si todo es ruido, y algo más con la página recién pedida).
+pub fn decode_counted(data: &[u8], globals: Option<&[u8]>, limits: crate::Limits) -> (Result<Bitmap>, u64) {
     let left = limits.max_pixels.saturating_mul(2) / limits.share() as u64;
     let limits = Limits { image: limits, left: Cell::new(left) };
     let mut dec = Decoder::new(limits);
-    if let Some(g) = globals {
-        dec.feed(g, true)?;
-    }
-    dec.feed(data, false)?;
-    dec.finish()
+    let fed = globals.map_or(Ok(()), |g| dec.feed(g, true)).and_then(|()| dec.feed(data, false));
+    let bytes = data.len() + globals.map_or(0, <[u8]>::len);
+    let done = fed.and_then(|()| dec.finish());
+    (done, (left - dec.limits.left.get()).saturating_mul(8) + bytes as u64)
 }
 
 struct Decoder {
@@ -208,9 +213,9 @@ impl Decoder {
         Ok(())
     }
 
-    fn finish(self) -> Result<Bitmap> {
-        let page = self.page.ok_or(Error::Syntax("JBIG2 sin página"))?;
-        pack_bitmap(&page, &self.limits)
+    fn finish(&self) -> Result<Bitmap> {
+        let page = self.page.as_ref().ok_or(Error::Syntax("JBIG2 sin página"))?;
+        pack_bitmap(page, &self.limits)
     }
 
     fn page_info(&mut self, data: &[u8]) -> Result<()> {

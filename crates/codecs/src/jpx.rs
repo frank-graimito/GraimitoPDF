@@ -11,6 +11,7 @@
 use crate::{Image8, Limits};
 use gr_base::{Error, Result, pool, try_vec};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const BAD: Error = Error::Syntax("JPX");
@@ -18,6 +19,11 @@ const MAX_COMPS: usize = 64;
 /// Bloques y precintos de las teselas que se leen a la vez: cada uno ocupa cientos de bytes aunque no traiga datos.
 const MAX_BLOCKS: usize = 1 << 21;
 const MAX_PRECINCTS: usize = 1 << 21;
+/// Precintos entre todas las teselas, repartidos por igual. Una imagen de 2^28 muestras no llega a 400.000 con precintos
+/// de 32 × 32, que ya son muy pequeños; con unos bytes se piden 256 millones de 1 × 1.
+const ALL_PRECINCTS: usize = 1 << 24;
+/// Cambios de progresión de una tesela; los demás se ignoran. OpenJPEG no pasa de 32, y cada uno mira todos los precintos.
+const MAX_POC: usize = 64;
 
 /// Color y, si el fichero lo trae, opacidad: un byte por píxel.
 pub struct Decoded {
@@ -34,9 +40,18 @@ pub fn decode(data: &[u8], limits: Limits) -> Result<Image8> {
 /// canal que sobre es la opacidad. Con `indexed` el PDF trae su propia paleta: se entregan los índices del
 /// primer componente tal cual, sin escalar y sin la paleta del fichero.
 pub fn decode_with(data: &[u8], want: usize, indexed: bool, limits: Limits) -> Result<Decoded> {
-    let (cs, jp2) = split_jp2(data)?;
-    let (siz, planes) = codestream(cs, &limits)?;
-    assemble(&siz, &planes, &jp2, want, indexed, &limits)
+    decode_counted(data, want, indexed, limits).0
+}
+
+/// Como [`decode_with`], con lo que ha costado: lo que suma cada tesela (ver [`Tile::cost`]) y 3 ns por muestra.
+pub fn decode_counted(data: &[u8], want: usize, indexed: bool, limits: Limits) -> (Result<Decoded>, u64) {
+    let cost = AtomicU64::new(data.len() as u64);
+    let done = split_jp2(data).and_then(|(cs, jp2)| {
+        let (siz, planes) = codestream(cs, &limits, &cost)?;
+        cost.fetch_add(planes.iter().map(|p| 3 * p.d.len() as u64).sum(), Relaxed);
+        assemble(&siz, &planes, &jp2, want, indexed, &limits)
+    });
+    (done, cost.into_inner())
 }
 
 fn be16(d: &[u8], i: usize) -> Result<u32> {
@@ -305,7 +320,7 @@ impl Params {
                 }
             }
             0x5F => {
-                for e in b.chunks_exact(5 + 2 * wide) {
+                for e in b.chunks_exact(5 + 2 * wide).take(MAX_POC - self.poc.len()) {
                     let c1 = index(e, 3 + wide + 1)? as usize;
                     self.poc.push(Poc {
                         r0: u32::from(e[0]),
@@ -387,7 +402,7 @@ struct TilePart {
     body: Range<usize>,
 }
 
-fn codestream(d: &[u8], limits: &Limits) -> Result<(Siz, Vec<Plane>)> {
+fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<Plane>)> {
     if !d.starts_with(&[0xFF, 0x4F]) {
         return Err(BAD);
     }
@@ -483,18 +498,33 @@ fn codestream(d: &[u8], limits: &Limits) -> Result<(Siz, Vec<Plane>)> {
         .filter(|group| u64::from(group[0].tile) < siz.tiles_x() * siz.tiles_y())
         .collect();
     let planes: Vec<Mutex<Plane>> = planes.into_iter().map(Mutex::new).collect();
-    let tile =
-        |i: usize, share: usize| decode_tile(d, &siz, &params, (&ppm, &sections), tiles[i], &planes, (limits, share));
-    // Si no hay teselas para todos los hilos, de una en una, que por dentro también se reparten.
-    if limits.nested || tiles.len() < pool::threads() {
-        (0..tiles.len()).try_for_each(|i| tile(i, limits.share()))?;
-    } else {
-        let done = pool::map(tiles.len(), |i| tile(i, pool::threads()));
-        for (i, done) in done.into_iter().enumerate() {
-            // La que no cabe en su parte se repite sola.
-            if let Err(Error::Limit(_)) = done { tile(i, 1)? } else { done? }
+    // Lo que no cabe en su parte se repetirá: no cuenta como coste, que no puede depender de cuántos hilos haya.
+    let tile = |i: usize, share: usize| {
+        let mut tile = Tile { d, ..Tile::default() };
+        let most = (MAX_PRECINCTS / share).min(ALL_PRECINCTS / tiles.len());
+        let done = decode_tile(&mut tile, &siz, &params, (&ppm, &sections), tiles[i], &planes, (limits, share, most));
+        if share == 1 || !matches!(done, Err(Error::Limit(_))) {
+            cost.fetch_add(tile.cost(), Relaxed);
         }
+        done
+    };
+    // Si no hay teselas para todos los hilos, de una en una, que por dentro también se reparten.
+    let few = limits.nested || tiles.len() < pool::threads() || pool::threads() == 1;
+    let mut shared = if few { Vec::new() } else { pool::map(tiles.len(), |i| tile(i, pool::threads())) }.into_iter();
+    // Aunque una falle se leen todas, que es lo que hacen los hilos: el coste sale igual con uno.
+    let mut all = Ok(());
+    for i in 0..tiles.len() {
+        let done = match shared.next() {
+            // La que no cabe en su parte se repite sola.
+            None | Some(Err(Error::Limit(_))) => tile(i, limits.share()),
+            Some(done) => done,
+        };
+        if let (true, Err(e @ Error::Limit(_))) = (limits.nested, &done) {
+            return Err(e.clone());
+        }
+        all = all.and(done);
     }
+    all?;
     let planes = planes.into_iter().map(|p| p.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
     Ok((siz, planes))
 }
@@ -682,6 +712,7 @@ fn terminates(k: u32, style: u8) -> bool {
     style & TERMALL != 0 || (style & BYPASS != 0 && k >= 9 && (k - 1) % 3 != 0)
 }
 
+#[derive(Default)]
 struct Tile<'a> {
     d: &'a [u8],
     comps: Vec<TComp>,
@@ -699,15 +730,16 @@ fn up(v: u32, k: u32) -> u32 {
 
 #[allow(clippy::too_many_arguments)]
 fn decode_tile(
-    d: &[u8],
+    tile: &mut Tile,
     siz: &Siz,
     main: &Params,
     ppm: (&[u8], &[Range<usize>]),
     parts: &[TilePart],
     planes: &[Mutex<Plane>],
-    // `share`: entre cuántas teselas a la vez se dividen los bloques y precintos.
-    (limits, share): (&Limits, usize),
+    // `share`: entre cuántas teselas a la vez se dividen los bloques. `most`: precintos que puede tener esta.
+    (limits, share, most): (&Limits, usize, usize),
 ) -> Result<()> {
+    let d = tile.d;
     let mut p = main.clone();
     p.own_coding.fill(false);
     p.own_quant.fill(false);
@@ -739,15 +771,6 @@ fn decode_tile(
     let (tx0, tx1) = (edge(siz.tx0, siz.tw, col, siz.x0, siz.x1), edge(siz.tx0, siz.tw, col + 1, siz.x0, siz.x1));
     let (ty0, ty1) = (edge(siz.ty0, siz.th, row, siz.y0, siz.y1), edge(siz.ty0, siz.th, row + 1, siz.y0, siz.y1));
 
-    let mut tile = Tile {
-        d,
-        comps: Vec::new(),
-        bands: Vec::new(),
-        cblks: Vec::new(),
-        pbands: Vec::new(),
-        precs: Vec::new(),
-        pending: Vec::new(),
-    };
     for (c, sc) in siz.comps.iter().enumerate() {
         let (cd, q) = (&p.coding[c], &p.quant[c]);
         if cd.xcb == 0 || q.steps.is_empty() {
@@ -767,7 +790,7 @@ fn decode_tile(
             let empty = rr[2] <= rr[0] || rr[3] <= rr[1];
             let (npw, nph) =
                 if empty { (0, 0) } else { (up(rr[2], ppx) - (rr[0] >> ppx), up(rr[3], ppy) - (rr[1] >> ppy)) };
-            if tile.precs.len() as u64 + u64::from(npw) * u64::from(nph) > (MAX_PRECINCTS / share) as u64 {
+            if tile.precs.len() as u64 + u64::from(npw) * u64::from(nph) > most as u64 {
                 return Err(Error::Limit("JPX precintos"));
             }
             // Subbandas de esta resolución (B.5), su cuantificación (E.1) y su sitio en la pirámide.
@@ -957,12 +980,22 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Tile<'_> {
+    /// Lo que cuesta, en nanosegundos: cada subbanda, precinto y bloque, y cada muestra de un bloque en cada pasada, que al
+    /// decodificador aritmético nunca se le acaban los datos.
+    fn cost(&self) -> u64 {
+        let passes = |c: &Cblk| c.chunks.iter().map(|c| u64::from(c.passes)).sum::<u64>();
+        let samples: u64 = self.cblks.iter().map(|c| u64::from(c.w) * u64::from(c.h) * passes(c)).sum();
+        20 * self.bands.len() as u64 + 100 * (self.precs.len() + self.cblks.len()) as u64 + samples
+    }
+
     /// Paquetes de una progresión. `false` si los datos se acabaron.
     fn progression(&mut self, pg: &Poc, layers: u32, rd: &mut Reader) -> bool {
+        let layers = pg.l1.min(layers);
+        // Solo los que tienen algo por leer: así lo que se ordena no pasa de lo que traen los datos.
         let mut list: Vec<usize> = (0..self.precs.len())
             .filter(|&i| {
                 let p = &self.precs[i];
-                (pg.r0..pg.r1).contains(&p.res) && (pg.c0..pg.c1).contains(&p.comp)
+                (pg.r0..pg.r1).contains(&p.res) && (pg.c0..pg.c1).contains(&p.comp) && p.done < layers
             })
             .collect();
         let key = |&i: &usize| {
@@ -976,7 +1009,6 @@ impl Tile<'_> {
             }
         };
         list.sort_by_key(key);
-        let layers = pg.l1.min(layers);
         match pg.order {
             // LRCP: capa, resolución, componente, precinto.
             0 => (0..layers).all(|l| list.iter().all(|&i| self.packet(i, l, rd))),
@@ -1879,4 +1911,17 @@ fn assemble(siz: &Siz, planes: &[Plane], jp2: &Jp2, want: usize, indexed: bool, 
         None => None,
     };
     Ok(Decoded { image: Image8 { width: w as u32, height: h as u32, components: nc as u8, data }, alpha })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cada cambio de progresión mira todos los precintos: los de sobra se ignoran, vengan en un segmento o en muchos.
+    #[test]
+    fn progression_changes_are_capped() {
+        let mut p = Params::new(1);
+        (0..3).for_each(|_| p.marker(0x5F, &[0, 0, 0, 1, 1, 1, 0].repeat(50)).unwrap());
+        assert_eq!(p.poc.len(), MAX_POC);
+    }
 }

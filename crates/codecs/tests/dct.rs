@@ -452,3 +452,25 @@ fn damaged_stays_gray() {
     assert_eq!(img.data[rows(0, 2)], good.data[rows(0, 2)]);
     assert_eq!(img.data[rows(3, 10)], good.data[rows(3, 10)]);
 }
+
+/// Cada pasada recorre los bloques aunque no traiga nada: pasadas de sobra no cuestan más que el tope, y lo leído queda.
+#[test]
+fn empty_scans_are_capped() {
+    let jpeg = flat_jpeg(800, 800, [(1, 1); 3], |c, x, y| [60, 200, 110][c] + ((x + y) % 5) as i32);
+    let (at, end) = (sos(&jpeg), jpeg.len() - 2);
+    let read = |scans: usize| {
+        let data = [&jpeg[..end], &jpeg[at..at + 14].repeat(scans), &jpeg[end..]].concat();
+        let (image, ns) = dct::decode_scaled_counted(&data, Limits::default(), 1);
+        (image.unwrap().0.width, ns)
+    };
+    let (few, many) = (read(200), read(5000));
+    assert!((few.0, many.0) == (800, 800) && many.1 < 2 * few.1, "{few:?} {many:?}");
+}
+
+/// Un JPEG que no sale también dice lo que ha costado.
+#[test]
+fn failures_are_counted() {
+    let jpeg = flat_jpeg(800, 800, [(1, 1); 3], |_, _, _| 90);
+    let small = Limits { max_bytes: 1000, ..Limits::default() };
+    assert!(matches!(dct::decode_scaled_counted(&jpeg, small, 1), (Err(_), 1..)));
+}

@@ -267,3 +267,11 @@ fn memory_is_shared_between_threads() {
     let all = jpx::decode(&precincts(tiles, side.min(1448)), Limits::default()).unwrap();
     assert!(all.width == tiles * side.min(1448) && all.data.iter().all(|&v| v == 128));
 }
+
+/// Los precintos de todas las teselas tienen un tope, y no solo los de cada una; lo leído se cuenta aunque no salga nada.
+#[test]
+fn precincts_are_capped_over_all_tiles() {
+    assert!(jpx::decode(&precincts(8, 724), Limits::default()).is_ok());
+    let (image, ns) = jpx::decode_counted(&precincts(64, 724), 0, false, Limits::default());
+    assert!(matches!(image, Err(gr_base::Error::Limit(_))) && ns > 0, "{ns}");
+}

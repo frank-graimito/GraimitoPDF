@@ -337,7 +337,17 @@ struct Decoder<'a> {
     restart: usize,
     jfif: bool,
     adobe: Option<u8>,
+    /// Bloques que han recorrido los barridos.
+    walked: u64,
+    /// Lo que ha costado hasta aquí (ver [`decode_scaled_counted`]).
+    cost: &'a mut u64,
 }
+
+/// Bloques que pueden recorrer entre todos los barridos: tantas veces los de la imagen, o este mínimo si es pequeña.
+/// Los diez barridos de un progresivo corriente la recorren unas cinco veces; sin tope, 3 KB de barridos vacíos
+/// recorren una enorme cien mil. Al pasarse vale lo leído hasta ahí.
+const MAX_WALKS: u64 = 64;
+const FREE_WALK: u64 = 1 << 22;
 
 /// Decodifica un JPEG a muestras intercaladas.
 pub fn decode(data: &[u8], limits: Limits) -> Result<Image8> {
@@ -348,6 +358,17 @@ pub fn decode(data: &[u8], limits: Limits) -> Result<Image8> {
 /// se toma como 1). Devuelve además el ancho y el alto de la imagen entera: la reducida mide eso entre `shrink`,
 /// redondeado hacia arriba, y su última columna y su última fila pueden promediar relleno del propio JPEG.
 pub fn decode_scaled(data: &[u8], limits: Limits, shrink: usize) -> Result<(Image8, [u32; 2])> {
+    decode_scaled_counted(data, limits, shrink).0
+}
+
+/// Como [`decode_scaled`], con lo que ha costado. Por byte, 7 ns en secuencial y 25 en progresivo, que se lee en un
+/// solo hilo; por bloque que recorre un barrido, 3; y la décima parte de uno por byte de planos, coeficientes e imagen.
+pub fn decode_scaled_counted(data: &[u8], limits: Limits, shrink: usize) -> (Result<(Image8, [u32; 2])>, u64) {
+    let mut cost = data.len() as u64 / 2;
+    (read(data, limits, shrink, &mut cost), cost)
+}
+
+fn read(data: &[u8], limits: Limits, shrink: usize, cost: &mut u64) -> Result<(Image8, [u32; 2])> {
     let mut d = Decoder {
         d: data,
         limits,
@@ -364,6 +385,8 @@ pub fn decode_scaled(data: &[u8], limits: Limits, shrink: usize) -> Result<(Imag
         restart: 0,
         jfif: false,
         adobe: None,
+        walked: 0,
+        cost,
     };
     let mut pos = 0;
     // Segmentos, uno tras otro. Lo que no sea un marcador se salta: hay flujos con basura delante o en medio.
@@ -506,6 +529,7 @@ impl Decoder<'_> {
             total += blocks as u64 * if progressive { 192 } else { 64 };
             self.limits.check_bytes(total)?;
             let ((bx, rx), (by, ry)) = (axis(h, self.hmax), axis(v, self.vmax));
+            *self.cost += blocks as u64 * (bx * by + if progressive { 128 } else { 0 }) as u64 / 10;
             let mut plane = alloc(blocks * bx * by, &self.limits)?;
             // Lo que no llegue a leerse queda gris, como un bloque sin datos.
             plane.fill(128);
@@ -586,8 +610,15 @@ impl Decoder<'_> {
         // Cada tramo entre marcas de reinicio se lee por su cuenta: un fallo solo estropea el suyo.
         let total = cols * rows;
         let step = if self.restart > 0 { self.restart } else { total };
+        let each: usize = order.iter().map(|&ci| if single { 1 } else { self.comps[ci].h * self.comps[ci].v }).sum();
+        self.walked += (total * each) as u64;
+        let whole: usize = self.comps.iter().map(|c| c.bw * c.ch.div_ceil(8).next_multiple_of(c.v)).sum();
+        if self.walked > (MAX_WALKS * whole as u64).max(FREE_WALK) {
+            return Ok(self.d.len());
+        }
         let starts = self.intervals(start, total.div_ceil(step))?;
         let end = scan_end(self.d, start);
+        *self.cost += (total * each) as u64 * 3 + (end - start) as u64 * if self.progressive { 24 } else { 6 };
         if self.progressive {
             for (i, &pos) in starts.iter().enumerate().filter(|s| *s.1 != usize::MAX) {
                 let (mut bits, mut eobrun, mut pred) = (Bits::new(self.d, pos), 0u32, [0i32; 4]);
@@ -631,7 +662,6 @@ impl Decoder<'_> {
                 interval(&parts, Bits::new(self.d, pos), [0; 4], i * step..total.min((i + 1) * step), cols);
             }
         };
-        let each: usize = parts.iter().map(|p| p.nh * p.nv).sum();
         let groups = starts.len().div_ceil(per);
         if each * total < SHARE {
             (0..groups).for_each(work);
@@ -690,8 +720,9 @@ impl Decoder<'_> {
             (None, None) => n == 3 && !named_rgb,
         } && n >= 3;
         let (w, h) = (self.w.div_ceil(self.shrink), self.h.div_ceil(self.shrink));
-        let mut data =
-            alloc(w.checked_mul(h).and_then(|p| p.checked_mul(n)).ok_or(Error::Limit("JPEG"))?, &self.limits)?;
+        let size = w.checked_mul(h).and_then(|p| p.checked_mul(n)).ok_or(Error::Limit("JPEG"))?;
+        let mut data = alloc(size, &self.limits)?;
+        *self.cost += size as u64 / 10;
         // A franjas de filas, en paralelo: cada fila de salida solo lee de los planos.
         let band = (65536 / w.max(1)).max(8);
         let bands: Vec<Mutex<&mut [u8]>> = data.chunks_mut(band * w * n).map(Mutex::new).collect();

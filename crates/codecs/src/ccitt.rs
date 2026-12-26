@@ -322,6 +322,18 @@ fn line_2d(bits: &mut Bits, prev: &[u32], cur: &mut Vec<u32>, columns: u32) -> R
 
 /// Decodifica un flujo CCITT a un bit por píxel. Lo que no llegue a decodificarse queda en blanco.
 pub fn decode(data: &[u8], p: &Params) -> Result<Bitmap> {
+    decode_counted(data, p).0
+}
+
+/// Como [`decode`], con lo que ha costado: 25 ns por byte leído y 0,2 por cada uno que sale.
+pub fn decode_counted(data: &[u8], p: &Params) -> (Result<Bitmap>, u64) {
+    let mut bits = Bits { d: data, at: 0 };
+    let done = lines(&mut bits, p);
+    let out = done.as_ref().map_or(0, |b| b.data.len() as u64);
+    (done, (bits.at / 8) as u64 * 25 + out / 5)
+}
+
+fn lines(bits: &mut Bits, p: &Params) -> Result<Bitmap> {
     let columns = if p.columns == 0 { 1728 } else { p.columns };
     // Un byte por cada ocho muestras. La lista de cambios de una fila sigue limitada por su ancho.
     let stride = (columns as usize).div_ceil(8);
@@ -329,7 +341,6 @@ pub fn decode(data: &[u8], p: &Params) -> Result<Bitmap> {
     p.limits.check_pixels(stride as u32, p.rows.max(1))?;
     let (white, black) = if p.black_is_1 { (0, 0xFF) } else { (0xFF, 0) };
     let mut out: Vec<u8> = Vec::new();
-    let mut bits = Bits { d: data, at: 0 };
     // Cambios de color de la línea anterior y de la actual. La de antes de la primera es toda blanca.
     let (mut prev, mut cur) = (vec![columns; 3], Vec::new());
     let mut rows = 0;
@@ -367,8 +378,7 @@ pub fn decode(data: &[u8], p: &Params) -> Result<Bitmap> {
             _ => false,
         };
         cur.clear();
-        let line =
-            if one_d { line_1d(&mut bits, &mut cur, columns) } else { line_2d(&mut bits, &prev, &mut cur, columns) };
+        let line = if one_d { line_1d(bits, &mut cur, columns) } else { line_2d(bits, &prev, &mut cur, columns) };
         if line.is_err() && bits.done() && cur.is_empty() {
             break; // solo quedaba relleno
         }
@@ -387,7 +397,7 @@ pub fn decode(data: &[u8], p: &Params) -> Result<Bitmap> {
             }
         }
         rows += 1;
-        if line.is_err() && (p.k < 0 || !resync(&mut bits)) {
+        if line.is_err() && (p.k < 0 || !resync(bits)) {
             break;
         }
         cur.extend([columns; 3]);

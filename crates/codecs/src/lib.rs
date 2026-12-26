@@ -3,6 +3,9 @@
 //! Los tamaños salen del fichero: se comprueban con aritmética saturada y se
 //! reservan con `try_vec`. Un flujo hostil acaba en error limpio o, si el códec
 //! lo permite, en la imagen parcial que se haya podido recuperar.
+//!
+//! Las funciones `*_counted` dan además lo que ha costado, también si falla: nanosegundos en un M1 con todos sus
+//! hilos, más o menos. Se cuenta por bytes, bloques y muestras, nunca por reloj: sale lo mismo en cualquier máquina.
 
 use gr_base::{Error, Result, pool, try_vec};
 
@@ -33,7 +36,7 @@ impl Default for Limits {
 
 impl Limits {
     /// Entre cuántos se divide la memoria.
-    pub(crate) fn share(&self) -> usize {
+    pub fn share(&self) -> usize {
         if self.nested { pool::threads() } else { 1 }
     }
 

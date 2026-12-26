@@ -18,6 +18,9 @@ pub struct StreamData<'a> {
     /// Primer filtro que no es genérico (DCTDecode, CCITTFaxDecode, JBIG2Decode, JPXDecode) con sus
     /// parámetros ya resueltos: `data` es su entrada, y decodificarlo es cosa de quien pinta la imagen.
     pub codec: Option<(Bytes, Obj)>,
+    /// Bytes que ha dado cada filtro genérico de la cadena, sumados, antes de su predictor y aunque acabara antes de
+    /// tiempo: el trabajo que ha costado. `data` puede ser mucho menos.
+    pub inflated: u64,
 }
 
 impl Doc {
@@ -57,7 +60,7 @@ impl Doc {
         if filters.len() > MAX_FILTERS {
             return Err(Error::Limit("filtros encadenados"));
         }
-        let mut out = StreamData { data: Cow::Borrowed(self.stream_raw(s)), complete: true, codec: None };
+        let mut out = StreamData { data: Cow::Borrowed(self.stream_raw(s)), complete: true, codec: None, inflated: 0 };
         if let Some(c) = &self.crypt {
             // Un filtro /Crypt elige el método de este flujo; sin /Name es Identity.
             let named = filters
@@ -81,7 +84,7 @@ impl Doc {
                     return Ok((out, true));
                 }
             }
-            match self.apply(name, &out.data, p.as_dict(), max_out)? {
+            match self.apply(name, &out.data, p.as_dict(), max_out, &mut out.inflated)? {
                 Some(d) => {
                     out.data = Cow::Owned(d.data);
                     out.complete &= d.complete;
@@ -95,8 +98,15 @@ impl Doc {
         Ok((out, false))
     }
 
-    /// Deshace un filtro genérico, con su predictor. `None` si no lo es.
-    fn apply(&self, name: &[u8], data: &[u8], parms: Option<&Dict>, max_out: usize) -> Result<Option<Decoded>> {
+    /// Deshace un filtro genérico, con su predictor, y suma a `inflated` lo que ha dado. `None` si no lo es.
+    fn apply(
+        &self,
+        name: &[u8],
+        data: &[u8],
+        parms: Option<&Dict>,
+        max_out: usize,
+        inflated: &mut u64,
+    ) -> Result<Option<Decoded>> {
         let int = |key: &[u8], default: usize| -> Result<usize> {
             let v = parms.map_or(Ok(Obj::Null), |p| self.at(p, key))?;
             Ok(v.as_int().map_or(default, |n| usize::try_from(n).unwrap_or(0)))
@@ -105,11 +115,16 @@ impl Doc {
             b"FlateDecode" | b"Fl" => gr_filters::inflate(data, max_out),
             b"LZWDecode" | b"LZW" => gr_filters::lzw(data, int(b"EarlyChange", 1)?.min(1) as u8, max_out),
             b"BrotliDecode" => gr_filters::brotli(data, max_out),
-            b"ASCII85Decode" | b"A85" => return Ok(Some(gr_filters::ascii85(data, max_out))),
-            b"ASCIIHexDecode" | b"AHx" => return Ok(Some(gr_filters::ascii_hex(data, max_out))),
-            b"RunLengthDecode" | b"RL" => return Ok(Some(gr_filters::run_length(data, max_out))),
+            b"ASCII85Decode" | b"A85" => gr_filters::ascii85(data, max_out),
+            b"ASCIIHexDecode" | b"AHx" => gr_filters::ascii_hex(data, max_out),
+            b"RunLengthDecode" | b"RL" => gr_filters::run_length(data, max_out),
             _ => return Ok(None),
         };
+        *inflated += out.data.len() as u64;
+        // Solo estos tres llevan predictor.
+        if !matches!(name, b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW" | b"BrotliDecode") {
+            return Ok(Some(out));
+        }
         let predictor = int(b"Predictor", 1)?;
         if predictor > 1 {
             let p = PredictorParams {

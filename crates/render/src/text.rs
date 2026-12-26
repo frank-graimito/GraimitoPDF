@@ -37,7 +37,8 @@ type Turned = HashMap<(usize, [u64; 4]), (Arc<Path>, Arc<Path>)>;
 pub(super) struct Text {
     tm: Matrix,
     line: Matrix,
-    clip: Option<Path>,
+    /// Las letras que recortan, hasta `ET`; la memoria que sigue ocupada de antes de la época en curso, y cuál es esa.
+    clip: Option<(Path, u64, u32)>,
     stamps: run::Stamps,
     /// La última fuente que se usó de tamaño ilegible, si se puede.
     tiny: Option<Measured>,
@@ -83,6 +84,7 @@ impl Interp<'_> {
     pub(super) fn text_op(&mut self, op: &[u8], ops: &[Obj], res: &Dict) -> Result<()> {
         match op {
             b"BT" => {
+                self.drop_clip();
                 // Lo ya medido de la fuente sirve de un objeto de texto al siguiente.
                 let old = std::mem::take(&mut self.text);
                 self.text = Text {
@@ -96,7 +98,8 @@ impl Interp<'_> {
                 };
             }
             b"ET" => {
-                if let Some(path) = self.text.clip.take() {
+                if let Some((path, held, _)) = self.text.clip.take() {
+                    self.unkeep(held);
                     // Los glifos pueden tener CTM distintas: ya están en dispositivo.
                     let saved = std::mem::take(&mut self.gs.ctm);
                     let r = self.push_clip(Arc::new(path), FillRule::NonZero);
@@ -146,8 +149,16 @@ impl Interp<'_> {
         let t = &mut self.text;
         let outer = (std::mem::take(&mut t.tm), std::mem::take(&mut t.line), t.clip.take());
         let r = run(self);
+        self.drop_clip();
         (self.text.tm, self.text.line, self.text.clip) = outer;
         r
+    }
+
+    /// Un recorte a medias, sin `ET`, no llega a recortar.
+    fn drop_clip(&mut self) {
+        if let Some((_, held, _)) = self.text.clip.take() {
+            self.unkeep(held);
+        }
     }
 
     fn move_line(&mut self, x: f64, y: f64) {
@@ -165,7 +176,7 @@ impl Interp<'_> {
         // Sin recurso no hay fuente; si existe y su programa está roto, `font` la sustituye.
         let Obj::Dict(d) = &ts.font else { return Ok(()) };
         let (owner, face) = self.text.stamps.fonts.open(self.doc, d, self.budget)?;
-        let procs = type3::Procedures::new(self.doc, d, &face);
+        let procs = self.text.stamps.fonts.procedures(self.doc, d, owner);
         let scale = Matrix::new(ts.size * ts.scale, 0., 0., ts.size, 0., ts.rise);
         let first = self.tape.orders.len();
         let mut run = run::Run::default();
@@ -180,15 +191,32 @@ impl Interp<'_> {
                 if let Some(n) = number(item) {
                     self.advance(false, -n / 1000. * ts.size);
                 }
-                let Some(bytes) = item.as_str() else { continue };
-                self.budget.work(bytes.len() as u64)?;
-                self.budget.take(SPECK.1 + bytes.len() as u64)?;
-                self.text.stamps.fonts.measure(owner, bytes.iter().copied(), self.budget)?;
-                let Matrix { a, b, c, d, e, f } = self.text.tm;
-                let specks =
-                    self.tape.specks(Kind::Text { pen }, self.gs.ctm, self.gs.clip, Some(&font), self.budget)?;
-                specks.string(Point { x: e, y: f }, [a, b, c, d, ts.size], bytes, ink);
-                self.text.tm = translate(font.advance(bytes, ts.size), 0.).then(&self.text.tm);
+                let Some(mut rest) = item.as_str() else { continue };
+                self.budget.work(rest.len() as u64)?;
+                self.budget.take(SPECK.1 + rest.len() as u64)?;
+                self.text.stamps.fonts.measure(owner, rest.iter().copied(), self.budget)?;
+                loop {
+                    let (bytes, more) = rest.split_at(rest.len().min(MOST_LETTERS));
+                    let Matrix { a, b, c, d, e, f } = self.text.tm;
+                    let form = [a, b, c, d, ts.size];
+                    self.budget.work(font.work(bytes, &form, &self.gs.ctm))?;
+                    let (kind, ctm, clip) = (Kind::Text { pen }, self.gs.ctm, self.gs.clip);
+                    let full = |o: &Order| matches!(&o.shape, Shape::Specks(s) if s.bytes.len() >= MOST_LETTERS);
+                    if self.tape.orders.last().is_some_and(full) {
+                        self.tape.batch(
+                            Specks { font: Some(font.clone()), ..Specks::new(kind, ctm) },
+                            clip,
+                            self.budget,
+                        )?;
+                    }
+                    let specks = self.tape.specks(kind, ctm, clip, Some(&font), self.budget)?;
+                    specks.string(Point { x: e, y: f }, form, bytes, ink);
+                    self.text.tm = translate(font.advance(bytes, ts.size), 0.).then(&self.text.tm);
+                    if more.is_empty() {
+                        break;
+                    }
+                    rest = more;
+                }
             }
             return Ok(());
         }
@@ -326,7 +354,7 @@ impl Interp<'_> {
         if let Obj::Dict(d) = &font
             && !self.layers_hidden()
             && let (owner, face) = self.text.stamps.fonts.open(self.doc, d, self.budget)?
-            && type3::Procedures::new(self.doc, d, &face).is_none()
+            && face.glyph_name(0).is_none()
             && let Some((font, ink, pen)) = self.tiny(owner, &face)
         {
             let (count, cost) = (t.count, t.cost);
@@ -354,7 +382,7 @@ impl Interp<'_> {
             self.text.named = Some((data[t.font].into(), font));
             let used = (0..=255u8).filter(|&b| t.used[b as usize]);
             self.text.stamps.fonts.measure(owner, used, self.budget)?;
-            self.budget.work(count as u64)?;
+            self.budget.work(count as u64 + specks.done.as_ref().map_or_else(|| specks.work(), |d| d.work))?;
             self.budget.take(cost)?;
             return self.tape.batch(Specks { inks: vec![(0, ink)], ..specks }, self.gs.clip, self.budget);
         }
@@ -390,19 +418,26 @@ impl Interp<'_> {
     }
 
     fn glyph(&mut self, path: Arc<Path>, m: Matrix) -> Result<()> {
-        let gs = &self.gs;
-        let mode = gs.text.mode;
-        let ctm = m.then(&gs.ctm);
+        let mode = self.gs.text.mode;
+        let ctm = m.then(&self.gs.ctm);
         if ctm.invert().is_none() {
             return Ok(());
         }
-        let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
         if mode >= 4
-            && let Some(clip) = &mut self.text.clip
+            && let Some((clip, held, epoch)) = &self.text.clip
         {
+            // Al cerrar una época se da por libre todo lo cobrado, y esto no lo está.
+            let now = self.tape.epoch;
+            let freed = if *epoch == now { 0 } else { 64 * clip.len() as u64 - held };
+            self.keep(freed)?;
             self.budget.take(64 * path.len() as u64)?;
-            clip.append(&path.transform(&ctm));
+            if let Some((clip, held, epoch)) = &mut self.text.clip {
+                clip.append(&path.transform(&ctm));
+                (*held, *epoch) = (*held + freed, now);
+            }
         }
+        let gs = &self.gs;
+        let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
         if matches!(mode & 3, 0 | 2) {
             self.budget.take(size_of::<Order>() as u64)?;
             self.tape.orders.push(Order {
@@ -472,6 +507,8 @@ struct Opened {
     /// Lo que se mide para texto ilegible, si se ha pedido y sirve, y las letras ya cobradas.
     letters: Option<Option<Arc<tiny::Letters>>>,
     paid: [bool; 256],
+    /// Lo de una Type 3, si lo es, desde que se usa.
+    procs: Option<Option<Arc<type3::Procedures>>>,
 }
 
 impl Fonts {
@@ -492,7 +529,7 @@ impl Fonts {
                 *self = Self { first: self.first + self.open.len(), ..Self::default() };
             }
             self.size += kept;
-            self.open.push(Opened { font: font?, decided: false, letters: None, paid: [false; 256] });
+            self.open.push(Opened { font: font?, decided: false, letters: None, paid: [false; 256], procs: None });
             let i = self.first + self.open.len() - 1;
             self.same.insert(key, i);
             i
@@ -514,6 +551,11 @@ impl Fonts {
         f.letters.get_or_insert_with(|| tiny::Letters::new(&f.font)).clone()
     }
 
+    fn procedures(&mut self, doc: &Doc, dict: &Dict, i: usize) -> Option<Arc<type3::Procedures>> {
+        let f = self.at(i);
+        f.procs.get_or_insert_with(|| type3::Procedures::new(doc, dict, &f.font).map(Arc::new)).clone()
+    }
+
     /// Cobra las letras ilegibles que salen por primera vez.
     fn measure(&mut self, i: usize, used: impl Iterator<Item = u8>, budget: &Budget) -> Result<()> {
         let Some(letters) = self.letters(i) else { return Ok(()) };
@@ -530,6 +572,9 @@ impl Fonts {
         Ok(())
     }
 }
+
+/// Letras ilegibles de un lote, que las reparte un solo hilo.
+const MOST_LETTERS: usize = 1 << 20;
 
 /// Trabajo de poner una letra, aparte de sacar su contorno y de pintarla.
 const LETTER: u64 = 24;

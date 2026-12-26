@@ -128,6 +128,8 @@ pub(crate) struct Dabs {
     body: Vec<(i32, i32, u32, f32)>,
     tail: Vec<Loose>,
     pub bounds: IRect,
+    /// El trabajo que ha dado, si es un texto: ver [`Specks::work`].
+    pub work: u64,
 }
 
 /// Junta por píxel la tinta de una racha.
@@ -211,6 +213,20 @@ impl Specks {
         self.finish(ink);
     }
 
+    /// Trabajo de repartir sus letras: el mismo que cadena a cadena, en unidades de `Budget`.
+    pub(crate) fn work(&self) -> u64 {
+        let Some(font) = &self.font else { return 0 };
+        let (mut start, mut form, mut sum) = (0, 0, 0);
+        for (i, &end) in self.ends.iter().enumerate() {
+            while self.forms.get(form + 1).is_some_and(|n| n.0 as usize <= i) {
+                form += 1;
+            }
+            sum += font.work(&self.bytes[start..end as usize], &self.forms[form].1, &self.ctm);
+            start = end as usize;
+        }
+        sum
+    }
+
     /// Lo que aporta a cada píxel de `page` con la matriz `m`.
     pub(crate) fn dabs(&self, m: &Matrix, page: IRect) -> Dabs {
         let mut out = Dabs {
@@ -218,6 +234,7 @@ impl Specks {
             body: Vec::new(),
             tail: Vec::new(),
             bounds: IRect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            work: self.work(),
         };
         let mut merger = Merger::default();
         let mut stamp = gr_raster::Stamp::default();

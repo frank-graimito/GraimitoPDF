@@ -250,7 +250,7 @@ fn many_tiny_strokes_keep_their_ink() {
 /// Lo que cobra una página de texto con esa fuente y ese contenido.
 fn charged(doc: &Doc) -> u64 {
     let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
-    crate::interpret(doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+    crate::walk(doc, &doc.page(0).unwrap(), (100, 100), Some(None), &budget).unwrap();
     budget.used().1
 }
 
@@ -264,7 +264,8 @@ fn letters_are_charged_once_per_page_whatever_is_cached() {
     assert!(charged(&many) - first < 25_000);
     // Tampoco se vuelven a medir las ilegibles al cambiar el espaciado.
     let tiny = |n| charged(&page(n, "/F 0.5 Tf 0 Tc (AB) Tj 1 Tc (AB) Tj "));
-    assert!(tiny(100) - tiny(1) < 80_000);
+    let again = tiny(100) - tiny(1); // 396 letras de dieciséis partes; medirlas otra vez serían ocho millones
+    assert!(again < 200_000, "{again}");
     // Y sin dibujarse también se pagan.
     let flat = charged(&document(SIMPLE, "1 0 0 0 0 0 cm /F 20 Tf BT (AB) Tj ET", &[]));
     assert!(flat > charged(&document(SIMPLE, "/F 20 Tf BT () Tj ET", &[])) + 1000);
@@ -406,6 +407,54 @@ fn shared_lists_are_paid_for_by_each_font() {
     assert!(widths > 20 * 14_000 * ITEM, "{widths}");
 }
 
+/// Sesenta citas hasta cada cosa de una Type 3 se siguen una vez, no en cada letra.
+#[test]
+fn type3_letters_look_up_their_procedure_once() {
+    let font = "/F << /Subtype /Type3 /FontMatrix [1 0 0 1 0 0] /CharProcs 5 0 R /Resources 7 0 R \
+                /Encoding << /Differences [97 /a] >> /Widths [1] /FirstChar 97 >>";
+    let glyph = stream("", "1 0 d0 /G Do");
+    let form = stream("/Subtype /Form /BBox [0 0 9 9]", "0 0 1 1 re f");
+    let extra = ["6 0 R", "<< /a 8 0 R >>", "9 0 R", "10 0 R", "<< /XObject << /G 11 0 R >> >>", &glyph, &form];
+    let doc = document(&format!("/Font << {font} >> {font}"), "BT /F 9 Tf (aab) Tj ET", &extra);
+    assert_eq!(interpret(&doc).orders.len(), 2);
+    let (mut fonts, d) = (Fonts::default(), dictionary(&doc));
+    let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    let (owner, _) = fonts.open(&doc, &d, &budget).unwrap();
+    let [a, b] = [0; 2].map(|_| fonts.procedures(&doc, &d, owner).unwrap());
+    assert!(Arc::ptr_eq(&a, &b));
+}
+
+/// Una letra ilegible se reparte por las partes de su caja que tienen tinta, y eso cuesta más que leerla.
+#[test]
+fn unreadable_letters_pay_for_their_parts() {
+    let n = 100_000;
+    let page = |size: f64, n| charged(&document(SIMPLE, &format!("BT /F {size} Tf ({}) Tj ET", "B".repeat(n)), &[]));
+    let [whole, parts] = [0.3, 0.45].map(|size| (page(size, n) - page(size, 1)) / (n as u64 - 1));
+    assert!(whole >= 7 && parts > 5 * whole, "{whole} {parts}");
+}
+
+/// Las letras que recortan esperan a `ET` fuera de la cinta: cerrar una época no las libera.
+#[test]
+fn a_clip_under_construction_stays_in_memory() {
+    let doc = document(SIMPLE, "", &[]);
+    let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    let page = doc.page(0).unwrap();
+    let res = doc.resolve(&page.resources).unwrap();
+    let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+    let mut kept = |cut: bool, content: &str| {
+        it.tape.epoch += cut as u32;
+        it.run(content.as_bytes(), res.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
+        it.kept
+    };
+    assert_eq!(kept(false, "BT /F 9 Tf 7 Tr (B) Tj"), 0);
+    let one = kept(true, "(B) Tj");
+    assert!(one >= 64 * 10, "{one}");
+    assert_eq!((kept(false, "(B) Tj"), kept(true, "(B) Tj")), (one, 3 * one));
+    // Sin `ET` no recortan; con él, pasan a la cinta.
+    assert_eq!((kept(false, "BT (B) Tj"), kept(true, "(B) Tj")), (0, one));
+    assert_eq!(kept(false, "ET"), 0);
+}
+
 /// Un programa Type 1 con una letra, la `a`, de 48.000 tramos que van y vienen.
 fn heavy() -> String {
     let line = [[189u8, 189, 89, 89].repeat(12), vec![6]].concat(); // 50 50 -50 -50 … hlineto
@@ -413,6 +462,18 @@ fn heavy() -> String {
     let head = format!("%!PS\n/lenIV -1 def\n/CharStrings 1\n/a {} RD ", glyph.len());
     let hex = [head.as_bytes(), &glyph, b" ND\n"].concat().iter().map(|b| format!("{b:02x}")).collect::<String>();
     stream("/Filter /ASCIIHexDecode", &hex)
+}
+
+/// La cobertura de los sellos y la de un grupo con TK se saca en un solo hilo, y paga los tramos de cada letra.
+#[test]
+fn letters_drawn_by_one_thread_pay_for_their_outline() {
+    let font = "/Font << /F << /Subtype /Type1 /FirstChar 97 /Widths [600] /FontDescriptor << /Flags 4 /FontFile 5 0 R >> >> >>";
+    let page = |s: &str| charged(&document(&format!("{font} /ExtGState << /G << /ca .5 >> >>"), s, &[&heavy()]));
+    let one = page("BT /F 20 Tf (a) Tj ET");
+    let stamps = page(&format!("BT /F 5 Tf .01 Tc ({}) Tj ET", "a".repeat(64)));
+    assert!(stamps > one + 60 * 480_000, "{one} {stamps}");
+    let group = page("/G gs BT /F 20 Tf (aaaaaaaa) Tj ET");
+    assert!(group > one + 7 * 480_000, "{one} {group}");
 }
 
 /// Cada fuente abierta guarda los contornos que ha sacado: miles de letras de cien mil tramos son gigas.

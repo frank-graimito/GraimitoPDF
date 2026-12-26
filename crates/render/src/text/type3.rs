@@ -1,7 +1,9 @@
 //! Las fuentes Type 3 dibujan con operadores de contenido. Comparten con `Do`
 //! la pila de ejecución y su límite, incluso si el ciclo pasa por un formulario.
 use super::{Dict, Doc, Font, Interp, Matrix, Obj, Result, array, matrix, number};
+use gr_doc::Ref;
 use gr_font::Glyph;
+use std::sync::OnceLock;
 
 #[derive(Default, Clone, Copy)]
 pub(in crate::interp) struct CharProc<'a> {
@@ -11,26 +13,56 @@ pub(in crate::interp) struct CharProc<'a> {
     width: Option<f64>,
 }
 
+/// Lo de una fuente Type 3 que hace falta en cada letra, una vez por página: puede haber sesenta citas hasta cada cosa, y
+/// nombres de miles de letras. De lo que puede ser grande solo se guarda dónde está.
 pub(super) struct Procedures {
     matrix: Matrix,
     resources: Obj,
     procs: Obj,
     widths: bool,
+    /// El flujo de cada código, si lo tiene, de los que ya han salido.
+    streams: [OnceLock<Option<Ref>>; 256],
+}
+
+/// `o` sin las citas de en medio: la última de ellas. Sigue tantas como `Doc::resolve`.
+fn last(doc: &Doc, mut o: Obj) -> Obj {
+    for _ in 1..64 {
+        let Obj::Ref(r) = o else { return o };
+        match doc.get(r) {
+            Ok(next @ Obj::Ref(_)) => o = next,
+            _ => return o,
+        }
+    }
+    Obj::Null
 }
 
 impl Procedures {
     pub(super) fn new(doc: &Doc, d: &Dict, face: &Font) -> Option<Self> {
         face.glyph_name(0)?;
         let at = |k: &[u8]| doc.at(d, k).unwrap_or_default();
+        let place = |k: &[u8]| d.get(k).map_or(Obj::Null, |o| last(doc, o.clone()));
         Some(Self {
             matrix: at(b"FontMatrix")
                 .as_array()
                 .and_then(|a| array(doc, a, &mut 0))
                 .map(matrix)
                 .unwrap_or(Matrix::new(0.001, 0., 0., 0.001, 0., 0.)),
-            resources: at(b"Resources"),
-            procs: at(b"CharProcs"),
+            resources: place(b"Resources"),
+            procs: place(b"CharProcs"),
             widths: at(b"Widths").as_array().is_some_and(|a| !a.is_empty()),
+            streams: [const { OnceLock::new() }; 256],
+        })
+    }
+
+    fn stream(&self, doc: &Doc, face: &Font, code: u32) -> Option<Ref> {
+        *self.streams.get(code as usize)?.get_or_init(|| {
+            let name = face.glyph_name(code).unwrap_or(".notdef");
+            let procs = doc.resolve(&self.procs).ok()?;
+            let d = procs.as_dict()?;
+            match doc.resolve(d.get(name.as_bytes()).or_else(|| d.get(b".notdef"))?) {
+                Ok(Obj::Stream(s)) => Some(s.id),
+                _ => None,
+            }
         })
     }
 }
@@ -60,19 +92,15 @@ impl Interp<'_> {
         scale: Matrix,
         res: &Dict,
     ) -> Result<f64> {
-        let name = face.glyph_name(glyph.code).unwrap_or(".notdef");
-        let procedure = p
-            .procs
-            .as_dict()
-            .and_then(|d| d.get(name.as_bytes()).or_else(|| d.get(b".notdef")))
-            .and_then(|o| self.doc.resolve(o).ok());
         let ctm = p.matrix.then(&scale).then(&self.text.tm).then(&self.gs.ctm);
         let mut width = glyph.width;
         if self.gs.text.mode != 3
-            && let Some(Obj::Stream(s)) = procedure
             && ctm.invert().is_some()
+            && let Some(id) = p.stream(self.doc, face, glyph.code)
+            && let Ok(Obj::Stream(s)) = self.doc.get(id)
         {
-            let resources = p.resources.as_dict().or(self.type3.page).unwrap_or(res);
+            let own = self.doc.resolve(&p.resources).unwrap_or_default();
+            let resources = own.as_dict().or(self.type3.page).unwrap_or(res);
             let saved = self.type3;
             self.type3.active = true;
             self.type3.width = None;

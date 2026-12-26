@@ -27,6 +27,8 @@ pub(super) struct Letters(Vec<OnceLock<Glyph>>);
 /// Unidades de `Budget` por medir una letra, aparte de sacarla, y por cada segmento suyo: unos 10 µs y 60 ns.
 const MEASURE: u64 = 20_000;
 const EDGE: u64 = 120;
+/// Y por parte de una letra que se reparte entre los píxeles.
+const DAB: u64 = 6;
 
 /// En unidades del cuerpo.
 struct Glyph {
@@ -37,6 +39,8 @@ struct Glyph {
     edge: f64,
     /// Lo que de `area` cae en cada parte de la caja, por filas.
     parts: [[f64; PARTS]; PARTS],
+    /// Cuántas tienen tinta.
+    inked: u64,
     bounds: Rect,
     /// Ver `Letters::work`; en unidades de `Budget`.
     work: (u64, u64),
@@ -124,6 +128,7 @@ impl Letters {
                 space,
                 area: parts.as_flattened().iter().sum(),
                 edge: length(&path) / 1e3,
+                inked: parts.as_flattened().iter().filter(|&&a| a > 0.0).count() as u64,
                 parts,
                 bounds,
                 work,
@@ -157,6 +162,19 @@ impl Tiny {
 
     pub(crate) fn advance(&self, text: &[u8], size: f64) -> f64 {
         text.iter().map(|&b| self.step(self.glyph(b), size)).sum()
+    }
+
+    /// Con esa forma y esa CTM, ¿se reparte cada letra por las partes de su caja?
+    fn fine(form: &[f64; 5], m: &Matrix) -> bool {
+        let [a, b, c, d, size] = *form;
+        let (along, up) = (m.apply_vec(Point { x: a, y: b }), m.apply_vec(Point { x: c, y: d }));
+        size.abs() * along.x.hypot(along.y).max(up.x.hypot(up.y)) > FINE
+    }
+
+    /// Trabajo de `dabs`: depende de en cuántas partes tiene tinta cada letra.
+    pub(crate) fn work(&self, text: &[u8], form: &[f64; 5], m: &Matrix) -> u64 {
+        let fine = Self::fine(form, m);
+        DAB * text.iter().map(|&b| if fine { self.glyph(b).inked } else { 1 }).sum::<u64>()
     }
 
     /// Reparte la tinta de `text`, que empieza en `at`, con la parte lineal de Tm y el cuerpo en `form` y la CTM `m`. Un
@@ -216,7 +234,7 @@ impl Tiny {
         if all.x1 - all.x0 <= 1.0 && all.y1 - all.y0 <= 1.0 {
             return spread(&all, area, &mut put);
         }
-        let fine = size.abs() * along.x.hypot(along.y).max(up.x.hypot(up.y)) > FINE;
+        let fine = Self::fine(form, m);
         x = 0.0;
         for &b in text {
             let g = self.glyph(b);

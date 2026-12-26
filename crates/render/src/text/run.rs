@@ -22,6 +22,10 @@ impl Lazy {
     }
 }
 
+/// Trabajo de sacar la cobertura de una letra en un solo hilo, por segmento. La de un sello se saca al pintar la primera
+/// banda que lo usa, y en una línea le tocan todos a la misma.
+pub(super) const OUTLINE: u64 = 10;
+
 struct Stamp {
     bounds: Rect,
     area: IRect,
@@ -259,7 +263,9 @@ impl Run {
             if path.is_empty() {
                 return Ok(true);
             }
+            let segments = path.len() as u64;
             let Some(s) = Stamp::new(path, m) else { return Ok(false) };
+            budget.work(OUTLINE * segments)?;
             if stamps.cache.len() >= 4096 || stamps.pixels >= 1 << 20 {
                 stamps.cache.clear();
                 stamps.pixels = 0;

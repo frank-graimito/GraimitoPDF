@@ -42,6 +42,8 @@ fn idle_text(ops: &[Obj]) -> u64 {
 
 /// Trabajo de buscar un recurso por su nombre y de ejecutar un formulario, aparte de su contenido (`crate::MAX_WORK`).
 const LOOKUP: u64 = 64;
+/// Copiar el estado gráfico y devolverlo.
+const SAVE: u64 = 4;
 const CALL: u64 = 400;
 /// Lo que ocupa además un trazo de `n` tramos al dibujarlo: su contorno. A partir de unos miles ya no crece la cuenta:
 /// una sola orden no se puede repartir entre épocas, y los trazos finísimos ni siquiera tienen contorno.
@@ -338,6 +340,7 @@ impl<'a> Interp<'a> {
             b"W*" => self.clip = Some(FillRule::EvenOdd),
             // Estado.
             b"q" => {
+                self.budget.work(SAVE)?;
                 self.keep(size_of::<GState>() as u64)?;
                 self.stack.push(self.gs.clone());
             }

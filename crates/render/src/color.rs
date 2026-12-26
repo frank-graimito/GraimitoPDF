@@ -492,6 +492,7 @@ pub(crate) fn function(doc: &Doc, budget: &Budget, o: &Obj) -> Result<Function> 
     let f = f?;
     budget.take(f.bytes())?;
     budget.work(f.cost())?;
+    optional(f.weigh(budget))?;
     Ok(f)
 }
 

@@ -253,11 +253,6 @@ enum Kind {
 }
 
 impl Shading {
-    /// Instrucciones de función por muestra de la rampa.
-    pub fn cost(&self) -> u64 {
-        self.ramp.cost()
-    }
-
     /// Código retenido por los evaluadores de la rampa.
     pub fn compiled_bytes(&self) -> u64 {
         self.ramp.functions.iter().map(|(_, c)| c.bytes()).sum()
@@ -405,8 +400,8 @@ impl Paint for Shading {
                 && matches!(self.kind, Kind::Line { extend: [true, true], len2, .. } if len2.is_finite()))
     }
 
-    /// La geometría, 7 a 10 ns; cada instrucción de función, de 0,4 a 2.
+    /// La geometría, de 7 a 10 ns; lo demás son las funciones.
     fn cost(&self) -> u64 {
-        self.ramp.cost().saturating_add(6)
+        6 + self.ramp.cost() / 4
     }
 }

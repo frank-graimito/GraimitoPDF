@@ -228,9 +228,6 @@ impl Interp<'_> {
         };
         // Se quedan en `colors`: no se van con la cinta.
         self.kept += self.budget.used().0.saturating_sub(before);
-        let charge = |area: IRect, cost: u64| {
-            self.budget.work(cost.saturating_mul(area.width() as u64).saturating_mul(area.height() as u64).div_ceil(16))
-        };
         let background = Some(numbers(b"Background")?).filter(|b| pattern && b.len() == space.comps());
         // Con `sh` la caja ya va en el recorte.
         let bbox = match numbers(b"BBox")?[..] {
@@ -284,8 +281,9 @@ impl Interp<'_> {
                 };
                 let mesh = Mesh::new(&look, spec, &Matrix::IDENTITY, m)?;
                 let area = mesh.bounds().intersect(area);
-                charge(area, mesh.cost())?;
-                let size = (area.width() as u64).saturating_mul(area.height() as u64).saturating_mul(8);
+                let pixels = (area.width() as u64).saturating_mul(area.height() as u64);
+                self.budget.work(mesh.cost().saturating_mul(pixels).div_ceil(16))?;
+                let size = pixels.saturating_mul(8);
                 self.budget.take(len.saturating_add(size))?;
                 let paint = mesh.raster(area, self.budget);
                 self.budget.give(if paint.is_err() { len + size } else { len });
@@ -294,7 +292,6 @@ impl Interp<'_> {
             _ => return Err(BAD),
         };
         let shading = Shading::new(&look, &geometry, &Matrix::IDENTITY, m)?;
-        charge(area, shading.cost())?;
         self.budget.take(shading.compiled_bytes())?;
         Ok(Arc::new(shading))
     }

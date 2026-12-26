@@ -119,6 +119,8 @@ struct Code {
     ins: Vec<Ins>,
     /// Registros de cada fichero.
     regs: [usize; 3],
+    /// Lo que cuesta por punto: uno por instrucción (0,18 ns), y diez las funciones trascendentes.
+    weight: u64,
 }
 
 const NONE: u32 = u32::MAX;
@@ -601,7 +603,10 @@ fn allocate(mut e: Emit, pinned: usize, home: &HashMap<u32, u32, Fast>) -> Code 
         }
     }
     e.out.extend(copies);
-    Code { ins: weave(e.out), regs }
+    let ins = weave(e.out);
+    let slow = |i: &&Ins| matches!(i.op, K::F(Prim::Sin | Prim::Cos | Prim::Atan | Prim::Ln | Prim::Log | Prim::Exp));
+    let weight = ins.len() as u64 + 9 * ins.iter().filter(slow).count() as u64;
+    Code { ins, regs, weight }
 }
 
 /// Funde de cuatro en cuatro las rondas que van y vuelven entre los mismos dos registros: una sola pasada por memoria.
@@ -667,15 +672,14 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// Instrucciones vectoriales por punto. Se cuentan dos f64 por vector
-    /// de 128 bits y el bucle completo, aunque un carril termine antes
-    /// por periodicidad. El peso es fijo, independiente de la máquina.
+    /// Trabajo por punto, en parejas de instrucciones (un tercio de nanosegundo), con los bucles enteros. El peso es
+    /// fijo, independiente de la máquina.
     pub fn cost(&self) -> u64 {
         self.stages
             .iter()
             .map(|stage| match stage {
-                Stage::Line(c) => c.ins.len() as u64,
-                Stage::Loop(l) => l.pre.len() as u64 + l.count as u64 * l.code.ins.len() as u64,
+                Stage::Line(c) => c.weight,
+                Stage::Loop(l) => l.pre.len() as u64 + l.count as u64 * l.code.weight,
             })
             .sum::<u64>()
             .div_ceil(2)
@@ -907,13 +911,15 @@ impl Compiled {
         Some(())
     }
 
+    /// Devuelve lo que ha costado de verdad, en la unidad de `cost`: un bucle acaba en cuanto nada cambia.
     pub fn eval(
         &self,
         inputs: &[&[f64]],
         outs: &mut [&mut [f64]],
         domain: &[Interval],
         range: &[Interval],
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let mut spent = 0;
         let total = inputs[0].len();
         let lot = total.min(LOT).next_multiple_of(LANES);
         let mut cols = try_vec(self.columns * lot, 0.0f64)?;
@@ -928,18 +934,19 @@ impl Compiled {
                     Stage::Line(code) => {
                         let tile = lot.min(TILE);
                         files.fit(code.regs, tile)?;
+                        spent += code.weight * n as u64;
                         for i in (0..n).step_by(TILE) {
                             run(&code.ins, &mut files, tile, (n - i).min(TILE), &mut cols, lot, i);
                         }
                     }
-                    Stage::Loop(l) => l.run(&mut files, &mut cols, lot, n)?,
+                    Stage::Loop(l) => spent += l.run(&mut files, &mut cols, lot, n)?,
                 }
             }
             for ((o, c), &r) in outs.iter_mut().zip(cols.chunks_exact(lot).skip(self.first_out)).zip(range) {
                 o[at..at + n].iter_mut().zip(c).for_each(|(o, &v)| *o = clip(v, r));
             }
         }
-        Ok(())
+        Ok(spent / 2)
     }
 }
 
@@ -990,7 +997,7 @@ impl Loop {
     ///
     /// El trozo es una función pura del estado, así que si el estado se repite bit a bit el resto se deduce: los
     /// contadores ganan lo mismo en cada ciclo y solo hay que dar las vueltas que sobran.
-    fn run(&self, files: &mut Files, cols: &mut [f64], lot: usize, n: usize) -> Result<()> {
+    fn run(&self, files: &mut Files, cols: &mut [f64], lot: usize, n: usize) -> Result<u64> {
         const W: usize = ACTIVE;
         files.fit(self.code.regs, W)?;
         run(&self.pre, files, W, W, &mut [], 0, 0);
@@ -999,7 +1006,7 @@ impl Loop {
         let mut snap = try_vec(moving * W, 0.0f64)?;
         // Por carril: punto del lote, vueltas que quedan, y vueltas desde la instantánea y hasta la siguiente.
         let (mut id, mut left, mut age, mut until) = ([0usize; W], [0u32; W], [0u32; W], [0u32; W]);
-        let (mut active, mut next) = (0, 0);
+        let (mut active, mut next, mut turns) = (0, 0, 0u64);
         loop {
             while active < W && next < n {
                 self.load(files, cols, lot, next, active);
@@ -1008,8 +1015,9 @@ impl Loop {
                 next += 1;
             }
             if active == 0 {
-                return Ok(());
+                return Ok(turns * self.code.weight);
             }
+            turns += STEP as u64 * active as u64;
             for _ in 1..STEP {
                 run(&self.code.ins, files, W, active, &mut [], 0, 0);
             }

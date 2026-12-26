@@ -11,10 +11,13 @@ mod dag;
 mod modp;
 mod ps;
 
-use gr_base::{Error, Result};
-use std::sync::Arc;
+use gr_base::{Budget, Error, Result};
+use std::sync::{Arc, OnceLock};
 
 pub type Interval = [f64; 2];
+
+/// Lo que cuesta un punto de una función que no hace falta medir.
+const CHEAP: u64 = 64;
 
 /// Diccionario de función ya leído. `range` vacío significa que no está (solo es obligatorio en los tipos 0 y 4);
 /// `encode` y `decode` vacíos, que valen lo que dice la norma por omisión.
@@ -62,6 +65,8 @@ struct Inner {
     range: Vec<Interval>,
     outputs: usize,
     kind: Kind,
+    /// Lo que cuesta un punto por lotes, si se ha medido: ver [`Function::weigh`].
+    load: OnceLock<u64>,
 }
 
 /// Función lista para evaluar. Clonarla es barato.
@@ -148,7 +153,8 @@ impl Function {
         if domain.iter().chain(range).flatten().any(|v| v.is_nan()) {
             return Err(Error::Syntax("intervalo de una función"));
         }
-        Ok(Function(Arc::new(Inner { domain: domain.clone(), range: range.clone(), outputs, kind })))
+        let (domain, range) = (domain.clone(), range.clone());
+        Ok(Function(Arc::new(Inner { domain, range, outputs, kind, load: OnceLock::new() })))
     }
 
     /// Operaciones por punto. En una cosida contamos la búsqueda y la pieza
@@ -285,6 +291,34 @@ impl Function {
         };
         Compiled { f: self.clone(), prog }
     }
+
+    /// Mide en puntos repartidos por el dominio lo que cuesta evaluarla por lotes, y se lo cobra a `budget`. Contar las
+    /// instrucciones no basta: un bucle de mil vueltas suele acabar en diez. Los puntos son siempre los mismos, y por si
+    /// justo ellos salen baratos, nunca se da por menos de un dieciseisavo de lo que costaría sin acabar antes.
+    pub fn weigh(&self, budget: &Budget) -> Result<()> {
+        const POINTS: usize = 256;
+        const PART: usize = 32;
+        let c = self.compile();
+        let full = c.cost();
+        let Some(p) = c.prog.as_ref().filter(|_| full > CHEAP && self.0.load.get().is_none()) else { return Ok(()) };
+        budget.work(full)?;
+        let mut spent = 0;
+        for part in 0..POINTS / PART {
+            // Cada variable, con su propio salto irracional.
+            let at = |i: usize, j: usize| ((part + i * (POINTS / PART)) as f64 + 0.5) * (j as f64 + 2.0).sqrt() % 1.0;
+            let columns: Vec<Vec<f64>> = (self.0.domain.iter().enumerate())
+                .map(|(j, &d)| (0..PART).map(|i| remap(at(i, j), [0.0, 1.0], d)).collect())
+                .collect();
+            let mut outs = vec![[0.0; PART]; self.0.outputs];
+            let mut outs: Vec<&mut [f64]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+            let columns: Vec<&[f64]> = columns.iter().map(|c| &c[..]).collect();
+            let cost = p.eval(&columns, &mut outs, &self.0.domain, &self.0.range)?;
+            budget.work(cost / 4)?;
+            spent += cost;
+        }
+        _ = self.0.load.set((spent / POINTS as u64).max(full / 16));
+        Ok(())
+    }
 }
 
 /// Función preparada para lotes.
@@ -295,9 +329,10 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// Trabajo por muestra del camino que realmente se usará.
+    /// Trabajo por muestra del camino que realmente se usará, medido si se ha llamado a [`Function::weigh`].
     pub fn cost(&self) -> u64 {
-        self.prog.as_ref().map_or_else(|| self.f.cost(), code::Compiled::cost)
+        let full = || self.prog.as_ref().map_or_else(|| self.f.cost(), code::Compiled::cost);
+        self.f.0.load.get().copied().unwrap_or_else(full)
     }
 
     /// Memoria adicional del código por lotes, aparte de la función.
@@ -323,7 +358,7 @@ impl Compiled {
             return Err(Error::Syntax("columnas de una función"));
         }
         if let Some(p) = &self.prog {
-            return p.eval(inputs, outs, &f.domain, &f.range);
+            return p.eval(inputs, outs, &f.domain, &f.range).map(|_| ());
         }
         let (mut x, mut y) = ([0.0; MAX_ARGS], [0.0; MAX_ARGS]);
         for i in 0..n {

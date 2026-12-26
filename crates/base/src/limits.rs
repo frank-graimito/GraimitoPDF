@@ -29,6 +29,8 @@ const TEAM: u64 = 4;
 /// Memoria pasajera de un reparto (las capas de los grupos abiertos), y partes que se dibujan a la vez como mucho.
 const PASSING: u64 = 1 << 30;
 const PARTS: usize = 8;
+/// Trabajo que una parte se guarda antes de sumarlo a lo de todas.
+const STEP: u64 = 1 << 16;
 
 impl Budget {
     /// El error de [`Budget::work`].
@@ -51,12 +53,16 @@ impl Budget {
     }
 
     pub fn work(&self, units: u64) -> Result<()> {
-        self.work
+        let before = self
+            .work
             .fetch_update(Relaxed, Relaxed, |w| w.checked_add(units).filter(|&t| t <= self.work_max))
-            .map(|_| ())
             .map_err(|_| Self::SPENT)?;
+        // A la cuenta común se va a saltos: si todos los hilos la tocaran en cada orden, se estorbarían.
+        let step = (before + units) / STEP - before / STEP;
         match &self.team {
-            Some((all, max)) if all.fetch_add(units, Relaxed).saturating_add(units) > *max => Err(Self::SPENT),
+            Some((all, max)) if step > 0 && all.fetch_add(step * STEP, Relaxed) + step * STEP > *max => {
+                Err(Self::SPENT)
+            }
             _ => Ok(()),
         }
     }
@@ -76,9 +82,9 @@ impl Budget {
             let own = Budget { team: Some((all.clone(), left.saturating_mul(TEAM))), ..Budget::part(n, left) };
             (f(i, &own), own.used().1)
         });
-        let most = done.iter().map(|d| d.1).max().unwrap_or(0);
+        let (most, sum) = done.iter().fold((0, 0u64), |(m, s), d| (d.1.max(m), s.saturating_add(d.1)));
         let spent = done.iter().any(|d| matches!(&d.0, Err(e) if *e == Self::SPENT));
-        if spent || self.work(most.max(all.load(Relaxed) / TEAM)).is_err() {
+        if spent || self.work(most.max(sum / TEAM)).is_err() {
             // Lo que se llegó a contar depende de los hilos: si quien llama puede seguir sin esto, que no quede nada.
             self.work.store(self.work_max, Relaxed);
             return Err(Self::SPENT);

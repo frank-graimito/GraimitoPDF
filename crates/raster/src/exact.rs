@@ -379,7 +379,7 @@ pub struct Exact {
     head: Vec<u32>,
     next: Vec<(u32, u32)>,
     turns: Vec<i32>,
-    work: u64,
+    pub work: u64,
 }
 
 impl Exact {

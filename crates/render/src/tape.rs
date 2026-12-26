@@ -246,9 +246,27 @@ thread_local! {
 
 pub(crate) const NOWHERE: IRect = IRect::new(0, 0, 0, 0);
 
+/// Lo que ocupa la capa de un grupo, con su fondo si lo mira. Anidados, están todas a la vez.
+fn layer_bytes(group: &Group, part: IRect) -> u64 {
+    let planes = if group.isolated || group.blind { 1 } else { 2 };
+    planes * (size_of::<gr_base::Rgba>() * part.width() * part.height()) as u64
+}
+
+/// Capas que se guardan para otros grupos aunque ya estén cerradas.
+const DEEP: usize = 8;
+
+/// Los demás modos calculan la luz y la saturación de cada píxel.
+fn separable(mode: Mode) -> bool {
+    !matches!(mode, Mode::Hue | Mode::Saturation | Mode::Color | Mode::Luminosity)
+}
+
 /// Trabajo de pintar una orden en una banda y de cada operador de su trazado, aparte de los píxeles.
-const ORDER: u64 = 32;
-const EDGE: u64 = 4;
+const ORDER: u64 = 128;
+const EDGE: u64 = 16;
+/// Lo de un píxel de una capa: componerlo, abrir un grupo o cerrarlo.
+const PIXEL: u64 = 4;
+/// Lo de un tramo de cobertura, entre sacarlo y pintarlo: en una letra casi todo son bordes.
+const SPAN: u64 = 12;
 
 /// Órdenes por banda hasta las que se mira cuáles están solas (`Tape::lone`).
 const LONE: usize = 4096;
@@ -458,21 +476,26 @@ impl Canvas {
                 pre.masks.entry(Arc::as_ptr(sm) as usize).or_insert_with(|| sm.tape.prepare(&m, page));
             }
         }
-        let done = pool::map(self.bands.len(), |b| {
+        // Lo que quede abierto en cada banda hasta la época siguiente.
+        let kept = Budget::part(1, 0);
+        let done = budget.spread(self.bands.len(), |b, budget| {
             let Band { layers, open, held } = &mut *lock(&self.bands[b]);
             let area = layers[0].area();
+            budget.take(open.iter().zip(&layers[1..]).map(|(g, l)| layer_bytes(g, l.area())).sum())?;
             // Con un grupo abierto desde otra época no se puede volver a componer lo que ya hay en su capa.
             let fine = tape.fine && k == 1 && open.is_empty();
             if fine {
                 layers[0].track(true)?;
             }
-            let masks = tape.draw(&pre, area, &shrink(k), layers, 0, (open, held, None), budget)?;
+            let masks = tape.draw(&pre, area, &shrink(k), layers, 0, (open, held, None), budget);
+            layers.truncate(open.len() + 2);
+            let masks = masks.inspect_err(|_| layers.truncate(1))?;
             if fine {
                 samples::refine(tape, &pre, layers, &masks)?;
             }
-            Ok(())
+            kept.take(budget.used().0)
         });
-        done.into_iter().collect()
+        done.map(|_| ())
     }
 
     /// La cinta ha renumerado sus recortes (ver `Tape::restart`).
@@ -605,7 +628,7 @@ impl Tape {
         let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or(Error::Limit("tamaño de salida"))?;
         out.try_reserve_exact(len).map_err(|_| Error::Limit("memoria"))?;
         let parts: Vec<_> = out.spare_capacity_mut()[..len].chunks_mut((rows * w * 3).max(1)).map(Mutex::new).collect();
-        let bands = pool::map(parts.len(), |b| -> Result<()> {
+        budget.spread(parts.len(), |b, budget| {
             let (y0, y1) = (b * rows, ((b + 1) * rows).min(h));
             let area = IRect::new(0, (y0 * k) as i32, (w * k) as i32, (y1 * k) as i32);
             let mut layers = LAYERS.take();
@@ -633,8 +656,7 @@ impl Tape {
             layers.truncate(2);
             LAYERS.set(layers);
             Ok(())
-        });
-        bands.into_iter().collect::<Result<()>>()?;
+        })?;
         // SAFETY: el pool terminó sin errores y cada banda inicializó con
         // fill su trozo disjunto. Entre todas cubren 0..len.
         unsafe { out.set_len(len) };
@@ -916,7 +938,8 @@ impl Tape {
         (open, held, mut out): (&mut Vec<Group>, &mut Held, Option<&mut [u8]>),
         budget: &Budget,
     ) -> Result<HashMap<usize, gr_comp::Mask>> {
-        budget.work((area.width() * area.height()) as u64)?;
+        budget.work(PIXEL * (area.width() * area.height()) as u64)?;
+        gr_raster::spent(); // lo de otros no es de esta banda
         let lone = if out.is_some() { self.lone(pre, area) } else { Vec::new() };
         let mut cache: HashMap<u32, Arc<Coverage>> = HashMap::new();
         let mut masks: HashMap<usize, gr_comp::Mask> = HashMap::new();
@@ -949,9 +972,10 @@ impl Tape {
                         if layers.len() < top + 2 {
                             layers.push(Layer::default());
                         }
-                        let (parents, children) = layers.split_at_mut(top + 1);
                         let part = pre.groups[at].intersect(area);
-                        budget.work((part.width() * part.height()) as u64)?;
+                        budget.take(layer_bytes(group, part))?;
+                        let (parents, children) = layers.split_at_mut(top + 1);
+                        budget.work(PIXEL * (part.width() * part.height()) as u64)?;
                         let space = if group.cmyk { gr_comp::Space::Cmyk(CMYK) } else { gr_comp::Space::Rgb };
                         let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
                         let spec = gr_comp::Group { isolated, knockout, space, blind };
@@ -961,6 +985,10 @@ impl Tape {
                     Mark::End => {
                         if let Some(group) = open.pop() {
                             let b = &group.blend;
+                            if !separable(b.mode) {
+                                let part = layers[top].area();
+                                budget.work(4 * PIXEL * (part.width() * part.height()) as u64)?;
+                            }
                             let key = mask(b, &mut masks, layers, top + 1)?;
                             let blend = gr_comp::Blend {
                                 mode: b.mode,
@@ -970,6 +998,9 @@ impl Tape {
                             };
                             let (parents, children) = layers.split_at_mut(top);
                             parents[top - 1].end_group(&children[0], &blend)?;
+                            budget.give(layer_bytes(&group, children[0].area()));
+                            // Con miles de pisos, la suya y la de su máscara no se guardan para el siguiente.
+                            layers.truncate(top.max(DEEP));
                         }
                     }
                     Mark::Skip => {}
@@ -984,7 +1015,7 @@ impl Tape {
                     Some(c) if !part.is_empty() => Some(self.clip(c, &pre.clips, area, &mut cache, budget)?),
                     _ => None,
                 };
-                budget.work((s.ends.len() + d.size() / 16) as u64 / 8)?;
+                budget.work((s.ends.len() + d.size() / 16) as u64 / 2)?;
                 held.onion.flush(&mut layers[top])?;
                 held.dabs.apply(d, &s.inks, &mut layers[top], (order.clip, clip));
                 continue;
@@ -1020,10 +1051,13 @@ impl Tape {
             // Lo que tapa un color plano va por bloques; lo demás, píxel a píxel.
             let px = (part.width() * part.height()) as u64;
             let px = match order.paint.solid() {
-                Some(c) if b.mode == Mode::Normal && b.smask.is_none() && c[3] * b.alpha >= 1.0 => px / 16,
-                Some(_) => px,
-                None => px.saturating_mul(1 + order.paint.cost()),
+                Some(c) if b.mode == Mode::Normal && b.smask.is_none() => {
+                    px / if c[3] * b.alpha >= 1.0 { 4 } else { 1 }
+                }
+                Some(_) => PIXEL * px,
+                None => px.saturating_mul(PIXEL + order.paint.cost()),
             };
+            let px = if separable(b.mode) { px } else { 4 * px };
             budget.work(ORDER + EDGE * (path.len().max(order.path.len()) + dash) as u64 + px)?;
             if last
                 && let (How::Flat(f, dx, dy), Some(out), Some(color)) = (how, out.as_deref_mut(), order.paint.solid())
@@ -1069,6 +1103,7 @@ impl Tape {
                 }
                 continue;
             }
+            budget.work(gr_raster::spent() + SPAN * cov.spans.len() as u64)?;
             // Un color plano cuesta menos que mirar si se ve.
             let seen = match order.paint.solid() {
                 None if open.is_empty() => self.visible(pre, i, cov),
@@ -1200,7 +1235,7 @@ impl Tape {
                 Some(up) => bounds.intersect(up.area),
                 None => bounds.intersect(area),
             };
-            budget.work(ORDER + EDGE * path.len() as u64 + (part.width() * part.height()) as u64 / 16)?;
+            budget.work(ORDER + EDGE * path.len() as u64 + (part.width() * part.height()) as u64 / 4)?;
             // Con el antepasado ya vacío no hay nada que calcular.
             let own = if cov.as_ref().is_some_and(|c| c.is_empty()) {
                 Coverage::empty(part)
@@ -1214,6 +1249,7 @@ impl Tape {
                 None => own,
             }));
         }
+        budget.work(gr_raster::spent())?;
         let cov = cov.ok_or(Error::Limit("recorte"))?;
         if cache.len() >= MAX_CLIPS_CACHED {
             cache.clear();

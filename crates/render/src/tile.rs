@@ -36,7 +36,7 @@ const STRIPED: usize = 1 << 16;
 /// Memoria de todas las texturas de una página.
 const MAX_TEXTURES: u64 = 256 << 20;
 /// Trabajo para dibujar una textura (celdas solapadas incluidas).
-const MAX_TEXTURE_WORK: u64 = 1 << 32;
+pub(crate) const MAX_TEXTURE_WORK: u64 = 1 << 32;
 
 /// Lo que comparten las texturas de una página: el tope de memoria.
 pub(crate) struct Shared {

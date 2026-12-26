@@ -19,9 +19,14 @@ pub trait Paint: Send + Sync {
         self.solid().is_some_and(|c| c[3] >= 1.0)
     }
 
-    /// Lo que cuesta sacar un píxel con `row`, en unidades del trabajo de la página: unos 6 ns de procesador cada una.
+    /// Lo que cuesta sacar un píxel con `row`, en unidades del trabajo de la página: 1,5 ns de un hilo cada una.
     fn cost(&self) -> u64 {
-        4
+        8
+    }
+
+    /// Cambia el color si es plano, para no estrenar otra pintura. `false`: no lo es.
+    fn recolor(&mut self, _color: Rgba) -> bool {
+        false
     }
 }
 
@@ -35,5 +40,10 @@ impl Paint for Solid {
 
     fn solid(&self) -> Option<Rgba> {
         Some(self.0)
+    }
+
+    fn recolor(&mut self, color: Rgba) -> bool {
+        self.0 = color;
+        true
     }
 }

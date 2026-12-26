@@ -1,6 +1,7 @@
 // `fetch_update` pasó a llamarse `try_update`; el nombre viejo compila también en versiones anteriores.
 #![allow(deprecated)]
-use crate::{Error, Result};
+use crate::{Error, Result, pool};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Reserva comprobada: un tamaño sacado del fichero nunca debe tumbar el proceso.
@@ -19,14 +20,22 @@ pub struct Budget {
     work: AtomicU64,
     mem_max: u64,
     work_max: u64,
+    /// Lo de todas las partes de un reparto, y su tope: ver [`Budget::spread`].
+    team: Option<(Arc<AtomicU64>, u64)>,
 }
+
+/// Hilos con los que se cuenta en un reparto: los núcleos rápidos.
+const TEAM: u64 = 4;
+/// Memoria pasajera de un reparto (las capas de los grupos abiertos), y partes que se dibujan a la vez como mucho.
+const PASSING: u64 = 1 << 30;
+const PARTS: usize = 8;
 
 impl Budget {
     /// El error de [`Budget::work`].
     pub const SPENT: Error = Error::Limit("trabajo de la página");
 
     pub fn new(mem_max: u64, work_max: u64) -> Self {
-        Budget { mem: AtomicU64::new(0), work: AtomicU64::new(0), mem_max, work_max }
+        Budget { mem: AtomicU64::new(0), work: AtomicU64::new(0), mem_max, work_max, team: None }
     }
 
     /// Anota `bytes` retenidos; si no caben, no los anota y devuelve error.
@@ -45,13 +54,36 @@ impl Budget {
         self.work
             .fetch_update(Relaxed, Relaxed, |w| w.checked_add(units).filter(|&t| t <= self.work_max))
             .map(|_| ())
-            .map_err(|_| Self::SPENT)
+            .map_err(|_| Self::SPENT)?;
+        match &self.team {
+            Some((all, max)) if all.fetch_add(units, Relaxed).saturating_add(units) > *max => Err(Self::SPENT),
+            _ => Ok(()),
+        }
     }
 
-    /// Da por gastado todo el trabajo. Tras un reparto que lo agota, lo que sobre depende de los hilos: si quien llama
-    /// puede seguir sin él, que no quede nada.
-    pub fn close(&self) {
-        self.work.store(self.work_max, Relaxed);
+    /// Para una de las `n` partes de un reparto: hasta `work`, y con la memoria pasajera que le toca.
+    pub fn part(n: usize, work: u64) -> Self {
+        Budget::new(PASSING / n.clamp(1, PARTS) as u64, work)
+    }
+
+    /// Como [`pool::map`], con un presupuesto para cada parte, en unidades de un solo hilo. Cobra lo que tardaría un
+    /// equipo: la parte más cargada o, si están equilibradas, su reparto entre [`TEAM`]. Un PDF puede amontonarlo todo en
+    /// una parte, y entonces los demás hilos no ayudan.
+    pub fn spread<T: Send>(&self, n: usize, f: impl Fn(usize, &Budget) -> Result<T> + Sync) -> Result<Vec<T>> {
+        let left = self.work_max.saturating_sub(self.used().1);
+        let all = Arc::new(AtomicU64::new(0));
+        let done = pool::map(n, |i| {
+            let own = Budget { team: Some((all.clone(), left.saturating_mul(TEAM))), ..Budget::part(n, left) };
+            (f(i, &own), own.used().1)
+        });
+        let most = done.iter().map(|d| d.1).max().unwrap_or(0);
+        let spent = done.iter().any(|d| matches!(&d.0, Err(e) if *e == Self::SPENT));
+        if spent || self.work(most.max(all.load(Relaxed) / TEAM)).is_err() {
+            // Lo que se llegó a contar depende de los hilos: si quien llama puede seguir sin esto, que no quede nada.
+            self.work.store(self.work_max, Relaxed);
+            return Err(Self::SPENT);
+        }
+        done.into_iter().map(|d| d.0).collect()
     }
 
     pub fn used(&self) -> (u64, u64) {
@@ -62,6 +94,20 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Se paga la parte más cargada, o la cuarta parte de todas; agotarlo no deja nada, se reparta como se reparta.
+    #[test]
+    fn spread_charges_the_busiest_part() {
+        let run = |max: u64, parts: &[u64]| {
+            let b = Budget::new(0, max);
+            let ok = b.spread(parts.len(), |i, own| (0..parts[i]).try_for_each(|_| own.work(1))).is_ok();
+            (ok, b.used().1)
+        };
+        assert_eq!(run(100, &[90, 1, 1]), (true, 90));
+        assert_eq!(run(100, &[20; 16]), (true, 80));
+        assert_eq!(run(100, &[101, 1, 1]), (false, 100));
+        assert_eq!(run(100, &[30; 16]), (false, 100));
+    }
 
     #[test]
     fn budget_rejects_without_charging() {

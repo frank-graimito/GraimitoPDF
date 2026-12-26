@@ -4,8 +4,8 @@
 //! Se hacen mientras se interpreta, no mientras se dibuja: así cada una se reparte entre los hilos por
 //! bandas, y lo que una necesita de otra ya está hecho cuando le toca.
 use crate::tape::{Prepared, Tape, band_rows};
-use crate::tile::{Shared, texture_work};
-use gr_base::{Budget, Error, IRect, Matrix, Paint, Point, Result, Rgba, pool, try_vec};
+use crate::tile::{MAX_TEXTURE_WORK, Shared, texture_work};
+use gr_base::{Budget, Error, IRect, Matrix, Paint, Point, Result, Rgba, try_vec};
 use gr_comp::Layer;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,7 +65,7 @@ impl Texture {
         let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64) } else { h };
         let mut top = gr_paint::blank::<[u16; 4]>(w * h)?;
         let parts: Vec<_> = top.chunks_mut(rows * w).map(Mutex::new).collect();
-        let bands = pool::map(parts.len(), |b| -> Result<([f64; 4], bool)> {
+        let bands = work.spread(parts.len(), |b, work| {
             let area = IRect::new(0, (b * rows) as i32, w as i32, ((b + 1) * rows).min(h) as i32);
             let mut layers = vec![Layer::new(area)?];
             for (i, m) in shifts.iter().enumerate() {
@@ -90,13 +90,10 @@ impl Texture {
             store(&layers[0], covers.first(), &mut out)
         });
         drop(parts);
+        let bands = bands?;
         let (mut sum, mut opaque) = ([0f64; 4], true);
         for band in bands {
-            let (s, o) = band.inspect_err(|e| {
-                if *e == Budget::SPENT {
-                    work.close();
-                }
-            })?;
+            let (s, o) = band;
             sum = std::array::from_fn(|c| sum[c] + s[c]);
             opaque &= o;
         }
@@ -393,7 +390,7 @@ impl Paint for Placed {
     }
 
     fn cost(&self) -> u64 {
-        1 + (self.taps.0 * self.taps.1) as u64 / 2
+        4 + 5 * (self.taps.0 * self.taps.1) as u64 / 2
     }
 }
 
@@ -449,11 +446,14 @@ impl Strips {
     fn draw(&self, area: IRect, strip: &mut Strip) -> Result<()> {
         let Strip { columns, layers, covers, .. } = strip;
         let px = &mut columns[area.x0 as usize / COLUMN];
+        // Todos los hilos pueden estar con una.
+        let work = Budget::part(usize::MAX, MAX_TEXTURE_WORK);
         for (tape, pre, to) in [(&self.tape, &self.ready[0], &mut *layers), (&self.whole, &self.ready[1], covers)] {
             to.resize_with(to.len().max(1), Layer::default);
             to[0].reset(area)?;
-            tape.draw_whole(pre, area, &Matrix::IDENTITY, to, 0, &self.work)?;
+            tape.draw_whole(pre, area, &Matrix::IDENTITY, to, 0, &work)?;
         }
+        self.work.work(work.used().1)?;
         px.try_reserve(area.width() * area.height()).map_err(|_| Error::Limit("memoria"))?;
         px.resize(area.width() * area.height(), [0; 4]);
         store(&layers[0], covers.first(), px).map(|_| ())

@@ -11,6 +11,9 @@ use std::sync::{Mutex, PoisonError};
 pub const BAND: usize = 32;
 /// Trabajo por píxel a partir del cual una banda deja el camino exacto.
 const BUDGET: u64 = 384;
+/// Unidades de [`spent`] de cada operación de `Exact::work` y de cada arista densa, y de cada píxel de una banda densa.
+const EXACT: u64 = 4;
+const DENSE: u64 = 256;
 /// Media de aristas por píxel con la que ni se intenta.
 const CROWD: f64 = 12.0;
 /// Trabajo de una banda desde el que se mide con menos sublíneas: con cientos de aristas por píxel, cada una pesa muy
@@ -193,6 +196,17 @@ thread_local! {
     static SPARE: Cell<Option<Coverage>> = const { Cell::new(None) };
     static EDGES: Cell<(Vec<Edge>, Ends)> = const { Cell::new((Vec::new(), Vec::new())) };
     static SCRATCH: Cell<Option<Box<Scratch>>> = const { Cell::new(None) };
+    static SPENT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Lo que han costado los rellenos de este hilo desde la última vez que se preguntó, en unidades de 1,5 ns de
+/// procesador, sin contar los contornos sencillos. Es trabajo contado: no depende de los hilos ni de lo que se recuerde.
+pub fn spent() -> u64 {
+    SPENT.take()
+}
+
+fn spend(n: u64) {
+    SPENT.set(SPENT.get().saturating_add(n));
 }
 
 /// Contornos repetidos en formularios, cabeceras y texto. El índice sólo
@@ -202,6 +216,7 @@ struct Entry {
     path: Path,
     rule: FillRule,
     cov: Coverage,
+    spent: u64,
 }
 
 static CACHE: [Mutex<Option<Entry>>; 512] = [const { Mutex::new(None) }; 512];
@@ -249,14 +264,16 @@ pub fn fill(path: &Path, rule: FillRule, area: IRect) -> Result<Coverage> {
         && e.rule == rule
         && e.path == *path
     {
+        spend(e.spent);
         return Ok(e.cov.clone());
     }
+    let before = SPENT.get();
     let r = outline(std::iter::once(path), rule, area);
     if let (Some(slot), Ok(cov)) = (slot, &r)
         && path.len() * 49 + cov.rows.len() * 4 + cov.values.len() * 4 + cov.spans.len() * 12 <= 16 << 10
         && let Ok(mut entry) = slot.try_lock()
     {
-        *entry = Some(Entry { path: path.clone(), rule, cov: cov.clone() });
+        *entry = Some(Entry { path: path.clone(), rule, cov: cov.clone(), spent: SPENT.get() - before });
     }
     r
 }
@@ -475,7 +492,7 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
         .collect();
     let edges = &edges[..];
 
-    let band = |i: usize, s: &mut Scratch| -> Result<()> {
+    let band = |i: usize, s: &mut Scratch| -> Result<u64> {
         let b = b0 + i;
         let (y0, y1) = (b * BAND, ((b + 1) * BAND).min(h));
         let (top, bot) = (y0 as f64, y1 as f64);
@@ -489,6 +506,7 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
             })
             .sum();
         let Scratch { edges: own, exact, dense, coarse, flat, rows, .. } = s;
+        let mut work = 0;
         if load < CROWD * (w * (y1 - y0)) as f64 {
             own.clear();
             for e in live {
@@ -497,10 +515,13 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
                 }
                 own.push(*e);
             }
-            if exact.band(own, (y0, y1), w, rule, BUDGET, rows)? {
-                return Ok(());
+            let ok = exact.band(own, (y0, y1), w, rule, BUDGET, rows)?;
+            work = EXACT * exact.work;
+            if ok {
+                return Ok(work);
             }
         }
+        work += DENSE * (w * (y1 - y0)) as u64 + EXACT * load as u64;
         if load < HUGE {
             dense.band(edges, near, (y0, y1), w, rule, flat)?;
         } else {
@@ -512,12 +533,12 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
             }
             rows.end()?;
         }
-        Ok(())
+        Ok(work)
     };
     if serial {
         let mut s = SCRATCH.take().unwrap_or_default();
         s.rows.truncate(0, 0, 0);
-        let r = (0..groups.len()).try_for_each(|i| band(i, &mut s));
+        let r = (0..groups.len()).try_for_each(|i| band(i, &mut s).map(spend));
         r?; // tras un error no se reutiliza la memoria a medias
         lay(&mut c, b0 * BAND, &s.rows, area.x0);
         SCRATCH.set(Some(s));
@@ -526,7 +547,7 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
     let parts = pool::map(groups.len(), |i| {
         let mut s = SCRATCH.take().unwrap_or_default();
         s.rows = Rows::default();
-        let r = band(i, &mut s).map(|()| std::mem::take(&mut s.rows));
+        let r = band(i, &mut s).map(|work| (std::mem::take(&mut s.rows), work));
         // Tras una banda enorme, esa memoria no se queda en el hilo.
         if r.is_ok() && s.edges.capacity() <= 1 << 16 && !s.dense.bulky() && !s.coarse.bulky() {
             SCRATCH.set(Some(s));
@@ -534,7 +555,8 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
         r
     });
     for (i, p) in parts.into_iter().enumerate() {
-        let p = p?;
+        let (p, work) = p?;
+        spend(work);
         if c.spans.len() + p.spans.len() >= u32::MAX as usize || c.values.len() + p.values.len() >= u32::MAX as usize {
             return Err(Error::Limit("cobertura"));
         }
@@ -710,5 +732,29 @@ mod tests {
             println!("{rule:?}: medio {:.5}, sesgo {:.6}, máximo {max:.4}", sum / n, bias / n);
             assert!(sum / n < 0.003 && (bias / n).abs() < 0.0005 && max < 0.02);
         }
+    }
+
+    /// Lo que cuesta un relleno se cuenta igual si sale de la caché que si se hace, y crece con las aristas.
+    #[test]
+    fn spent_counts_the_same_from_the_cache() {
+        let star = |n: usize| {
+            let mut p = Path::new();
+            p.move_to(gr_base::Point { x: 1.5, y: 1.5 });
+            (1..n).for_each(|i| {
+                p.line_to(gr_base::Point { x: (i * 37 % 61) as f64 + 0.5, y: (i * 23 % 59) as f64 + 0.25 })
+            });
+            p.close();
+            p
+        };
+        let cost = |p: &Path| {
+            spent();
+            fill(p, FillRule::EvenOdd, IRect::new(0, 0, 64, 64)).unwrap();
+            spent()
+        };
+        let small = star(40);
+        let first = cost(&small);
+        assert!(first > 0);
+        assert_eq!(cost(&small), first);
+        assert!(cost(&star(400)) > 2 * first);
     }
 }

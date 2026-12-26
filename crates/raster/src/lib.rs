@@ -19,7 +19,7 @@ mod stroke;
 mod tiny;
 
 pub use edges::{point, steps};
-pub use fill::{Split, as_rect, fill, recycle};
+pub use fill::{Split, as_rect, fill, recycle, spent};
 pub use flat::{Flat, Step};
 pub use hair::Ink;
 pub use masks::{Masks, groups, masks};

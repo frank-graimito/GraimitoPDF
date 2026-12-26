@@ -367,3 +367,13 @@ del asignador). En el cobro de las épocas había tres causas de fallo, todas an
 
 **Se queda**: el trabajo contado sí depende un poco del reparto (un lote cobra por figura; en serie, por operador). Solo importaría en un contenido que
 acabe justo en el tope de 4.000 millones.
+
+## Fidelidad: no queda nada barato (26-12-2026)
+Codex separó el error del motor del de la referencia en las sesiones que más `dif` dan, con geometría propia a 32 × 32 muestras. El motor no se toca.
+
+- **Oráculo depende de la fórmula que sortee la semilla**, no del lector. Regeneradas las tres semillas públicas, la perpendicular nos da 0,386
+  (goPDF publicó 0,401) y las celtas 0,979 y 1,331. La ventaja de goPDF ahí era el sorteo.
+- **Promediar 2 × 2 donde el sombreado salta** acerca al área exacta y aleja de la respuesta, que mira el centro: 0,612, 1,501 y 1,960. Descartado.
+- **Babel e Infinito**: motor y referencia quedan a la misma distancia de la geometría fina (0,789 y 0,847 en la portada de Babel). Resolver por
+  muestras los bordes del zoom daría 0,004 puntos como mucho.
+- **Ovillo**: unos 0,009 puntos con más sublíneas, a cambio del tiempo y la memoria de la tabla de arriba.

@@ -4,6 +4,7 @@ GraimitoPDF es código propio. Aquí se apunta toda idea, tabla o dato tomado de
 
 - **PDF Arena** (MIT): el protocolo del adaptador y el banco de pruebas. La resolución de las texturas de formularios repetidos
   (4 muestras por píxel, potencia de dos) coincide con la de su cálculo de respuestas.
+  Las notas de Oráculo de otros lectores que cita `DECISIONS.md` salen de sus resultados públicos (`medir/resultados.jsonl` y `docs/datos.js`, 3377830).
 - **H1st0ry PDF** (MIT o Apache-2.0): leído como referencia de arquitectura; sin código copiado. Ideas: composición por
   bandas y repetición a 4 × 4 cuando coinciden muchos bordes. De su inflado en paralelo se leyeron las cabeceras (qué reparte y cómo) para comparar.
 - **RFC 1950, 1951 y 7932** (IETF): formatos zlib, DEFLATE y Brotli, con el diccionario y las tablas normativas de Brotli.

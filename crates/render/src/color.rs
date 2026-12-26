@@ -70,7 +70,17 @@ impl Space {
     /// Color en RGB. `None` si los operandos no cuadran o el espacio no deja marca.
     pub fn rgb(&self, c: &[f64]) -> Option<[f32; 3]> {
         match self {
-            Space::Color(cs) | Space::Pattern(Some(cs)) => Some(cs.to_rgb(last(c, cs.comps())?)),
+            Space::Color(cs) | Space::Pattern(Some(cs)) => {
+                let c = last(c, cs.comps())?;
+                if c.len() > 4 {
+                    return Some(cs.to_rgb(c));
+                }
+                // Lo corriente, sin pedir memoria: son los mismos bits.
+                let (one, mut out) = (c.as_chunks::<1>().0, [[0.0; 3]]);
+                let cols: [&[f64]; 4] = std::array::from_fn(|i| one.get(i).map_or(&[][..], |v| v));
+                cs.convert(&cols[..c.len()], &mut out);
+                Some(out[0])
+            }
             _ => Some(ColorSpace::device(c.len()).ok()?.to_rgb(last(c, c.len())?)),
         }
     }
@@ -92,8 +102,11 @@ impl Ink {
         if matches!(&self.space, Space::Color(cs) if !cs.marks()) {
             return;
         }
-        if let Some(rgb) = self.space.rgb(c) {
-            self.paint = solid(rgb);
+        if let Some(rgb @ [r, g, b]) = self.space.rgb(c) {
+            // Si nadie más la usa, vale la misma.
+            if !Arc::get_mut(&mut self.paint).is_some_and(|p| p.recolor([r, g, b, 1.0])) {
+                self.paint = solid(rgb);
+            }
         }
     }
 }
@@ -138,7 +151,9 @@ impl Interp<'_> {
         let scopes = &self.colors.scopes;
         if let Some(i) = scopes.iter().rposition(|s| same(&s.key, key)) {
             let end = scopes.len() - 1;
-            self.colors.scopes.swap(i, end);
+            if i != end {
+                self.colors.scopes.swap(i, end);
+            }
         } else {
             let inherited = key.is_null() && res.get(b"ColorSpace").is_none();
             let category = self.resource_category(res, b"ColorSpace");
@@ -270,25 +285,32 @@ impl Interp<'_> {
 
     /// `g rg k`, `cs` y `sc scn`, y sus versiones de trazo.
     pub(crate) fn color_op(&mut self, op: &[u8], ops: &[Obj], res: &Dict) -> Result<()> {
-        let numbers = |ops: &[Obj]| ops.iter().filter_map(Obj::as_f64).collect::<Vec<_>>();
-        let (space, color) = match op {
+        let (one, three, four): ([f64; 1], [f64; 3], [f64; 4]);
+        let many: Vec<f64>;
+        let (space, color): (_, Option<&[f64]>) = match op {
             b"cs" | b"CS" => match ops.last() {
                 Some(o @ Obj::Name(_)) => (Some(self.lookup_space(o, res, false)?), None),
                 _ => return Ok(()),
             },
-            b"g" | b"G" => match nums::<1>(ops) {
-                Some(c) => (Some(self.device_space(1, res)?), Some(c.to_vec())),
-                None => return Ok(()),
-            },
-            b"rg" | b"RG" => match nums::<3>(ops) {
-                Some(c) => (Some(self.device_space(3, res)?), Some(c.to_vec())),
-                None => return Ok(()),
-            },
-            b"k" | b"K" => match nums::<4>(ops) {
-                Some(c) => (Some(self.device_space(4, res)?), Some(c.to_vec())),
-                None => return Ok(()),
-            },
-            _ => (None, Some(numbers(ops))),
+            b"g" | b"G" => {
+                let Some(c) = nums(ops) else { return Ok(()) };
+                one = c;
+                (Some(self.device_space(1, res)?), Some(&one))
+            }
+            b"rg" | b"RG" => {
+                let Some(c) = nums(ops) else { return Ok(()) };
+                three = c;
+                (Some(self.device_space(3, res)?), Some(&three))
+            }
+            b"k" | b"K" => {
+                let Some(c) = nums(ops) else { return Ok(()) };
+                four = c;
+                (Some(self.device_space(4, res)?), Some(&four))
+            }
+            _ => {
+                many = ops.iter().filter_map(Obj::as_f64).collect();
+                (None, Some(&many))
+            }
         };
         let ink = if op[0].is_ascii_lowercase() { &mut self.gs.fill } else { &mut self.gs.stroke };
         if let Space::Color(cs) | Space::Pattern(Some(cs)) = space.as_ref().unwrap_or(&ink.space) {
@@ -298,10 +320,10 @@ impl Interp<'_> {
             // Con color detrás, el inicial no llega a verse: no se calcula.
             (Some(space), Some(c)) => {
                 ink.space = space;
-                ink.set(&c);
+                ink.set(c);
             }
             (Some(space), None) => ink.set_space(space),
-            (None, Some(c)) => ink.set(&c),
+            (None, Some(c)) => ink.set(c),
             (None, None) => {}
         }
         Ok(())

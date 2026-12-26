@@ -19,6 +19,7 @@ use data::Data;
 use gr_base::{Error, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use xref::{Entry, Finder, Scan, Section};
 
@@ -26,16 +27,32 @@ use xref::{Entry, Finder, Scan, Section};
 const MAX_SECTIONS: usize = 1024;
 /// Referencias encadenadas (`1 0 obj 2 0 R`) y cargas anidadas.
 const MAX_CHAIN: usize = 64;
-/// Objetos en caché; al llenarse se vacía entera.
-const MAX_CACHED: usize = 1 << 16;
+/// Objetos en caché y lo que ocupan, en valores (`Lexer::weight`); al llenarse se vacía entera.
+const MAX_CACHED: (usize, usize) = (1 << 16, 1 << 24);
 /// Lo que se materializa de una vez (object streams, flujos /XRef).
 const MAX_OBJSTM: usize = 256 << 20;
+/// Parejas de la cabecera de un object stream. Con más, no caben en `MAX_OBJSTM` ni objetos de 60 bytes.
+const MAX_INDEX: usize = 1 << 22;
+/// Trabajo de leer la cadena de xref (ver `Doc::spent`), que se queda en memoria. Con más, se reconstruye.
+const MAX_XREF: u64 = 512 << 20;
+/// Trabajo de cargar objetos para una página.
+const MAX_LOADS: u64 = 4 << 30;
+/// Lo que cuesta en ese trabajo un valor leído: interpretarlo y, sobre todo, la memoria que retiene.
+const VALUE: u64 = 64;
+/// Parte de lo que cuesta un objeto que se paga si solo se mira y se suelta (`peek`): lo que se tarda.
+const GLANCE: u64 = 4;
+/// Y además, por valor, si el documento va cifrado: cada cadena lleva su propia clave.
+const CIPHER: u64 = 512;
+/// Objetos que se apuntan al mirar qué hay en los object streams de un fichero sin xref.
+const MAX_INNER: usize = 1 << 24;
 
 thread_local! {
     /// Objetos a medio cargar en este hilo: quien se pide a sí mismo recibe `null`.
     static LOADING: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// Se está indexando el contenido de los object streams tras una reparación.
     static INDEXING: Cell<bool> = const { Cell::new(false) };
+    /// Este hilo tiene `Doc::inflating`: para inflar uno puede hacer falta mirar en otro.
+    static INFLATING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -46,7 +63,58 @@ struct ObjStm {
     data: Vec<u8>,
     first: usize,
     /// Número de objeto y desplazamiento desde `first`.
-    index: Vec<(u32, usize)>,
+    index: Vec<(u32, u32)>,
+    /// Puestos de `index` por número de objeto: para cuando la xref no acierta con el puesto.
+    order: OnceLock<Vec<u32>>,
+}
+
+impl ObjStm {
+    fn size(&self) -> usize {
+        self.data.len() + 12 * self.index.len()
+    }
+
+    /// Dónde empieza el objeto `num`, que debería estar en el puesto `i`. Si se repite, vale el primero.
+    fn find(&self, i: usize, num: u32) -> Option<usize> {
+        let hit = self.index.get(i).filter(|e| e.0 == num).or_else(|| {
+            let order = self.order.get_or_init(|| {
+                let mut order: Vec<u32> = (0..self.index.len() as u32).collect();
+                order.sort_unstable_by_key(|&k| (self.index[k as usize].0, k));
+                order
+            });
+            let at = order.partition_point(|&k| self.index[k as usize].0 < num);
+            order.get(at).map(|&k| &self.index[k as usize]).filter(|e| e.0 == num)
+        });
+        hit.map(|e| self.first.saturating_add(e.1 as usize))
+    }
+}
+
+/// Un objeto ya leído. Cada página paga por él la primera vez que lo pide, lo haya leído ella u otra: si no, lo que se
+/// puede dibujar dependería del orden en que se piden las páginas.
+struct Cached {
+    obj: Obj,
+    /// En valores (`Lexer::weight`).
+    weight: usize,
+    /// Lo que costó leerlo, sin contar su object stream, que es `stm` (0 si va suelto).
+    work: u64,
+    stm: u32,
+    /// La última página que lo ha pagado.
+    page: u32,
+}
+
+#[derive(Default)]
+struct ObjStms {
+    open: HashMap<u32, Arc<ObjStm>>,
+    size: usize,
+    /// De cada uno que se ha inflado, lo que costó y la última página que lo ha pagado.
+    bills: HashMap<u32, (u64, u32)>,
+}
+
+struct Turn<'a>(#[allow(dead_code)] MutexGuard<'a, ()>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        INFLATING.set(false);
+    }
 }
 
 pub struct Doc {
@@ -60,8 +128,19 @@ pub struct Doc {
     crypt: Option<gr_crypt::Decryptor>,
     pages: Ref,
     count: usize,
-    cache: Mutex<HashMap<u32, Obj>>,
-    objstms: Mutex<(HashMap<u32, Arc<ObjStm>>, usize)>,
+    /// Objetos ya leídos y cuánto pesan entre todos.
+    cache: Mutex<(HashMap<u32, Cached>, usize)>,
+    objstms: Mutex<ObjStms>,
+    /// Lo tiene quien infla un object stream: de uno en uno no se infla dos veces el mismo ni se juntan ocho enormes.
+    /// Se coge antes que `inner`, nunca al revés.
+    inflating: Mutex<()>,
+    /// Trabajo de cargar objetos desde la última `page`: bytes leídos e inflados y valores. Lo que no cabe en las
+    /// cachés se vuelve a leer cada vez que se pide, y nadie más lo cobra.
+    spent: AtomicU64,
+    /// Lo mismo, de llenar `inner`: es de todo el documento y no puede depender de la página que lo necesitó.
+    indexed: AtomicU64,
+    /// Cuántas veces se ha llamado a `page`, más uno.
+    turn: AtomicU32,
     endstream: Finder,
     endobj: Finder,
 }
@@ -87,6 +166,10 @@ impl Doc {
             count: 0,
             cache: Mutex::default(),
             objstms: Mutex::default(),
+            inflating: Mutex::default(),
+            spent: AtomicU64::new(0),
+            indexed: AtomicU64::new(0),
+            turn: AtomicU32::new(1),
             endstream: Finder::new(b"endstream"),
             endobj: Finder::new(b"endobj"),
         };
@@ -109,7 +192,7 @@ impl Doc {
         let trailer = self.scan().trailer.clone();
         self.trailer = trailer.ok_or(Error::Syntax("no es un PDF: ni xref ni catálogo"))?;
         self.sections.clear();
-        lock(&self.cache).clear();
+        *lock(&self.cache) = Default::default();
         Ok(())
     }
 
@@ -126,14 +209,17 @@ impl Doc {
         let at = tail.windows(9).rposition(|w| w == b"startxref").ok_or(BAD)?;
         let Token::Value(Obj::Int(pos)) = Lexer::new(tail, at + 9).token() else { return Err(BAD) };
         let mut next = Some(pos);
-        let mut seen = Vec::new();
+        let (mut seen, mut work) = (Vec::new(), 0);
         while let Some(pos) = next {
-            let pos = usize::try_from(pos).ok().filter(|&p| p < file.len() && !seen.contains(&p)).ok_or(BAD)?;
-            if seen.len() >= MAX_SECTIONS {
+            // Los blancos de delante no hacen de una sección otra distinta.
+            let mut lx = Lexer::new(file, usize::try_from(pos).map_err(|_| BAD)?);
+            lx.skip_space();
+            let pos = Some(lx.pos).filter(|&p| p < file.len() && !seen.contains(&p)).ok_or(BAD)?;
+            if seen.len() >= MAX_SECTIONS || work > MAX_XREF {
                 return Err(Error::Limit("secciones de xref"));
             }
             seen.push(pos);
-            let (section, dict) = self.read_section(pos)?;
+            let (section, dict) = self.read_section(pos, &mut work)?;
             if self.sections.is_empty() {
                 self.trailer = dict.clone();
             }
@@ -143,27 +229,34 @@ impl Doc {
         Ok(())
     }
 
-    fn read_section(&self, pos: usize) -> Result<(Section, Arc<Dict>)> {
+    fn read_section(&self, pos: usize, work: &mut u64) -> Result<(Section, Arc<Dict>)> {
         let file: &[u8] = &self.data;
-        let mut lx = Lexer::new(file, pos);
-        lx.skip_space();
-        if file[lx.pos..].starts_with(b"xref") {
+        if file[pos..].starts_with(b"xref") {
             let (subs, dict) = xref::table(file, pos)?;
             // Híbrido: los objetos comprimidos están en un flujo aparte, que se consulta tras la tabla.
             let stream = match dict.int(b"XRefStm").map(usize::try_from) {
-                Some(Ok(p)) => Some(Box::new(self.read_xref_stream(p)?.0)),
+                Some(Ok(p)) => Some(Box::new(self.read_xref_stream(p, work)?.0)),
                 _ => None,
             };
             return Ok((Section::Table { subs, stream }, dict));
         }
-        self.read_xref_stream(pos)
+        self.read_xref_stream(pos, work)
     }
 
-    fn read_xref_stream(&self, pos: usize) -> Result<(Section, Arc<Dict>)> {
-        let (_, obj) = self.parse_at(pos)?;
+    fn read_xref_stream(&self, pos: usize, work: &mut u64) -> Result<(Section, Arc<Dict>)> {
+        let (_, obj, _) = self.parse_at(pos, work)?;
         let s = obj.as_stream().ok_or(Error::Syntax("xref"))?;
-        let data = self.stream(s, MAX_OBJSTM)?.data.into_owned();
+        let data = self.inflate(s, MAX_OBJSTM, work)?;
         Ok((xref::stream(&s.dict, data)?, s.dict.clone()))
+    }
+
+    /// Los datos de `s`, sumando a `work` lo que ha costado sacarlos.
+    fn inflate(&self, s: &Stream, max_out: usize, work: &mut u64) -> Result<Vec<u8>> {
+        *work += s.len as u64;
+        let r = self.stream(s, max_out);
+        // Si falla no dice cuánto llevaba hecho: se supone que todo.
+        *work += r.as_ref().map_or(max_out as u64, |d| d.inflated);
+        Ok(r?.data.into_owned())
     }
 
     fn read_catalog(&mut self) -> Result<()> {
@@ -173,7 +266,7 @@ impl Doc {
             let id = self.at(&self.trailer, b"ID")?;
             let id0 = id.as_array().and_then(|a| a.first()).and_then(Obj::as_str).unwrap_or(&[]);
             self.crypt = Some(self.decryptor(&e, id0)?);
-            lock(&self.cache).clear(); // lo cargado hasta aquí llevaba las cadenas cifradas
+            *lock(&self.cache) = Default::default(); // lo cargado hasta aquí llevaba las cadenas cifradas
         }
         let root = self.at(&self.trailer, b"Root")?;
         let root = root.as_dict().ok_or(Error::Syntax("sin catálogo"))?;
@@ -204,10 +297,17 @@ impl Doc {
         if scan.objstms.is_empty() || INDEXING.get() {
             return None;
         }
+        if let Some(inner) = self.inner.get() {
+            return inner.get(&num).copied();
+        }
+        let _one = self.one_at_a_time();
         let inner = self.inner.get_or_init(|| {
             INDEXING.set(true);
             let mut inner = HashMap::new();
             for &(stm, at) in &scan.objstms {
+                if self.check().is_err() || inner.len() > MAX_INNER {
+                    break;
+                }
                 if scan.map.get(&stm) == Some(&Entry::At(at))
                     && let Ok(Some(os)) = self.objstm(stm)
                 {
@@ -220,26 +320,105 @@ impl Doc {
         inner.get(&num).copied()
     }
 
+    /// Espera a que ningún otro hilo esté inflando object streams.
+    fn one_at_a_time(&self) -> Option<Turn<'_>> {
+        (!INFLATING.get()).then(|| {
+            let turn = Turn(lock(&self.inflating));
+            INFLATING.set(true);
+            turn
+        })
+    }
+
+    fn account(&self) -> &AtomicU64 {
+        if INDEXING.get() { &self.indexed } else { &self.spent }
+    }
+
+    /// Error si la página ha agotado lo que puede costar cargar objetos. Desde entonces falla todo lo que no esté en
+    /// caché, y a quién le toca depende de los hilos: quien dibuja debe mirarlo al acabar y dar la página por perdida.
+    pub fn check(&self) -> Result<()> {
+        if self.account().load(Relaxed) > MAX_LOADS { Err(Error::Limit("trabajo de cargar objetos")) } else { Ok(()) }
+    }
+
+    fn charge(&self, work: u64) -> Result<()> {
+        self.account().fetch_add(work, Relaxed);
+        self.check()
+    }
+
+    /// Quien paga lo que se lee: la página en curso o, al llenar `inner`, nadie todavía.
+    fn payer(&self) -> u32 {
+        if INDEXING.get() { 0 } else { self.turn.load(Relaxed) }
+    }
+
+    /// El objeto, si está en caché, pagado: entero si esta página se lo queda (`keep`).
+    fn cached(&self, num: u32, keep: bool) -> Option<Result<Obj>> {
+        let (obj, work, stm) = {
+            let mut cache = lock(&self.cache);
+            let (c, page) = (cache.0.get_mut(&num)?, self.payer());
+            if c.page == page || page == 0 {
+                return Some(Ok(c.obj.clone()));
+            }
+            if keep {
+                c.page = page;
+            }
+            (c.obj.clone(), if keep { c.work } else { c.work / GLANCE }, c.stm)
+        };
+        Some(self.charge(work).and_then(|()| self.settle(stm)).map(|()| obj))
+    }
+
+    /// Paga el object stream `num`, si esta página no lo ha hecho ya.
+    fn settle(&self, num: u32) -> Result<()> {
+        let page = self.payer();
+        let due = match lock(&self.objstms).bills.get_mut(&num) {
+            Some((work, payer)) if *payer != page && page != 0 => {
+                *payer = page;
+                *work
+            }
+            _ => 0,
+        };
+        self.charge(due)
+    }
+
     /// El objeto `r`, o `null` si no existe. No sigue referencias: para eso está `resolve`.
     pub fn get(&self, r: Ref) -> Result<Obj> {
-        if let Some(o) = lock(&self.cache).get(&r.num) {
-            return Ok(o.clone());
+        if let Some(o) = self.cached(r.num, true) {
+            return o;
         }
-        let o = self.load(r.num)?;
-        if !INDEXING.get() {
+        if INDEXING.get() {
+            return self.peek(r);
+        }
+        let mut work = 0;
+        let read = self.load(r.num, &mut work);
+        if let Ok(c) = &read {
             let mut cache = lock(&self.cache);
-            if cache.len() >= MAX_CACHED {
-                cache.clear();
+            let full =
+                |c: &(HashMap<u32, Cached>, usize), w: usize| c.0.len() >= MAX_CACHED.0 || c.1 + w > MAX_CACHED.1;
+            if full(&cache, c.weight) {
+                // Primero sobra lo de otras páginas: así se llena cuando se llenaría de haber empezado vacía.
+                cache.0.retain(|_, k| k.page == c.page);
+                cache.1 = cache.0.values().map(|k| k.weight).sum();
+                if full(&cache, c.weight) {
+                    *cache = Default::default();
+                }
             }
-            cache.insert(r.num, o.clone());
+            let new = Cached { obj: c.obj.clone(), work, ..*c };
+            match cache.0.insert(r.num, new) {
+                // Otro hilo lo ha leído a la vez, y ya está pagado.
+                Some(old) if old.page == c.page => work = 0,
+                _ => cache.1 += c.weight,
+            }
         }
-        Ok(o)
+        self.charge(work)?;
+        read.map(|c| c.obj)
     }
 
     /// Como `get`, sin guardar en caché: para recorridos que tocan cada objeto una vez.
     pub(crate) fn peek(&self, r: Ref) -> Result<Obj> {
-        let hit = lock(&self.cache).get(&r.num).cloned();
-        hit.map_or_else(|| self.load(r.num), Ok)
+        self.cached(r.num, false).unwrap_or_else(|| {
+            let mut work = 0;
+            let read = self.load(r.num, &mut work);
+            self.charge(work / GLANCE)?;
+            read.map(|c| c.obj)
+        })
     }
 
     /// Sigue referencias hasta dar con algo que no lo sea. Un ciclo o una cadena desmedida valen `null`.
@@ -259,7 +438,17 @@ impl Doc {
         d.get(key).map_or(Ok(Obj::Null), |o| self.resolve(o))
     }
 
-    fn load(&self, num: u32) -> Result<Obj> {
+    /// Lee el objeto, sumando a `work` lo que cuesta. Su object stream se cobra aparte.
+    fn load(&self, num: u32, work: &mut u64) -> Result<Cached> {
+        self.check()?;
+        *work += VALUE + 16 * self.sections.len() as u64;
+        let mut stm = 0;
+        let (obj, weight) = self.read(num, &mut stm, work)?;
+        Ok(Cached { obj, weight, work: 0, stm, page: self.payer() })
+    }
+
+    fn read(&self, num: u32, from: &mut u32, work: &mut u64) -> Result<(Obj, usize)> {
+        const NULL: (Obj, usize) = (Obj::Null, 1);
         struct Guard;
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -273,50 +462,54 @@ impl Doc {
         });
         let _guard = Guard;
         if busy {
-            return Ok(Obj::Null);
+            return Ok(NULL);
         }
         for _ in 0..2 {
             let parsed = match self.lookup(num) {
-                None | Some(Entry::Free) => return Ok(Obj::Null),
-                Some(Entry::In(stm, i)) => return self.compressed(stm, i as usize, num),
-                Some(Entry::At(pos)) => self.parse_at(pos),
+                None | Some(Entry::Free) => return Ok(NULL),
+                Some(Entry::In(stm, i)) => {
+                    *from = stm;
+                    return self.compressed(stm, i as usize, num, work);
+                }
+                Some(Entry::At(pos)) => self.parse_at(pos, work),
             };
             match parsed {
-                Ok((id, obj)) if id.num == num => return Ok(obj),
+                Ok((id, obj, weight)) if id.num == num => return Ok((obj, weight)),
                 Err(e) if !matches!(e, Error::Syntax(_)) => return Err(e),
                 // La xref apunta a otra cosa: se reconstruye por barrido, una vez, y se mira de nuevo.
                 _ if self.scan.get().is_none() => _ = self.scan(),
                 _ => break,
             }
         }
-        Ok(Obj::Null)
+        Ok(NULL)
     }
 
-    /// Lee `N G obj ... endobj` en `pos`.
-    fn parse_at(&self, pos: usize) -> Result<(Ref, Obj)> {
+    /// Lee `N G obj ... endobj` en `pos`: su número, el objeto y lo que pesa.
+    fn parse_at(&self, pos: usize, work: &mut u64) -> Result<(Ref, Obj, usize)> {
         let mut lx = Lexer::new(&self.data, pos);
-        let id = lx.header().ok_or(Error::Syntax("cabecera de objeto"))?;
-        let obj = match (lx.object(true)?, lx.token()) {
-            (Obj::Dict(dict), Token::Keyword(b"stream")) => Obj::Stream(Arc::new(self.stream_at(&dict, id, lx.pos))),
+        let id = lx.header();
+        let parsed = lx.object(true).map(|o| (o, lx.token()));
+        *work += read_work(&lx, pos);
+        let id = id.ok_or(Error::Syntax("cabecera de objeto"))?;
+        let obj = match parsed? {
+            (Obj::Dict(dict), Token::Keyword(b"stream")) => {
+                Obj::Stream(Arc::new(self.stream_at(&dict, id, lx.pos, work)))
+            }
             (obj, _) => obj,
         };
-        Ok((
-            id,
-            match &self.crypt {
-                Some(c) => self.decrypt_strings(c, id, &obj, 0)?,
-                None => obj,
-            },
-        ))
+        let Some(c) = &self.crypt else { return Ok((id, obj, lx.weight)) };
+        *work += CIPHER * lx.weight as u64;
+        Ok((id, self.decrypt_strings(c, id, &obj, 0)?, lx.weight))
     }
 
     /// Delimita los datos de un flujo cuya palabra `stream` acaba en `pos`. /Length se cree solo si
     /// detrás está `endstream`; si no, se busca.
-    fn stream_at(&self, dict: &Arc<Dict>, id: Ref, pos: usize) -> Stream {
+    fn stream_at(&self, dict: &Arc<Dict>, id: Ref, pos: usize, work: &mut u64) -> Stream {
         let file: &[u8] = &self.data;
         let start = xref::stream_start(file, pos);
         let declared = match dict.get(b"Length") {
             Some(Obj::Int(n)) => usize::try_from(*n).ok(),
-            Some(Obj::Ref(r)) => self.direct_int(*r),
+            Some(Obj::Ref(r)) => self.direct_int(*r, work),
             _ => None,
         };
         let declared = declared.filter(|&n| start.checked_add(n).is_some_and(|e| e <= file.len()));
@@ -332,44 +525,67 @@ impl Doc {
                 }
             },
         };
+        if declared != Some(len) {
+            *work += len as u64; // lo que ha habido que recorrer para dar con el final
+        }
         Stream { dict: dict.clone(), id, start, len }
     }
 
     /// Valor de `N G obj ENTERO`, sin pasar por `get`: una /Length indirecta no puede arrastrar más cargas.
-    fn direct_int(&self, r: Ref) -> Option<usize> {
+    fn direct_int(&self, r: Ref, work: &mut u64) -> Option<usize> {
         let Some(Entry::At(pos)) = self.lookup(r.num) else { return None };
         let mut lx = Lexer::new(&self.data, pos);
-        lx.header().filter(|id| id.num == r.num)?;
-        match lx.token() {
+        let id = lx.header();
+        let value = lx.token();
+        *work += read_work(&lx, pos);
+        id.filter(|id| id.num == r.num)?;
+        match value {
             Token::Value(Obj::Int(n)) => usize::try_from(n).ok(),
             _ => None,
         }
     }
 
     fn objstm(&self, num: u32) -> Result<Option<Arc<ObjStm>>> {
-        if let Some(os) = lock(&self.objstms).0.get(&num) {
-            return Ok(Some(os.clone()));
+        let hit = || lock(&self.objstms).open.get(&num).cloned();
+        let mut found = hit();
+        let _one = if found.is_none() { self.one_at_a_time() } else { None };
+        if found.is_none() {
+            found = hit(); // puede haberlo inflado otro mientras se esperaba
         }
-        let Some(os) = self.read_objstm(num)?.map(Arc::new) else { return Ok(None) };
-        let mut cache = lock(&self.objstms);
-        if cache.1 + os.data.len() > MAX_OBJSTM {
-            *cache = Default::default();
+        if let Some(os) = found {
+            return self.settle(num).map(|()| Some(os));
         }
-        cache.1 += os.data.len();
-        cache.0.insert(num, os.clone());
+        let mut work = 0;
+        let read = self.read_objstm(num, MAX_OBJSTM, &mut work);
+        self.charge(work)?;
+        let Some(os) = read?.map(Arc::new) else { return Ok(None) };
+        let (page, size) = (self.payer(), os.size());
+        let mut all = lock(&self.objstms);
+        if all.size + size > MAX_OBJSTM {
+            let ObjStms { open, size: held, bills } = &mut *all;
+            open.retain(|n, _| bills.get(n).is_some_and(|b| b.1 == page));
+            *held = open.values().map(|o| o.size()).sum();
+            if *held + size > MAX_OBJSTM {
+                open.clear();
+                *held = 0;
+            }
+        }
+        all.size += size;
+        all.open.insert(num, os.clone());
+        all.bills.insert(num, (work, page));
         Ok(Some(os))
     }
 
-    fn read_objstm(&self, num: u32) -> Result<Option<ObjStm>> {
+    fn read_objstm(&self, num: u32, max_out: usize, work: &mut u64) -> Result<Option<ObjStm>> {
         // Un object stream no puede estar dentro de otro: así no hay cadena que seguir.
         if !matches!(self.lookup(num), Some(Entry::At(_))) {
             return Ok(None);
         }
         let obj = self.get(Ref { num, r#gen: 0 })?;
         let Some(s) = obj.as_stream() else { return Ok(None) };
-        let data = self.stream(s, MAX_OBJSTM)?.data.into_owned();
+        let data = self.inflate(s, max_out, work)?;
         let first = s.dict.int(b"First").and_then(|n| usize::try_from(n).ok()).unwrap_or(0).min(data.len());
-        let n = s.dict.int(b"N").and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let n = s.dict.int(b"N").and_then(|n| usize::try_from(n).ok()).unwrap_or(0).min(MAX_INDEX);
         // /N no manda: hay las parejas que quepan en la cabecera.
         let mut lx = Lexer::new(&data[..first], 0);
         let mut index = Vec::new();
@@ -377,18 +593,123 @@ impl Doc {
             && let (Token::Value(Obj::Int(num)), Token::Value(Obj::Int(off))) = (lx.token(), lx.token())
             && let (Ok(num), Ok(off)) = (u32::try_from(num), usize::try_from(off))
         {
-            index.push((num, off));
+            index.push((num, u32::try_from(off).unwrap_or(u32::MAX)));
         }
-        Ok(Some(ObjStm { data, first, index }))
+        *work += read_work(&lx, 0) + VALUE * index.len() as u64;
+        Ok(Some(ObjStm { data, first, index, order: OnceLock::new() }))
     }
 
-    fn compressed(&self, stm: u32, i: usize, num: u32) -> Result<Obj> {
-        let Some(os) = self.objstm(stm)? else { return Ok(Obj::Null) };
-        let hit = os.index.get(i).filter(|e| e.0 == num).or_else(|| os.index.iter().find(|e| e.0 == num));
-        let Some(&(_, off)) = hit else { return Ok(Obj::Null) };
-        match Lexer::new(&os.data, os.first.saturating_add(off)).object(true) {
-            Err(Error::Syntax(_)) => Ok(Obj::Null),
-            r => r,
+    fn compressed(&self, stm: u32, i: usize, num: u32, work: &mut u64) -> Result<(Obj, usize)> {
+        let Some(os) = self.objstm(stm)? else { return Ok((Obj::Null, 1)) };
+        let Some(pos) = os.find(i, num) else { return Ok((Obj::Null, 1)) };
+        let mut lx = Lexer::new(&os.data, pos);
+        let from = lx.pos;
+        let r = lx.object(true);
+        *work += read_work(&lx, from);
+        match r {
+            Err(Error::Syntax(_)) => Ok((Obj::Null, 1)),
+            r => Ok((r?, lx.weight)),
         }
+    }
+}
+
+/// Trabajo de lo que ha leído `lx` desde `from`.
+fn read_work(lx: &Lexer, from: usize) -> u64 {
+    2 * lx.pos.saturating_sub(from) as u64 + VALUE * lx.weight as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un documento con esos object streams (/N, cabecera y lo que va detrás), numerados desde el 10.
+    fn packed(streams: &[(usize, String, Vec<u8>)], members: &[(u32, u32, u16)]) -> Doc {
+        let mut out =
+            b"%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj \
+            3 0 obj<</Type/Page>>endobj "
+                .to_vec();
+        let mut recs = vec![0u8; 7 * 200];
+        let mut put = |num: usize, kind: u8, a: usize, b: u16| {
+            recs[7 * num] = kind;
+            recs[7 * num + 1..][..4].copy_from_slice(&(a as u32).to_be_bytes());
+            recs[7 * num + 5..][..2].copy_from_slice(&b.to_be_bytes());
+        };
+        for n in 1..4usize {
+            let head = format!("{n} 0 obj");
+            put(n, 1, out.windows(head.len()).position(|w| w == head.as_bytes()).unwrap(), 0);
+        }
+        for (i, (n, head, body)) in streams.iter().enumerate() {
+            put(10 + i, 1, out.len(), 0);
+            let (first, len) = (head.len(), head.len() + body.len());
+            out.extend(format!("{} 0 obj<</N {n}/First {first}/Length {len}>>stream\n{head}", 10 + i).bytes());
+            out.extend_from_slice(body);
+            out.extend(b"\nendstream endobj ");
+        }
+        members.iter().for_each(|&(num, stm, i)| put(num as usize, 2, stm as usize, i));
+        let at = out.len();
+        out.extend(b"9 0 obj<</Type/XRef/W[1 4 2]/Size 200/Root 1 0 R/Length 1400>>stream\n");
+        out.extend(recs);
+        out.extend(format!("\nendstream endobj\nstartxref\n{at}\n%%EOF").bytes());
+        Doc::from_bytes(out).unwrap()
+    }
+
+    fn get(d: &Doc, num: u32) -> Result<Obj> {
+        d.get(Ref { num, r#gen: 0 })
+    }
+
+    /// Un kilobyte de PDF puede citar mil veces la misma lista enorme: lo que se guarda va por peso.
+    #[test]
+    fn cached_objects_are_weighed() {
+        let head: String = (100..116).map(|n| format!("{n} 0 ")).collect();
+        let body = [b"[".to_vec(), b"<<>>".repeat(250_000), b"]".to_vec()].concat();
+        let d = packed(&[(16, head, body)], &(0..16).map(|i| (100 + i as u32, 10, i)).collect::<Vec<_>>());
+        let mut most = 0;
+        for num in 100..116 {
+            assert_eq!(get(&d, num).unwrap().as_array().unwrap().len(), 250_000);
+            let cache = lock(&d.cache);
+            let held: usize = cache.0.values().filter_map(|c| c.obj.as_array()).map(|a| 7 * a.len()).sum();
+            assert!(held <= MAX_CACHED.1 && held <= cache.1, "{held}");
+            most = most.max(held);
+        }
+        assert!(most > MAX_CACHED.1 / 2);
+    }
+
+    /// Con el puesto equivocado vale el primero de la cabecera que lleve ese número, y buscarlo no la recorre entera.
+    #[test]
+    fn misplaced_objects_are_found_by_number() {
+        let head = "7 0 ".repeat(1_000_000) + "150 3 150 5 120 9 ";
+        let d = packed(&[(1_000_003, head, b"0  11 22 33 ".to_vec())], &[(150, 10, 9), (120, 10, 0), (130, 10, 0)]);
+        assert_eq!((get(&d, 150), get(&d, 120)), (Ok(Obj::Int(11)), Ok(Obj::Int(33))));
+        assert_eq!(get(&d, 130), Ok(Obj::Null));
+        let os = d.objstm(10).unwrap().unwrap();
+        assert!((0..100_000).all(|_| os.find(0, 130).is_none())); // recorriéndola: cien mil millones de pasos
+    }
+
+    /// Dos object streams que no caben juntos en su caché, pedidos por turnos: cada vez se paga entero.
+    #[test]
+    fn reloading_is_charged_and_ends() {
+        let big = |n: u32| (1, format!("{n} 0 "), [b"5".to_vec(), vec![b' '; MAX_OBJSTM / 2]].concat());
+        let d = packed(&[big(100), big(101)], &[(100, 10, 0), (101, 11, 0)]);
+        for _ in 0..2 {
+            for num in [100, 101] {
+                assert_eq!(get(&d, num), Ok(Obj::Int(5)));
+                *lock(&d.cache) = Default::default();
+            }
+        }
+        assert!(d.spent.load(Relaxed) > 2 * MAX_OBJSTM as u64);
+        d.spent.store(MAX_LOADS, Relaxed);
+        assert!(matches!(get(&d, 100), Err(Error::Limit(_))));
+        assert!(matches!((get(&d, 1), d.check()), (Err(Error::Limit(_)), Err(Error::Limit(_)))));
+        // La página siguiente empieza de cero, y paga lo mismo encuentre lo que encuentre ya leído.
+        let page = || {
+            assert!(d.page(0).is_ok() && d.check().is_ok());
+            assert_eq!(get(&d, 101), Ok(Obj::Int(5)));
+            d.spent.load(Relaxed)
+        };
+        let first = page();
+        assert!(first > MAX_OBJSTM as u64 / 2);
+        assert_eq!((page(), page()), (first, first));
+        lock(&d.cache).0.remove(&101); // el object stream sigue abierto
+        assert_eq!(page(), first);
     }
 }

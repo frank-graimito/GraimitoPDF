@@ -5,7 +5,7 @@ use crate::xref::Entry;
 use crate::{Doc, Lexer, MAX_OBJSTM, lock};
 use gr_base::{Error, Rect, Result, pool, try_vec};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// Nodos que puede tocar el recorrido completo (el que no se fía de /Count).
@@ -14,7 +14,9 @@ const MAX_WALK: usize = 1 << 23;
 /// todo el fichero, y volver a inflar un object stream para sacar cada uno no acaba nunca.
 const DEEP: u32 = 64;
 /// Objetos que caben en un `digest`, y lo que se infla para hacerlo.
-const MAX_DIGEST: (usize, usize) = (1 << 24, 16 * MAX_OBJSTM);
+const MAX_DIGEST: (usize, u64) = (1 << 24, 16 * MAX_OBJSTM as u64);
+/// Y de cada object stream: se inflan varios a la vez. Los mayores se quedan sin mirar.
+const MAX_DIGESTED: usize = MAX_OBJSTM / 4;
 const NO_PAGE: Error = Error::Syntax("la página no existe");
 
 #[derive(Debug, Clone)]
@@ -269,6 +271,9 @@ impl Doc {
     /// Página `index` (desde 0). Baja guiándose por /Count, sin tocar más que su rama; si los /Count no
     /// cuadran, recorre el árbol en orden.
     pub fn page(&self, index: usize) -> Result<Page> {
+        // Cada página estrena cuenta: lo que dibuja no depende de las de antes.
+        self.turn.fetch_add(1, Relaxed);
+        self.spent.store(0, Relaxed);
         match self.descend(index)? {
             Some(p) => Ok(p),
             None => self.walk(index)?.map_err(|_| NO_PAGE),
@@ -380,20 +385,29 @@ impl Doc {
         let mut seen = try_vec(end, false)?;
         self.sections.iter().for_each(|s| s.object_streams(&mut seen));
         let streams: Vec<u32> = (0..end as u32).filter(|&n| seen[n as usize]).collect();
-        *lock(&self.objstms) = Default::default();
+        let mut all = lock(&self.objstms);
+        (all.open, all.size) = Default::default();
+        drop(all);
         let out = Mutex::new(try_vec(end, Brief::default())?);
-        let total = AtomicUsize::new(0);
+        let total = AtomicU64::new(0);
         // Lo que falle o no quepa queda sin saber: el resultado es el mismo, solo que más despacio.
         pool::map(streams.len(), |i| {
             if total.load(Relaxed) > MAX_DIGEST.1 {
                 return;
             }
-            let Ok(Some(os)) = self.read_objstm(streams[i]) else { return };
-            total.fetch_add(os.data.len(), Relaxed);
+            let mut work = 0;
+            let os = self.read_objstm(streams[i], MAX_DIGESTED, &mut work);
+            total.fetch_add(work, Relaxed);
+            let Ok(Some(os)) = os else { return };
+            if os.data.len() >= MAX_DIGESTED {
+                return;
+            }
             let found: Vec<(u32, Brief)> = (0u32..)
                 .zip(&os.index)
                 .filter(|(k, e)| self.lookup(e.0) == Some(Entry::In(streams[i], *k)))
-                .filter_map(|(_, &(num, off))| Some((num, Brief::read(&os.data, os.first.saturating_add(off))?)))
+                .filter_map(|(_, &(num, off))| {
+                    Some((num, Brief::read(&os.data, os.first.saturating_add(off as usize))?))
+                })
                 .collect();
             let mut out = lock(&out);
             for (num, b) in found {

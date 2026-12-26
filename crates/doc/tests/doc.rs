@@ -470,6 +470,28 @@ fn compressed_xref_stream() {
 }
 
 /// Cifrado RC4 de 40 bits (V1, R2) con contraseña vacía, montado con las piezas de `gr-crypt`.
+/// Una cadena de /Prev cuyas secciones inflan gigas entre todas no se sigue: se reconstruye, y gana el último objeto.
+#[test]
+fn xref_chain_that_inflates_too_much() {
+    let bomb = [129, 0].repeat((16 << 20) / 128); // RunLength: 128 ceros por cada dos bytes
+    let page = |w: u32| o(3, &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} 9] >>"));
+    for (sections, width) in [(2, 7.0), (40, 9.0)] {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut at = body(&mut out, &two_pages());
+        at.extend(body(&mut out, &vec![page(7)]));
+        let mut prev = table(&mut out, &at, "/Root 1 0 R");
+        body(&mut out, &vec![page(9)]); // nadie la nombra: solo la ve quien barre el fichero
+        for i in 0..sections {
+            let pos = out.len();
+            let dict = format!("/Type /XRef /Size 0 /W [1 4 2] /Root 1 0 R /Prev {prev} /Filter /RunLengthDecode");
+            body(&mut out, &vec![stream(20 + i, &dict, &bomb)]);
+            prev = pos;
+        }
+        out.extend(format!("startxref\n{prev}\n%%EOF").bytes());
+        assert_eq!(Doc::from_bytes(out).unwrap().page(0).unwrap().bbox.x1, width, "{sections}");
+    }
+}
+
 #[test]
 fn encrypted_rc4() {
     const PAD: [u8; 32] = [

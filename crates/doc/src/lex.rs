@@ -6,6 +6,8 @@ use gr_base::{Error, Result};
 pub const MAX_DEPTH: usize = 256;
 /// Valores por objeto: una lista de 100 MB de ceros no puede convertirse en gigas de `Obj`.
 const MAX_VALUES: usize = 1 << 24;
+/// Y lo que pesan (ver `Lexer::weight`), que con millones de diccionarios vacíos es varias veces más.
+const MAX_WEIGHT: usize = 1 << 25;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token<'a> {
@@ -36,11 +38,13 @@ fn hex(c: u8) -> Option<u8> {
 pub struct Lexer<'a> {
     pub data: &'a [u8],
     pub pos: usize,
+    /// Memoria de los objetos leídos con `object`, en valores de `size_of::<Obj>()` bytes.
+    pub(crate) weight: usize,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(data: &'a [u8], pos: usize) -> Self {
-        Lexer { data, pos: pos.min(data.len()) }
+        Lexer { data, pos: pos.min(data.len()), weight: 0 }
     }
 
     pub fn skip_space(&mut self) {
@@ -227,7 +231,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let mut stack: Vec<Frame> = Vec::new();
-        let mut values = 0usize;
+        let (mut values, start) = (0usize, self.weight);
         let mut tok = first;
         loop {
             let before = self.pos;
@@ -268,7 +272,14 @@ impl<'a> Lexer<'a> {
                 }
             };
             values += 1;
-            if values > MAX_VALUES {
+            // Lo que reserva además de su hueco: un diccionario, al menos cuatro entradas.
+            self.weight += match &done {
+                Obj::Name(b) | Obj::Str(b) => 2 + b.len() / size_of::<Obj>(),
+                Obj::Array(_) => 2,
+                Obj::Dict(_) => 7,
+                _ => 1,
+            };
+            if values > MAX_VALUES || self.weight - start > MAX_WEIGHT {
                 return Err(Error::Limit("objeto demasiado grande"));
             }
             match stack.last_mut() {

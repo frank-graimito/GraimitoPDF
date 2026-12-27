@@ -1,8 +1,9 @@
 # Estado de GraimitoPDF
-- **Medida oficial** (v0.1.3, 27-12-2026, M1 Pro de 32 GB, semilla 344430630, reglas de 677daf0): **99,386 %, segunda de 46** (goPDF 0.1.8 99,562, H1st0ry
-  0.1.10 99,290, Fiuu-Boom 0.4.0 99,274). R 16/16, C 101/101, E 150/152, P 320/320, D 99,938 %, Interactividad 99,17 y Fidelidad 99,23. En la de la víspera,
-  con las pruebas de entonces, 99,57 % y primera de 45. Lo que faltaba: `ocmd_cadena` y `jbig2_citado` (arreglados en la 0.1.4), `standard_fonts` y
-  `7132432|2` (arreglados en la 0.1.5).
+- **Medida oficial** (v0.1.5, 27-12-2026, M1 Pro de 32 GB, semilla 784017759, medida aparte del resto): **99,666 %, primera de 48** (goPDF 0.1.8 99,562,
+  H1st0ry 0.1.10 99,290, Fiuu-Boom 0.4.0 99,274). R 16/16, C 101/101, E 152/152, P 320/320, D 3.224/3.224, Interactividad 98,84 y Fidelidad 99,49. Las 16
+  sesiones suman 12,75 s, con un máximo de 818 MB y una suma de `dif` de 1,145 (la 0.1.3: 13,53 s, 776 MB y 1,722 con otra semilla).
+  Lo que falta, según sus números: `pasar` 0,983, gigante 0,925 (402 ms; pide 300; la 0.1.3 hizo 351, con otra semilla y la máquina igual de libre: falta saber por qué), `abrir` 0,994 y
+  `ampliar` 0,996; en `dif`, Babel 0,249 y 0,199 y Ovillo 0,203.
 - **Fecha**: 27-12-2026. Rama `main`.
 - **Hito**: versión 0.1.5: la misma raya pintada dos veces ya no pierde tinta y los sombreados de función miden el centro del píxel sin redondear la escala
   (`DECISIONS.md`, los dos últimos apartados). La 0.1.4 fue la de la entrada hostil («presupuesto por página y red de seguridad»).

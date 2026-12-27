@@ -338,13 +338,13 @@ fn outline(
     rows: Option<Range<i32>>,
     fine: bool,
 ) -> Result<Outline> {
-    let mut o = Outline { solid: Path::new(), faint: Vec::new(), alpha: 0.0, turn: None };
     if !style.width.is_finite() || ![ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f].iter().all(|v| v.is_finite()) {
         return Err(Error::Syntax("trazo no finito"));
     }
     // La línea más fina es una pluma de 1 px en dispositivo; los guiones siguen midiéndose en usuario.
     let thin = style.width == 0.0;
     let (pen, hw) = if thin { (Matrix::IDENTITY, 0.5) } else { (*ctm, 0.5 * style.width.abs()) };
+    let mut o = Outline { solid: Path::new(), faint: Vec::new(), alpha: 0.0, turn: None };
     let Some(_) = pen.invert() else { return Ok(o) }; // CTM singular: el trazo no tiene área
     let moved;
     let path = if thin {
@@ -357,6 +357,7 @@ fn outline(
     let big = stretch(&pen);
     let tol = TOL / big;
     let dash = unit_of.and_then(|m| Dash::new(style, m, hw, if thin { stretch(ctm) } else { 1.0 }, big));
+    o.alpha = dash.as_ref().map_or(0.0, |d| d.alpha);
     let turn = 2.0 * (1.0 - (tol / hw).min(1.0)).acos();
     let nib = Nib {
         hw,
@@ -428,8 +429,7 @@ fn outline(
     // Lo sacado hasta ahora: sin guiones se dibuja ya; con ellos espera al final del subtrazado.
     let flow = |pieces: &mut Vec<Piece>, run: &mut Run, o: &mut Outline| {
         if integrate && !pieces.is_empty() {
-            let pass = o.pass(run.first.as_ref().unwrap_or(&pieces[0]).ta);
-            pieces.drain(..).for_each(|p| run.push(&p, pass));
+            pieces.drain(..).for_each(|p| run.lay(&p, o));
         } else if !dashed {
             pieces.drain(..).for_each(|p| run.push(&p, &mut o.solid));
         }
@@ -531,9 +531,6 @@ fn outline(
     super::fill::spend(if o.turn.is_some() { WAIT * spent } else { spent });
     if run.arcs.get() > ARCS {
         return Err(Error::Limit("arcos del trazo"));
-    }
-    if let Some(d) = &dash {
-        o.alpha = d.alpha;
     }
     Ok(o)
 }
@@ -672,6 +669,8 @@ struct Run {
     back: f64,
     /// Puntos de arco gastados.
     arcs: Cell<usize>,
+    /// Primer tramo de la línea, si [`Run::lay`] la ha cortado.
+    start: Option<Piece>,
 }
 
 impl Run {
@@ -688,6 +687,7 @@ impl Run {
             hubs: Vec::new(),
             back: 0.0,
             arcs: Cell::new(0),
+            start: None,
         }
     }
 
@@ -783,6 +783,25 @@ impl Run {
         self.fan.clear();
         self.hubs.clear();
         self.back = 0.0;
+    }
+
+    /// Un tramo de guiones integrados, en la pasada de la dirección en que empezó. Donde la línea gira de golpe más de 60° empieza
+    /// otra: los guiones de los dos lados caen en sitios distintos, y se tapan como los de cualquier cruce.
+    fn lay(&mut self, p: &Piece, o: &mut Outline) {
+        if let (Some(first), Some(q)) = (self.first, self.prev)
+            && !p.smooth
+            && o.alpha < 1.0
+            && dot(first.ta, p.ta) < 0.5
+        {
+            let pass = o.pass(first.ta);
+            self.flush(pass);
+            self.whole = false;
+            self.joint(&q, p, true, pass);
+            self.start.get_or_insert(first);
+            (self.first, self.prev) = (None, None);
+        }
+        let t = self.first.map_or(p.ta, |f| f.ta);
+        self.push(p, o.pass(t));
     }
 
     fn push(&mut self, p: &Piece, out: &mut Path) {
@@ -952,9 +971,11 @@ impl Run {
 
     fn end(&mut self, closed: bool, cap: Cap, out: &mut Path) {
         self.flush(out);
+        let start = self.start.take();
         let (Some(first), Some(last)) = (self.first.take(), self.prev.take()) else { return };
         if closed {
-            self.joint(&last, &first, true, out);
+            self.whole &= start.is_none();
+            self.joint(&last, &start.unwrap_or(first), true, out);
             return;
         }
         // Un remate redondo es el disco entero: con segmentos más cortos que su radio asoma también por detrás.
@@ -1180,10 +1201,10 @@ impl Dash {
         let faint: Vec<bool> = (0..pieces.len()).map(is_faint).collect();
         for i in 0..pieces.len() {
             if faint[i] {
-                let pass = o.pass(run.first.as_ref().unwrap_or(&pieces[i]).ta);
-                run.push(&pieces[i], pass);
+                run.lay(&pieces[i], o);
                 if i + 1 == pieces.len() || !faint[i + 1] {
                     let ring = closed && i + 1 == pieces.len() && faint.iter().all(|f| *f);
+                    let pass = o.pass(run.first.map_or(pieces[i].ta, |p| p.ta));
                     run.end(ring, Cap::Butt, pass);
                 }
             }

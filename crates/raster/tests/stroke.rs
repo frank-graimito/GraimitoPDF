@@ -603,7 +603,17 @@ fn integrated_aligned_parallel_lines() {
 fn integrated_short_joint() {
     let mut p = line(pt(13., 16.), pt(16., 16.));
     p.line_to(pt(16., 19.));
-    assert_eq!(integrated(&p, 1e-6)[16 * 32 + 15], 0.25);
+    // Por dentro se pisan los guiones de los dos tramos, y por fuera la unión lleva los de uno.
+    let c = integrated(&p, 1e-6);
+    assert_eq!([16, 14].map(|y| c[y * 32 + 15 + (16 - y) / 2]), [1. - 0.75_f32.powi(2), 0.25]);
+}
+
+/// Una línea que se cruza a sí misma vale lo que dos.
+#[test]
+fn integrated_loop() {
+    let mut p = line(pt(4., 16.), pt(28., 16.));
+    [pt(28., 28.), pt(16., 28.), pt(16., 4.)].into_iter().for_each(|q| p.line_to(q));
+    assert_eq!(integrated(&p, 1e-6)[15 * 32 + 15], 1. - 0.75_f32.powi(2));
 }
 
 #[test]

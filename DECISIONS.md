@@ -413,3 +413,13 @@ En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el i
 
 **No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
 bandas cargadas tienen uno, más o menos).
+
+## 27-12-2026 · Centro de píxel en sombreados de función
+
+Cuando la CTM es la de la página se conserva la caja y el tamaño en píxeles antes de redondear. Tras deshacer el giro,
+la distancia al borde superior o izquierdo se calcula multiplicando por el lado en puntos y dividiendo por el lado en píxeles.
+El producto de un centro de píxel y un lado entero ordinario es exacto. La traslación de /Matrix se sigue restando antes de
+aplicar su inversa. Una transformación de usuario que siga activa conserva el camino afín.
+
+Oráculo en las cuatro escrituras, diferencia 0,466484 → 0,025718. Medir desde abajo da 0,332382: cambia el último bit
+de la altura aunque se quite el redondeo del recíproco. Se mantiene el orden del PDF en la función.

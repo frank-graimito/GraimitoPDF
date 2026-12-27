@@ -88,6 +88,10 @@ pub fn page_size(page: &Page) -> (f64, f64) {
 /// ser proporcional, es que viene redondeado, y la escala es la del mayor en los dos ejes: redondear el tamaño
 /// de la imagen no deforma la página. La última fila o columna puede quedar cubierta a medias.
 pub fn base_matrix(page: &Page, w: usize, h: usize) -> Matrix {
+    page_transform(page, w, h).0
+}
+
+fn page_transform(page: &Page, w: usize, h: usize) -> (Matrix, (f64, f64)) {
     let b = page.bbox;
     let (bw, bh, mut w, mut h) = (b.x1 - b.x0, b.y1 - b.y0, w as f64, h as f64);
     let (pw, ph) = if page.rotate % 180 == 0 { (bw, bh) } else { (bh, bw) };
@@ -97,12 +101,13 @@ pub fn base_matrix(page: &Page, w: usize, h: usize) -> Matrix {
     } else if pw < ph && (exact_w - w).abs() < 1.0 {
         w = exact_w;
     }
-    match page.rotate {
+    let base = match page.rotate {
         90 => Matrix::new(0.0, h / bw, w / bh, 0.0, -b.y0 * (w / bh), -b.x0 * (h / bw)),
         180 => Matrix::new(-w / bw, 0.0, 0.0, h / bh, b.x1 * (w / bw), -b.y0 * (h / bh)),
         270 => Matrix::new(0.0, -h / bw, -w / bh, 0.0, b.y1 * (w / bh), b.x1 * (h / bw)),
         _ => Matrix::new(w / bw, 0.0, 0.0, -h / bh, -b.x0 * (w / bw), b.y1 * (h / bh)),
-    }
+    };
+    (base, (w, h))
 }
 
 /// Escala de composición cuando no se fuerza: 1. Lo que una escala mayor arreglaría, los píxeles donde
@@ -138,7 +143,9 @@ fn walk_beside(
     budget: &Budget,
     beside: &gr_base::pool::Queue<interp::Errand>,
 ) -> Result<(Tape, Option<tape::Canvas>)> {
-    let mut it = interp::Interp::new(doc, budget, base_matrix(page, w, h));
+    let (base, pixels) = page_transform(page, w, h);
+    let mut it = interp::Interp::new(doc, budget, base);
+    it.shadings.page = Some((page.bbox, pixels, page.rotate));
     it.fx.page = Some(gr_base::Rect { x0: 0.0, y0: 0.0, x1: w as f64, y1: h as f64 });
     if let Some(k) = k {
         it.target = Some((w, h, k));

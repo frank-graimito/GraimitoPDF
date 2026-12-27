@@ -19,9 +19,12 @@ const SHORT: u64 = 64;
 const SORT: u64 = 32;
 /// Media de aristas por píxel con la que ni se intenta.
 const CROWD: f64 = 12.0;
-/// Trabajo de una banda desde el que se mide con menos sublíneas: con cientos de aristas por píxel, cada una pesa muy
-/// poco. En un trazado así de denso, 8 dan 0,08 niveles más de diferencia que 32 y cuestan la mitad.
+/// Recorrido de las aristas (filas más columnas) que hace grande a una banda.
 const HUGE: f64 = 4e6;
+/// Si además se concentran muchos cruces por píxel, la tinta puede quedar entre sublíneas
+/// en ambos ejes. Afinar solo ahí, sin aumentar la rejilla del compositor.
+const CROSSES: f64 = 128.0;
+const FINE: usize = 64;
 /// Trabajo (filas y columnas que recorren las aristas) por debajo del cual no se reparte.
 const SERIAL: f64 = 30_000.0;
 /// Aristas hasta las que se prueba si el contorno es simple (glifos, figuras sueltas).
@@ -526,12 +529,21 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
                 return Ok(work);
             }
         }
-        work += DENSE * (w * (y1 - y0)) as u64 + EXACT * load as u64 + SHORT * count;
-        if load < HUGE {
-            dense.band(edges, near, (y0, y1), w, rule, flat)?;
+        let pixels = w * (y1 - y0);
+        let scan = DENSE * pixels as u64 + EXACT * load as u64;
+        work += scan + SHORT * count;
+        let sorted = if load < HUGE {
+            dense.band(edges, near, (y0, y1), w, rule, flat)?
+        } else if load >= CROSSES * pixels as f64 {
+            // Frente a las ocho sublíneas de una banda grande, se repiten los cortes y el
+            // barrido de casillas, pero el reparto de aristas se hace una sola vez.
+            work = work.saturating_add(scan.saturating_mul((FINE / 8 - 1) as u64));
+            Dense::<FINE>::default().band(edges, near, (y0, y1), w, rule, flat)?
         } else {
-            coarse.band(edges, near, (y0, y1), w, rule, flat)?;
-        }
+            coarse.band(edges, near, (y0, y1), w, rule, flat)?
+        };
+        // Comprobar si se repiten los cortes en cada eje y ordenar los que se integran sin casillas.
+        work = work.saturating_add(EXACT * sorted + 2 * pixels as u64);
         for row in flat.chunks_exact(w) {
             for (x, v) in row.iter().enumerate() {
                 rows.run(x, 1, *v as f64);
@@ -697,6 +709,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fine_lines_resolve_a_crosshatch() {
+        // Rayas en ambos ejes: cada familia tapa media celda. La intersección
+        // vale un cuarto y solo cuenta con la regla no nula.
+        let mut path = Path::new();
+        for i in 0..8 {
+            let x = i as f64 / 8.0;
+            path.rect(x, 0.0, 1.0 / 16.0, 1.0);
+            path.rect(0.0, x, 1.0, 1.0 / 16.0);
+        }
+        let mut edges = Vec::new();
+        Edges::build(&path, IRect::new(0, 0, 1, 1), &mut edges).unwrap();
+        for (rule, expected) in [(FillRule::NonZero, 0.75), (FillRule::EvenOdd, 0.5)] {
+            let mut flat = Vec::new();
+            Dense::<FINE>::default().band(&edges, std::iter::once(0..edges.len()), (0, 1), 1, rule, &mut flat).unwrap();
+            assert!((flat[0] - expected).abs() < 1e-5, "{flat:?}");
         }
     }
 

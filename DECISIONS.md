@@ -442,3 +442,36 @@ En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el i
 
 **No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
 bandas cargadas tienen uno, más o menos).
+
+## 27-12-2026 · Centro de píxel en sombreados de función
+
+Cuando la CTM es la de la página se conserva la caja y el tamaño en píxeles antes de redondear. Tras deshacer el giro,
+la distancia al borde superior o izquierdo se calcula multiplicando por el lado en puntos y dividiendo por el lado en píxeles.
+El producto de un centro de píxel y un lado entero ordinario es exacto. La traslación de /Matrix se sigue restando antes de
+aplicar su inversa. Una transformación de usuario que siga activa conserva el camino afín.
+
+Oráculo en las cuatro escrituras, diferencia 0,466484 → 0,025718. Medir desde abajo da 0,332382: cambia el último bit
+de la altura aunque se quite el redondeo del recíproco. Se mantiene el orden del PDF en la función.
+
+## 27-12-2026 · Integración de rellenos con muchos cruces
+
+El error de las agujas está en la cobertura de una sola figura. Se mantiene el repaso de conflictos entre figuras.
+En las bandas de al menos cuatro millones de cruces de filas y columnas, si hay al menos 128 por píxel de media,
+se integran 64 sublíneas por eje. En el resto no cambia la resolución. Se cobra el barrido y los cortes en proporción a
+las sublíneas adicionales, y el reparto de aristas una vez. La memoria auxiliar de esa banda se suelta en el acto.
+
+Ovillo, diferencia con 8, 32, 48, 64, 96 y 128 sublíneas por eje en las bandas grandes de la versión 0:
+0,20768, 0,14221, 0,13174, 0,12591, 0,12161 y 0,11876. Con 128 el CLI corta a los 30 s si trabaja un solo hilo.
+Se deja margen con 64, con menos diferencia que 48. La elección es independiente del número de hilos.
+
+## 27-12-2026 · Bordes periódicos en rellenos densos
+
+Un haz paralelo a unas rayas puede muestrearlas siempre en la misma fase. Su varianza observada es cero incluso si pierde
+todas las rayas. Si en el otro haz coinciden las vueltas iniciales y los cortes de todas las sublíneas, se ordenan esos
+cortes una sola vez y se suman los intervalos interiores en unidades de 2⁻³² de píxel. Cada borde aporta 1/(12 L²)
+a la varianza del haz paralelo (fase uniforme y paso 1/L). Se cobra por píxel y por las comparaciones de la ordenación.
+
+Sumar esa estimación a partir de todos los cortes, también los oblicuos, empeoraba el error máximo de la prueba de
+área a 0,0234 y la diferencia de Ovillo a 0,1442 con 48 sublíneas. Además, con 32 dientes por píxel y un cuarto de tinta
+aún salía 0,216 por truncar todos los bordes en las mismas casillas. Integrando los cortes repetidos sale 0,251 en RGB8
+y los dientes tienen el mismo tono en ambas fases y orientaciones.

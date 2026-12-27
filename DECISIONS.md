@@ -446,11 +446,14 @@ bandas cargadas tienen uno, más o menos).
 ### Segunda vuelta (27-12-2026)
 Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
 - **Cada letra se aplana una vez por cuerpo** y sus sellos, uno por parte del píxel, solo la barren (`Letter`): 6799406·2, 7,5 → 5,2.
-- **Bandas de 32 filas y no de 64**: la página espera a la banda más cargada. 1811795·15, 23,0 → 19,8; 1811795·17, 9,9 → 8,1; 1359631·14, 12,6 → 11,5.
+- **Bandas de 16 filas y no de 64**: la página espera a la banda más cargada. Con 32, 1811795·17, 9,9 → 8,1, y con 16 además 1811795·15,
+  23,0 → 16,8 y 1359631·14, 12,6 → 10,8. La suma de las demás no cambia.
 - **Las fuentes del sistema se proyectan** en vez de leerse enteras: abrir un documento japonés que pide Arial Unicode (23 MB) baja 2,7 ms.
   El pico de 0840105·3 no era eso, que sus fuentes van dentro: es la primera ejecución de cada binario, sea cual sea.
 - **No gana, y no está**: adelantar también las figuras altas que se repiten (0760413·23 a 4000 px, dentro del ruido) y aplanar los trazos desde tres
-  operadores en vez de seis (1359631·14, igual).
+  operadores en vez de seis (1359631·14, igual); empezar por las bandas con más trazado (con 16 filas ya da lo mismo); sumar las 29 muestras de una
+  imagen girada en cuatro acumuladores, o de dos en dos canales en 64 bits (1 %: salen las mismas instrucciones por muestra); y no leer un formulario
+  para contar sus `Do` si ninguno de los que tiene a mano tiene otros (3949072·23, 1 %: allí los tienen).
 
 ## 27-12-2026 · Centro de píxel en sombreados de función
 

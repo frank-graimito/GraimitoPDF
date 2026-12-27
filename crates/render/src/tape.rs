@@ -395,7 +395,7 @@ fn shrink(k: usize) -> Matrix {
 /// Filas de salida por banda: hasta 2 MB de lienzo, que caben en la caché, y pocas, porque la página espera a la más
 /// cargada.
 pub(crate) fn band_rows(w: usize, k: usize) -> usize {
-    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 32)
+    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 16)
 }
 
 impl Prepared {
@@ -433,11 +433,11 @@ impl Prepared {
     /// entre los hilos antes de componer. Cada cobertura conserva la caja y los cortes
     /// exactos de la banda. Limitar la memoria por el área, incluso si todo son bordes.
     fn distribute(&mut self, step: i32, height: i32) {
-        if !(1024..=16384).contains(&self.shapes.len()) || height > 128 * step {
+        if !(1024..=16384).contains(&self.shapes.len()) || height > 256 * step {
             return;
         }
         let bands = |b: IRect| (b.y0 / step) as usize..=((b.y1 - 1) / step) as usize;
-        let mut load = [0usize; 128];
+        let mut load = [0usize; 256];
         let mut sum = 0;
         for (path, _, b, how) in self.shapes.iter().flatten() {
             if !b.is_empty() && matches!(how, How::Fill) {

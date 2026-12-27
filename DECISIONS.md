@@ -460,6 +460,10 @@ Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
   (4 por página de media) en el 21 %; en 43 que se miraron con `verdades.py` el error por canal en ellos va de 27,4 a 24,6 contra PDFium y de 14,3 a
   15,7 contra MuPDF, y en las costuras rotas (6347380) de 34 a 0.
 - **Un JPX de muchas teselas también se reparte si va adelantado**: 1811795·14, 25,0 → 16,7; 1922368·87, 11,4 → 8,1.
+- **Un contorno pequeño que se cruza se parte antes de rellenarlo** (`cover`, hasta 128 aristas): el de un trazo se corta en cada esquina, y por eso
+  acababa fila a fila en `Exact::strip`. 1359631·15 (3.300 triángulos rellenos y perfilados), 19,5 → 16,4; la 14, 10,7 → 9,9.
+- **No gana**: aplanar por adelantado también los trazos de 3 a 5 operadores y los triángulos: quita 16 ms de procesador al relleno, pero el repaso
+  vuelve a sacar sus contornos (11 ms más) y con lo anterior sale peor (1359631·15, 18,0; la 14, 10,9).
 - **No gana, y no está**: adelantar también las figuras altas que se repiten (0760413·23 a 4000 px, dentro del ruido) y aplanar los trazos desde tres
   operadores en vez de seis (1359631·14, igual); empezar por las bandas con más trazado (con 16 filas ya da lo mismo); sumar las 29 muestras de una
   imagen girada en cuatro acumuladores, o de dos en dos canales en 64 bits (1 %: salen las mismas instrucciones por muestra); y no leer un formulario

@@ -452,7 +452,12 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
     if edges.len() <= SMALL && serial {
         let mut s = SCRATCH.take().unwrap_or_default();
         sort_edges(edges, &mut s);
-        if settle(edges, rule, &mut s.turns, PAIRS) {
+        // El contorno de un trazo se cruza consigo mismo en cada esquina: partirlo ahí cuesta menos que resolver sus filas.
+        if settle(edges, rule, &mut s.turns, PAIRS)
+            || edges.len() < SEVERAL.start
+                && untangle(edges, 0, &mut s.cuts, PAIRS)
+                && settle(edges, rule, &mut s.turns, PAIRS)
+        {
             s.rows.truncate(0, 0, 0);
             let y0 = lo as usize;
             s.exact.plain(edges, (y0, (hi.ceil() as usize).min(h)), w, &mut s.rows)?;

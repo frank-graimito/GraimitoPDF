@@ -1,10 +1,11 @@
 //! Bandas con tantos cruces que el arreglo exacto no compensa: integración por sublíneas.
 //!
 //! Cada píxel se mide dos veces: con `L` sublíneas horizontales, integradas en toda su longitud, y con `L` verticales.
-//! El corte de cada arista con cada sublínea se calcula en f64 y cae en una de `2^bins` casillas por píxel (256, 512 o
-//! 1024 según lo apretadas que estén las aristas); recorrer las casillas da el número de vueltas sin ordenar nada.
+//! Los cortes de cada arista se calculan en f64 y se agrupan en casillas (256, 512 o 1024 por píxel) para obtener
+//! las vueltas sin ordenar. Si se repiten en todas las sublíneas del haz se integran una sola vez, sin casillas.
 //! Una arista casi paralela a unas sublíneas se mide mal con ellas y bien con las otras: las dos medidas se ponderan por
 //! el inverso de su varianza, estimada con las diferencias entre sublíneas vecinas y suavizada en un entorno.
+//! Los cortes perpendiculares al haz señalan el detalle que puede quedar entre las sublíneas del otro eje.
 use crate::edges::Edge;
 use crate::fill::BAND;
 use gr_base::{FillRule, Result, try_vec};
@@ -111,7 +112,7 @@ impl<const L: usize> Dense<L> {
     }
 
     /// Cobertura de las filas `y0..y1`, densa, en `out` (`w` valores por fila). `ranges`: los trozos de `edges` que
-    /// pueden tocar la banda.
+    /// pueden tocar la banda. Devuelve el trabajo adicional de ordenar cortes.
     pub fn band<R: Iterator<Item = Range<usize>> + Clone>(
         &mut self,
         edges: &[Edge],
@@ -120,7 +121,8 @@ impl<const L: usize> Dense<L> {
         w: usize,
         rule: FillRule,
         out: &mut Vec<f32>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let mut work = 0u64;
         let h = y1 - y0;
         for m in &mut self.maps {
             m.clear();
@@ -192,7 +194,7 @@ impl<const L: usize> Dense<L> {
                 let r = Ray::new::<L>((ya, xa), (yb, xb), w, (h * L) as u32, e.d);
                 self.rays.extend(r.and_then(|r| r.window(c0, c1)));
             }
-            self.pass((c1 - c0, h), &mut beside, (c0, w, false), rule)?;
+            work += self.pass((c1 - c0, h), &mut beside, (c0, w, false), rule)?;
 
             self.rays.clear();
             let (l0, l1) = ((c0 * L) as u32, (c1 * L) as u32);
@@ -210,7 +212,7 @@ impl<const L: usize> Dense<L> {
                 self.rays.extend(r.and_then(|r| r.from(l0)));
             }
             let mut above = std::mem::take(&mut self.above);
-            self.pass((h, c1 - c0), &mut above[c0 * L..c1 * L], (c0, w, true), rule)?;
+            work += self.pass((h, c1 - c0), &mut above[c0 * L..c1 * L], (c0, w, true), rule)?;
             self.above = above;
         }
 
@@ -221,7 +223,7 @@ impl<const L: usize> Dense<L> {
             let (a, b) = (vh[i] + 1e-12, vv[i] + 1e-12);
             ((ch[i] * b + cv[i] * a) / (a + b)).clamp(0.0, 1.0)
         }));
-        Ok(())
+        Ok(work)
     }
 
     /// Mide `nv` líneas de `nu` píxeles de una tesela con `self.rays`. `turns`: vueltas de cada sublínea al entrar y, a
@@ -232,10 +234,11 @@ impl<const L: usize> Dense<L> {
         turns: &mut [i16],
         (x0, w, vertical): (usize, usize, bool),
         rule: FillRule,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let mut work = 0u64;
         let Dense { rays, active, hits, bins, maps, .. } = self;
         let [ch, vh, cv, vv] = maps;
-        let (cov, var, mu, mv) = if vertical { (cv, vv, w, 1) } else { (ch, vh, 1, w) };
+        let (cov, var, other, mu, mv) = if vertical { (cv, vv, vh, w, 1) } else { (ch, vh, vv, 1, w) };
         rays.sort_unstable_by_key(|r| r.l0 / L as u32);
         active.clear();
         let mut next = 0;
@@ -270,12 +273,37 @@ impl<const L: usize> Dense<L> {
             let mut t: Lanes<L> = [0; L];
             t.copy_from_slice(&turns[v * L..(v + 1) * L]);
             for u in 0..nu {
-                let hits = &hits[u * room..u * room + lens[u] as usize];
+                let hits = &mut hits[u * room..u * room + lens[u] as usize];
                 let i = x0 + u * mu + v * mv;
                 if hits.is_empty() {
                     // Uniforme a lo largo de cada sublínea.
                     let c = t.map(|t| if is_in(rule, t) { 1.0 } else { 0.0 });
-                    (cov[i], var[i]) = stats(&c);
+                    let (mean, variance) = stats(&c);
+                    cov[i] = mean;
+                    var[i] += variance;
+                    continue;
+                }
+                // Con las mismas vueltas a la entrada y los mismos cortes, todas dan lo
+                // mismo. Redondear bordes equidistantes puede sesgarlos todos a la vez.
+                if hits.iter().all(|h| h.n as usize == L && h.du == 0) && t.iter().all(|&d| d == t[0]) {
+                    work += hits.len() as u64 * u64::from(1 + hits.len().ilog2());
+                    hits.sort_unstable_by_key(|h| h.u);
+                    let (mut d, mut start, mut ink) = (t[0], 0, 0u64);
+                    for h in hits.iter() {
+                        if is_in(rule, d) {
+                            ink += u64::from(h.u - start);
+                        }
+                        d = d.wrapping_add(h.d);
+                        start = h.u;
+                    }
+                    if is_in(rule, d) {
+                        ink += (1u64 << 32) - u64::from(start);
+                    }
+                    t.fill(d);
+                    cov[i] = ink as f32 / 4294967296.0;
+                    // El otro haz puede caer siempre en la misma fase. Un borde de
+                    // fase uniforme tiene varianza 1/(12 L²) al medirlo con paso 1/L.
+                    other[i] += hits.len() as f32 * (1.0 / (12 * L * L) as f32);
                     continue;
                 }
                 let bits = (hits.len() as u32 * 4).next_power_of_two().trailing_zeros().clamp(8, 10);
@@ -300,11 +328,13 @@ impl<const L: usize> Dense<L> {
                     FillRule::EvenOdd => scan(bins, &mut t, |t| t & 1),
                 };
                 let k = 1.0 / bins.len() as f32;
-                (cov[i], var[i]) = stats(&n.map(|n| n as f32 * k));
+                let (mean, variance) = stats(&n.map(|n| n as f32 * k));
+                cov[i] = mean;
+                var[i] += variance;
             }
             turns[v * L..(v + 1) * L].copy_from_slice(&t);
         }
-        Ok(())
+        Ok(work)
     }
 
     /// Media de las varianzas en una ventana cuadrada, sin salir de la banda.
@@ -380,5 +410,41 @@ fn hits_of<const L: usize>(r: &Ray, end: u32, mut f: impl FnMut(usize, Hit)) {
         f(cell as usize, hit(u, lane + i as u8, k as u8));
         u += r.du * k as i64;
         i += k;
+    }
+}
+
+/// Si todas las sublíneas paralelas a los dientes caen en la misma fase, su
+/// varianza observada es cero aunque pierdan toda la tinta o cubran el hueco.
+#[test]
+fn periodic_teeth_keep_their_area() {
+    use crate::edges::Edges;
+    use gr_base::{IRect, Path};
+
+    for vertical in [true, false] {
+        for teeth in [16, 32] {
+            for phase in [0.0, 0.3] {
+                let mut path = Path::new();
+                let period = 1.0 / teeth as f64;
+                // El borde final cae apenas antes de una casilla: truncarlo desplazaría
+                // todos esos bordes en el mismo sentido.
+                let width = period * 0.25 - 1e-8;
+                for i in 0..16 * teeth {
+                    let p = (i as f64 + phase) * period;
+                    if vertical {
+                        path.rect(p, 0.0, width, 16.0);
+                    } else {
+                        path.rect(0.0, p, 16.0, width);
+                    }
+                }
+                let mut edges = Vec::new();
+                Edges::build(&path, IRect::new(0, 0, 16, 16), &mut edges).unwrap();
+                let mut flat = Vec::new();
+                Dense::<32>::default()
+                    .band(&edges, std::iter::once(0..edges.len()), (0, 16), 16, FillRule::NonZero, &mut flat)
+                    .unwrap();
+                let area = flat[8 * 16 + 8];
+                assert!((area - 0.25).abs() < 0.005, "{teeth}, {phase}, vertical={vertical}: {area}");
+            }
+        }
     }
 }

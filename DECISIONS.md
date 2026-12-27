@@ -434,3 +434,15 @@ las sublíneas adicionales, y el reparto de aristas una vez. La memoria auxiliar
 Ovillo, diferencia con 8, 32, 48, 64, 96 y 128 sublíneas por eje en las bandas grandes de la versión 0:
 0,20768, 0,14221, 0,13174, 0,12591, 0,12161 y 0,11876. Con 128 el CLI corta a los 30 s si trabaja un solo hilo.
 Se deja margen con 64, con menos diferencia que 48. La elección es independiente del número de hilos.
+
+## 27-12-2026 · Bordes periódicos en rellenos densos
+
+Un haz paralelo a unas rayas puede muestrearlas siempre en la misma fase. Su varianza observada es cero incluso si pierde
+todas las rayas. Si en el otro haz coinciden las vueltas iniciales y los cortes de todas las sublíneas, se ordenan esos
+cortes una sola vez y se suman los intervalos interiores en unidades de 2⁻³² de píxel. Cada borde aporta 1/(12 L²)
+a la varianza del haz paralelo (fase uniforme y paso 1/L). Se cobra por píxel y por las comparaciones de la ordenación.
+
+Sumar esa estimación a partir de todos los cortes, también los oblicuos, empeoraba el error máximo de la prueba de
+área a 0,0234 y la diferencia de Ovillo a 0,1442 con 48 sublíneas. Además, con 32 dientes por píxel y un cuarto de tinta
+aún salía 0,216 por truncar todos los bordes en las mismas casillas. Integrando los cortes repetidos sale 0,251 en RGB8
+y los dientes tienen el mismo tono en ambas fases y orientaciones.

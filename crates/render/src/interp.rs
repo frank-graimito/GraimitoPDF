@@ -106,8 +106,8 @@ pub(crate) struct Interp<'a> {
     pub(crate) images: crate::image::Images,
     /// Lo que otros hilos pueden ir haciendo mientras tanto.
     pub(crate) beside: Option<&'a pool::Queue<Errand>>,
-    /// Órdenes de la cinta cuyo contorno ya se ha mandado aplanar, y los últimos trazados.
-    flat: (usize, [usize; 256]),
+    /// Órdenes de la cinta ya miradas para aplanar su contorno, los últimos trazados y lo que falta por mandar.
+    flat: (usize, [usize; 256], Vec<crate::repeat::Todo>),
     /// Transparencia y patrones (group.rs).
     pub(crate) fx: crate::group::Fx,
     /// Mientras se mira si un formulario se puede guardar (repeat.rs) y nada lo impide: si los recursos son suyos.
@@ -169,7 +169,7 @@ impl<'a> Interp<'a> {
             shadings: Default::default(),
             images: Default::default(),
             beside: None,
-            flat: (0, [0; 256]),
+            flat: (0, [0; 256], Vec::new()),
             fx: Default::default(),
             pure: None,
             peak: 0,
@@ -288,7 +288,7 @@ impl<'a> Interp<'a> {
     /// adelanto de `Tape::flats` a escala 1: lo que no salga, o si la escala es otra, se hace allí.
     fn flatten_ahead(&mut self) {
         let Some(beside) = self.beside.filter(|_| self.tape.direct) else { return };
-        let (from, recent) = &mut self.flat;
+        let (from, recent, list) = &mut self.flat;
         *from = (*from).min(self.tape.orders.len()); // la cinta se vacía al cambiar de época
         if self.tape.orders.len() - *from < 64 {
             return;
@@ -299,7 +299,6 @@ impl<'a> Interp<'a> {
             let done = done.clone();
             beside.push(Box::new(move |_| crate::repeat::ahead(list, &done)));
         };
-        let mut list = Vec::new();
         for o in &self.tape.orders[*from..] {
             let at = Arc::as_ptr(&o.path) as usize;
             // Una letra sale muchas veces.
@@ -308,13 +307,14 @@ impl<'a> Interp<'a> {
             if let Some(key) = o.flat_key(&m).filter(|_| !seen) {
                 list.push((key, o.path.clone(), o.shape.clone(), m));
                 if list.len() == 256 {
-                    send(std::mem::take(&mut list));
+                    send(std::mem::take(list));
                 }
             }
         }
         *from = self.tape.orders.len();
-        if !list.is_empty() {
-            send(list);
+        // De una o dos letras nuevas cuesta más el aviso: esperan a las siguientes, y las últimas a `Tape::flats`.
+        if list.iter().map(|w| w.1.len()).sum::<usize>() >= 1024 {
+            send(std::mem::take(list));
         }
     }
 

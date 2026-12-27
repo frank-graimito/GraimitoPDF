@@ -296,8 +296,11 @@ fn tall(path: &Path, m: &gr_base::Matrix) -> bool {
     b.y1 - b.y0 > TALL
 }
 
+/// Una figura que aplanar, con su matriz.
+pub(crate) type Todo = (FlatKey, Arc<Path>, Shape, gr_base::Matrix);
+
 /// Aplana por adelantado las figuras de `list` que harán falta seguro y no estén hechas.
-pub(crate) fn ahead(mut list: Vec<(FlatKey, Arc<Path>, Shape, gr_base::Matrix)>, done: &Ahead) {
+pub(crate) fn ahead(mut list: Vec<Todo>, done: &Ahead) {
     let full = |f: &Flats| f.size > MAX_FLATS.0 || f.known.len() >= MAX_FLATS.1;
     if full(&lock(done)) {
         return;

@@ -589,18 +589,16 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
         }
         let pixels = w * (y1 - y0);
         work += scan(pixels, load) + SHORT * count;
-        let sorted = if load < HUGE {
-            dense.band(edges, near, (y0, y1), w, rule, flat)?
+        if load < HUGE {
+            dense.band(edges, near, (y0, y1), w, rule, flat)?;
         } else if fine && load >= CROSSES * pixels as f64 {
             // Frente a las ocho sublíneas de una banda grande, se repiten los cortes y el
             // barrido de casillas, pero el reparto de aristas se hace una sola vez. Lo cuenta
             // quien lo pide ([`fine_cost`]).
-            Dense::<FINE>::default().band(edges, near, (y0, y1), w, rule, flat)?
+            Dense::<FINE>::default().band(edges, near, (y0, y1), w, rule, flat)?;
         } else {
-            coarse.band(edges, near, (y0, y1), w, rule, flat)?
-        };
-        // Comprobar si se repiten los cortes en cada eje y ordenar los que se integran sin casillas.
-        work = work.saturating_add(EXACT * sorted + 2 * pixels as u64);
+            coarse.band(edges, near, (y0, y1), w, rule, flat)?;
+        }
         for row in flat.chunks_exact(w) {
             for (x, v) in row.iter().enumerate() {
                 rows.run(x, 1, *v as f64);

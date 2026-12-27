@@ -3,7 +3,7 @@
 //!
 //! Se hacen mientras se interpreta, no mientras se dibuja: así cada una se reparte entre los hilos por
 //! bandas, y lo que una necesita de otra ya está hecho cuando le toca.
-use crate::tape::{Prepared, Tape};
+use crate::tape::{Prepared, Tape, band_rows, tall_rows};
 use crate::tile::{MAX_TEXTURE_WORK, Shared, texture_work};
 use gr_base::{Budget, Error, IRect, Matrix, Paint, Point, Result, Rgba, try_vec};
 use gr_comp::Layer;
@@ -406,7 +406,7 @@ pub(crate) struct Strips {
     ready: [Prepared; 2],
     at: (i32, i32),
     size: (i32, i32),
-    /// Filas por franja, contadas desde la primera de la página: si son las de sus bandas, cada una se dibuja una vez.
+    /// Filas por franja si la página aún no ha elegido las de sus bandas, contadas desde la primera.
     rows: i32,
     id: usize,
     work: Budget,
@@ -419,10 +419,10 @@ pub(crate) const STRIPS: usize = 2;
 /// Columnas de una franja que se dibujan juntas: de un fondo casi tapado solo hacen falta las de los lados.
 const COLUMN: usize = 512;
 
-/// La imagen, la franja y sus muestras por columnas (vacías las que nadie ha pedido), con las capas que hicieron falta.
+/// La imagen, la franja, sus filas y sus muestras por columnas (vacías las que nadie ha pedido), con las capas que hicieron falta.
 #[derive(Default)]
 struct Strip {
-    of: (usize, i32),
+    of: (usize, i32, i32),
     columns: Vec<Vec<[u16; 4]>>,
     layers: Vec<Layer>,
     covers: Vec<Layer>,
@@ -444,9 +444,10 @@ impl Strips {
         let all = IRect::new(0, 0, w, h);
         let [first, second] = [&tape, &whole].map(|t| t.prepare(&Matrix::IDENTITY, all, budget));
         let id = ID.fetch_add(1, Ordering::Relaxed);
-        let rows = tape.rows(page, 1, 0) as i32;
-        shared.weight.fetch_add(tape.weight(&Matrix::IDENTITY, &mut Default::default()), Ordering::Relaxed);
-        Ok(Strips { tape, whole, ready: [first?, second?], at, size: (w, h), rows, id, work: texture_work(), shared })
+        let ready = [first?, second?];
+        let rows = tall_rows(page, 1) as i32;
+        shared.weight.fetch_add(ready[0].weight(band_rows(page, 1)), Ordering::Relaxed);
+        Ok(Strips { tape, whole, ready, at, size: (w, h), rows, id, work: texture_work(), shared })
     }
 
     fn draw(&self, area: IRect, strip: &mut Strip) -> Result<()> {
@@ -479,22 +480,25 @@ impl Paint for Strips {
         if !(0..h as i64).contains(&v) || from == to || self.shared.failed.get().is_some() {
             return out.fill([0.0; 4]);
         }
-        let n = y.div_euclid(self.rows);
+        // Con las filas de las bandas de la página, cada una se dibuja una vez.
+        let rows = Some(self.shared.rows.load(Ordering::Relaxed)).filter(|&n| n > 0).unwrap_or(self.rows);
+        let n = y.div_euclid(rows);
         let slot = self.id % STRIPS;
-        let first = n as i64 * self.rows as i64 - self.at.1 as i64;
-        let [top, end] = [first, first + self.rows as i64].map(|v| v.clamp(0, h as i64) as i32);
+        let first = n as i64 * rows as i64 - self.at.1 as i64;
+        let [top, end] = [first, first + rows as i64].map(|v| v.clamp(0, h as i64) as i32);
         let (from, to) = (from as i64 + u, to as i64 + u);
         for c in from as usize / COLUMN..(to as usize).div_ceil(COLUMN) {
             let x0 = c * COLUMN;
             let width = COLUMN.min(w as usize - x0);
-            let hit = DRAWN
-                .with_borrow(|d| d[slot].of == (self.id, n) && d[slot].columns.get(c).is_some_and(|px| !px.is_empty()));
+            let hit = DRAWN.with_borrow(|d| {
+                d[slot].of == (self.id, n, rows) && d[slot].columns.get(c).is_some_and(|px| !px.is_empty())
+            });
             if !hit {
                 // Mientras se dibuja, la memoria no es de nadie: dentro puede haber otras franjas.
                 let mut strip = DRAWN.with_borrow_mut(|d| std::mem::take(&mut d[slot]));
-                if strip.of != (self.id, n) {
+                if strip.of != (self.id, n, rows) {
                     strip.columns.iter_mut().for_each(Vec::clear);
-                    strip.of = (self.id, n);
+                    strip.of = (self.id, n, rows);
                 }
                 let count = (w as usize).div_ceil(COLUMN);
                 strip.columns.resize_with(count.max(strip.columns.len()), Vec::new);
@@ -563,6 +567,10 @@ mod tests {
         let strips =
             Strips::new((tape(false), tape(true)), at, (w as i32, h as i32), 2500, shared.clone(), &work).unwrap();
         for i in 0..400 {
+            // La página elige las filas de sus bandas cuando ya se ha pintado algo.
+            if i == 200 {
+                shared.rows.store(16, Ordering::Relaxed);
+            }
             let (x, y, n) = (i * 37 % 760 - 20, i * 53 % 180 - 12, 1 + i as usize * 29 % 700);
             let (mut a, mut b) = (vec![[9.0; 4]; n], vec![[9.0; 4]; n]);
             whole.row(x, y, &mut a);

@@ -112,7 +112,7 @@ impl<const L: usize> Dense<L> {
     }
 
     /// Cobertura de las filas `y0..y1`, densa, en `out` (`w` valores por fila). `ranges`: los trozos de `edges` que
-    /// pueden tocar la banda. Devuelve el trabajo adicional de ordenar cortes.
+    /// pueden tocar la banda.
     pub fn band<R: Iterator<Item = Range<usize>> + Clone>(
         &mut self,
         edges: &[Edge],
@@ -121,8 +121,7 @@ impl<const L: usize> Dense<L> {
         w: usize,
         rule: FillRule,
         out: &mut Vec<f32>,
-    ) -> Result<u64> {
-        let mut work = 0u64;
+    ) -> Result<()> {
         let h = y1 - y0;
         for m in &mut self.maps {
             m.clear();
@@ -194,7 +193,7 @@ impl<const L: usize> Dense<L> {
                 let r = Ray::new::<L>((ya, xa), (yb, xb), w, (h * L) as u32, e.d);
                 self.rays.extend(r.and_then(|r| r.window(c0, c1)));
             }
-            work += self.pass((c1 - c0, h), &mut beside, (c0, w, false), rule)?;
+            self.pass((c1 - c0, h), &mut beside, (c0, w, false), rule)?;
 
             self.rays.clear();
             let (l0, l1) = ((c0 * L) as u32, (c1 * L) as u32);
@@ -212,7 +211,7 @@ impl<const L: usize> Dense<L> {
                 self.rays.extend(r.and_then(|r| r.from(l0)));
             }
             let mut above = std::mem::take(&mut self.above);
-            work += self.pass((h, c1 - c0), &mut above[c0 * L..c1 * L], (c0, w, true), rule)?;
+            self.pass((h, c1 - c0), &mut above[c0 * L..c1 * L], (c0, w, true), rule)?;
             self.above = above;
         }
 
@@ -223,7 +222,7 @@ impl<const L: usize> Dense<L> {
             let (a, b) = (vh[i] + 1e-12, vv[i] + 1e-12);
             ((ch[i] * b + cv[i] * a) / (a + b)).clamp(0.0, 1.0)
         }));
-        Ok(work)
+        Ok(())
     }
 
     /// Mide `nv` líneas de `nu` píxeles de una tesela con `self.rays`. `turns`: vueltas de cada sublínea al entrar y, a
@@ -234,8 +233,7 @@ impl<const L: usize> Dense<L> {
         turns: &mut [i16],
         (x0, w, vertical): (usize, usize, bool),
         rule: FillRule,
-    ) -> Result<u64> {
-        let mut work = 0u64;
+    ) -> Result<()> {
         let Dense { rays, active, hits, bins, maps, .. } = self;
         let [ch, vh, cv, vv] = maps;
         let (cov, var, other, mu, mv) = if vertical { (cv, vv, vh, w, 1) } else { (ch, vh, vv, 1, w) };
@@ -286,7 +284,6 @@ impl<const L: usize> Dense<L> {
                 // Con las mismas vueltas a la entrada y los mismos cortes, todas dan lo
                 // mismo. Redondear bordes equidistantes puede sesgarlos todos a la vez.
                 if hits.iter().all(|h| h.n as usize == L && h.du == 0) && t.iter().all(|&d| d == t[0]) {
-                    work += hits.len() as u64 * u64::from(1 + hits.len().ilog2());
                     let (ink, d) = repeated(hits, t[0], rule);
                     t.fill(d);
                     cov[i] = ink;
@@ -301,7 +298,7 @@ impl<const L: usize> Dense<L> {
             }
             turns[v * L..(v + 1) * L].copy_from_slice(&t);
         }
-        Ok(work)
+        Ok(())
     }
 
     /// Media de las varianzas en una ventana cuadrada, sin salir de la banda.

@@ -322,8 +322,10 @@ fn separable(mode: Mode) -> bool {
 /// los demás hilos esperan cuesta por todos.
 const ORDER: u64 = 128;
 const EDGE: u64 = 16;
-/// Operadores de una página que ya es pesada ([`Tape::rows`]), y los que vale cada tramo con guiones o de algo que se rehace.
+/// Operadores recorridos con los que una página ya es pesada ([`Prepared::rows`]), los que vale cada uno con guiones o de algo
+/// que se rehace, y los que vale mirar una orden o un grupo.
 const HEAVY: usize = 1 << 20;
+const EACH: usize = 8;
 const DASH: usize = 16;
 /// Operadores desde los que un relleno puede ser tan denso como para afinarlo, tramos de todos ellos hasta los que se mira, en
 /// un solo hilo, y trabajo que se dedica a eso en la página, sumando el de todos los hilos.
@@ -408,8 +410,8 @@ pub(crate) fn band_rows(w: usize, k: usize) -> usize {
     tall_rows(w, k).min(16)
 }
 
-/// Y cuando cada banda rehace trazos enormes: cuatro veces menos bandas.
-fn tall_rows(w: usize, k: usize) -> usize {
+/// Y si la página es pesada: cuatro veces menos bandas.
+pub(crate) fn tall_rows(w: usize, k: usize) -> usize {
     ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 64)
 }
 
@@ -444,19 +446,40 @@ impl Prepared {
         one.then(|| lists.get((area.y0 / step) as usize)).flatten().map(|l| &l[..])
     }
 
-    /// Operadores de las figuras que no se guardan: cada banda que las toca las hace enteras otra vez.
-    fn redone(&self) -> usize {
-        let later = |s: &Ready| if let Ok((.., How::Later(n))) = s { *n } else { 0 };
-        self.shapes.iter().map(later).sum::<usize>() + self.masks.values().map(Prepared::redone).sum::<usize>()
+    /// Filas por banda. Con pocas la página espera menos a la más cargada, pero cada una vuelve a recorrer todo lo que la toca:
+    /// si con las bajas, contando lo de los mosaicos (`strips`), es mucho, altas.
+    fn rows(&self, w: usize, k: usize, strips: usize) -> usize {
+        let low = band_rows(w, k);
+        if self.weight(low * k) + strips > HEAVY { tall_rows(w, k) } else { low }
+    }
+
+    /// Operadores que recorren entre todas las bandas de `step` filas.
+    pub(crate) fn weight(&self, step: usize) -> usize {
+        let one = |s: &Ready| match s {
+            Ok((path, _, b, how)) if !b.is_empty() => {
+                let ops = match how {
+                    How::Later(n) => DASH * n,
+                    How::Dashed(d) => DASH * d.2,
+                    _ => path.len(),
+                };
+                (EACH + ops) * ((b.y1 - 1) as usize / step - b.y0 as usize / step + 1)
+            }
+            _ => 0,
+        };
+        // Los grupos los abren y cierran todas.
+        EACH * self.groups.len() * self.page.height().div_ceil(step)
+            + self.shapes.iter().map(one).sum::<usize>()
+            + self.masks.values().map(|m| m.weight(step)).sum::<usize>()
     }
 
     /// Afina los rellenos más densos si entre todos no pasan de [`EXTRA`], que va aparte del trabajo de la página: afinar no
     /// puede perder una que sin eso cabe.
-    fn deepen(&mut self, step: usize, budget: &Budget) -> Result<()> {
+    fn deepen(&mut self, orders: &[Order], step: usize, budget: &Budget) -> Result<()> {
         let (mut dense, mut pieces, mut extra) = (Vec::new(), 0, vec![0u64; self.page.height().div_ceil(step)]);
         for (i, shape) in self.shapes.iter().enumerate() {
             let Ok((path, _, area, How::Fill | How::Split(_))) = shape else { continue };
-            if path.len() < CROWDED {
+            // El contorno de un trazo así de cargado sale lleno también con pocas.
+            if path.len() < CROWDED || !matches!(orders[i].shape, Shape::Fill(_)) {
                 continue;
             }
             pieces += gr_raster::pieces(path, &Matrix::IDENTITY);
@@ -732,41 +755,17 @@ impl Tape {
         self.replay_on(Vec::new(), w, h, k, budget)
     }
 
-    /// Filas por banda. Con pocas la página espera menos a la más cargada, pero cada una vuelve a leer todo lo que la toca, y
-    /// a hacer los guiones y las `redone` operaciones de lo que no se guarda: en una página pesada, o con mosaicos pesados, 64.
-    pub(crate) fn rows(&self, w: usize, k: usize, redone: usize) -> usize {
-        let m = Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0);
-        let strips = self.shared.as_ref().map_or(0, |s| s.weight.load(Relaxed));
-        if DASH * redone + self.weight(&m, &mut HashSet::new()) + strips > HEAVY {
-            tall_rows(w, k)
-        } else {
-            band_rows(w, k)
-        }
-    }
-
-    /// Operadores de todas las órdenes, con cada máscara una vez: `seen` son las ya contadas.
-    pub(crate) fn weight(&self, m: &Matrix, seen: &mut HashSet<*const crate::state::SoftMask>) -> usize {
-        let whole = |o: &Order| match &o.shape {
-            Shape::Stroke(s) if !s.dash.is_empty() => DASH * gr_raster::pieces(&o.path, &o.ctm.then(m)),
-            _ => o.path.len(),
-        };
-        let mut n = self.orders.iter().map(whole).sum::<usize>();
-        for mask in self.blends().filter_map(|b| b.smask.as_ref()) {
-            if seen.insert(Arc::as_ptr(mask)) {
-                n += mask.tape.weight(m, seen);
-            }
-        }
-        n
-    }
-
     /// Como [`Tape::replay`], en la memoria de `out`, que llega vacío.
     pub(crate) fn replay_on(&self, mut out: Vec<u8>, w: usize, h: usize, k: usize, budget: &Budget) -> Result<Vec<u8>> {
         let page = IRect::new(0, 0, (w * k) as i32, (h * k) as i32);
         let mut pre = self.prepare(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0), page, budget)?;
         let back = shrink(k);
-        let rows = self.rows(w, k, pre.redone());
+        let rows = pre.rows(w, k, self.shared.as_ref().map_or(0, |s| s.weight.load(Relaxed)));
+        if let Some(s) = &self.shared {
+            s.rows.store((rows * k) as i32, Relaxed);
+        }
         pre.distribute((rows * k) as i32, page.y1);
-        pre.deepen(rows * k, budget)?;
+        pre.deepen(&self.orders, rows * k, budget)?;
         pre.index((rows * k) as i32, page.y1);
         // Cada banda es dueña de sus filas RGB. El cierre compartido del pool
         // toma cada trozo una sola vez, sin copiar al reunir los resultados.
@@ -1570,7 +1569,7 @@ mod tests {
             let tape = Tape { orders: vec![dense(lines); figures], ..Tape::default() };
             let budget = Budget::new(1 << 30, 1 << 40);
             let mut pre = tape.prepare(&Matrix::IDENTITY, page, &budget).unwrap();
-            pre.deepen(step, &budget).unwrap();
+            pre.deepen(&tape.orders, step, &budget).unwrap();
             pre.shapes.iter().filter(|s| matches!(s, Ok((.., How::Fine)))).count()
         };
         // Bandas altas, pocas líneas y demasiadas figuras para un solo hilo.
@@ -1583,21 +1582,25 @@ mod tests {
         assert!(coarse.1 == deep.1 && coarse.0.values != deep.0.values);
     }
 
-    /// Una página pesada, también si lo es por una máscara o un mosaico, va en bandas altas.
+    /// Una página pesada, también si lo es por una máscara o un mosaico, va en bandas altas; las figuras bajas no cuentan en
+    /// las que no tocan.
     #[test]
     fn heavy_pages_go_in_tall_bands() {
-        let mut path = Path::new();
-        (0..14_000).for_each(|i| path.rect(0.0, (i % 200) as f64, 1000.0, 0.5));
-        let order = |shape, blend| Order {
-            path: Arc::new(path.clone()),
-            shape,
-            ctm: Matrix::IDENTITY,
-            paint: Arc::new(Solid([1.0; 4])),
-            blend,
-            clip: None,
+        let order = |shape, high: usize, blend| {
+            let mut path = Path::new();
+            (0..14_000).for_each(|i| path.rect(0.0, (i % high) as f64, 1000.0, 0.5));
+            Order {
+                path: Arc::new(path),
+                shape,
+                ctm: Matrix::IDENTITY,
+                paint: Arc::new(Solid([1.0; 4])),
+                blend,
+                clip: None,
+            }
         };
+        let one = |order| Tape { orders: vec![order], ..Tape::default() };
         let dash = || StrokeStyle { dash: vec![1.0].into(), ..StrokeStyle::default() };
-        let dashed = || Tape { orders: vec![order(Shape::Stroke(dash()), Blend::NORMAL)], ..Tape::default() };
+        let dashed = || one(order(Shape::Stroke(dash()), 200, Blend::NORMAL));
         let mask = crate::state::SoftMask {
             depth: 1,
             orders: 1,
@@ -1609,14 +1612,16 @@ mod tests {
             transfer: Vec::new(),
         };
         let blend = Blend { smask: Some(Arc::new(mask)), ..Blend::NORMAL };
-        let fill = |blend| Tape { orders: vec![order(Shape::Fill(FillRule::NonZero), blend)], ..Tape::default() };
+        let fill = |high, blend| one(order(Shape::Fill(FillRule::NonZero), high, blend));
+        let rows = |tape: Tape, strips| {
+            let budget = Budget::new(1 << 30, 1 << 40);
+            let ready = tape.prepare(&Matrix::IDENTITY, IRect::new(0, 0, 1000, 1000), &budget).unwrap();
+            ready.rows(1000, 1, strips)
+        };
         let (tall, low) = (tall_rows(1000, 1), band_rows(1000, 1));
         assert!(tall > low);
-        let shared: Arc<crate::tile::Shared> = Arc::default();
-        shared.weight.store(HEAVY, Relaxed);
-        let tiled = Tape { shared: Some(shared), ..fill(Blend::NORMAL) };
-        let tapes = [dashed(), fill(blend), tiled, fill(Blend::NORMAL)];
-        assert_eq!(tapes.map(|t| t.rows(1000, 1, 0)), [tall, tall, tall, low]);
+        assert_eq!([rows(fill(200, Blend::NORMAL), 0), rows(fill(200, Blend::NORMAL), HEAVY)], [low, tall]);
+        assert_eq!([dashed(), fill(200, blend), fill(1000, Blend::NORMAL)].map(|t| rows(t, 0)), [tall; 3]);
     }
 
     /// Quitar el hueco deja lo demás igual, también dentro de un tramo con valores.

@@ -37,6 +37,10 @@ const SHARE: usize = 1 << 11;
 /// Trabajo del repaso por píxel de la banda (la unidad es componer una muestra). Pasado de ahí la banda se
 /// queda como salió a escala 1: es lo que costaría componerla entera cuatro veces a 8 × 8.
 const CAP: u64 = 8 * N as u64;
+/// Trabajo del repaso de toda la página si sus bandas son bajas: lo que cuesta [`CAP`] en cuatro millones de píxeles.
+const PAGE: u64 = 1 << 31;
+/// Operadores de una figura sencilla.
+const SHORT: usize = 512;
 /// Lo que puede separarse del área exacta la cuenta de muestras de una figura con dos bordes rectos en el píxel
 /// (una tira, una esquina): 1/16 por borde.
 const TRUST: f32 = 1.0 / 8.0 + 1e-4;
@@ -154,8 +158,15 @@ pub(super) fn refine(
     let area = layers[0].area();
     let Some(found) = layers[0].conflicts() else { return Ok(()) };
     let Conflicts { marks, under, events, .. } = &found;
-    // En una banda baja, los bordes que se pisan pueden estar todos juntos.
-    let cap = CAP * (area.width() * area.height().max(64)) as u64;
+    let (w, h) = (area.width(), area.height());
+    let mut cap = CAP * (w * h) as u64;
+    // En una banda baja, los bordes que se pisan pueden estar todos juntos: lo de 64 filas, si pueden gastarlo todas. Con una
+    // figura de miles de líneas no: ahí las muestras dan ruido, y el área no.
+    let short = |i: usize| tape.orders[i].path.len() <= SHORT;
+    let all = || (0..tape.orders.len()).all(short);
+    if pre.within(area).map_or_else(all, |l| l.iter().all(|&i| short(i as usize))) {
+        cap = cap.max((CAP * (w * 64) as u64).min(PAGE / pre.page.height().div_ceil(h) as u64));
+    }
     // Cada borde sobre el de otra figura es, como poco, una figura más que componer en ese píxel.
     if marks.is_empty() || events.saturating_mul(N as u64) > cap {
         return Ok(());

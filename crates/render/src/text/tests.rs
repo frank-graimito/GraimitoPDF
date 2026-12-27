@@ -578,12 +578,12 @@ fn flattened_letters_are_counted() {
     let line = |i: usize| format!("BT /F 12.{i:03} Tf 1 {i} Td (a{}) Tj ET ", "b".repeat(63));
     let content = (0..20).map(line).collect::<String>();
     it.run(content.as_bytes(), page.resources.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
-    let drawn = it.text.stamps.drawn;
-    assert!(drawn >= 20 * gr_raster::Flat::MOST, "{drawn}");
-    // Al cobrarlas se dan por soltadas: que no quede ninguna guardada.
-    assert!(!it.text.stamps.letters.is_empty());
-    it.text.stamps.hold(run::MOST_DRAWN, &budget).unwrap();
-    assert!(it.text.stamps.letters.is_empty() && it.text.stamps.drawn == 0);
+    let flats = it.text.stamps.flats;
+    assert!(flats >= 20 * gr_raster::Flat::MOST, "{flats}");
+    // Pasado el tope, las letras nuevas se dibujan sin aplanarlas.
+    it.text.stamps.flats = run::MOST_FLATS;
+    it.run(line(20).as_bytes(), page.resources.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
+    assert!(it.text.stamps.flats > run::MOST_FLATS);
 }
 
 /// Un programa Type 1 con una letra, la `a`, de 90 tramos que cruzan de lado a lado su caja: rellenarla cuesta cientos de

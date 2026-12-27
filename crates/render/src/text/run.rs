@@ -37,7 +37,7 @@ const ERRAND: u64 = 1 << 18;
 pub(super) const MOST_AHEAD: u64 = 1 << 28;
 
 /// Una letra a un cuerpo: aplanarla no depende de en qué parte del píxel caiga.
-pub(super) struct Letter {
+struct Letter {
     path: Arc<Path>,
     /// Lo que cuesta cada sello ([`price`]).
     price: u64,
@@ -155,6 +155,8 @@ pub(super) fn price(path: &Path, m: &Matrix, sides: f64) -> u64 {
 
 /// Bytes de contornos que retiene la cinta sin contarlos.
 pub(super) const MOST_DRAWN: usize = 512 << 20;
+/// Y los de las letras aplanadas de una página, por alto.
+pub(super) const MOST_FLATS: usize = 128 << 20;
 
 type Key = (u32, u64, u64);
 
@@ -166,7 +168,7 @@ pub(super) struct Stamps {
     tiny: bool,
     widths: HashMap<u32, (f64, f64)>,
     /// Las ya vistas.
-    pub(super) letters: HashMap<u32, Arc<Letter>>,
+    letters: HashMap<u32, Arc<Letter>>,
     pub(super) last: Option<(Line, f64, Strip)>,
     pixels: usize,
     pub(super) fonts: super::Fonts,
@@ -175,7 +177,9 @@ pub(super) struct Stamps {
     outlines: HashMap<(usize, u32), Option<Arc<Path>>>,
     segments: usize,
     /// Bytes de los que se han sacado desde la última vez que se contaron.
-    pub(super) drawn: usize,
+    drawn: usize,
+    /// Los de las letras aplanadas ([`MOST_FLATS`]).
+    pub(super) flats: usize,
     /// Trabajo de los sellos: el de cada franja de la página, el de todas y lo que ya se ha cobrado.
     rows: HashMap<i32, u64>,
     pub(super) work: u64,
@@ -213,22 +217,12 @@ impl Stamps {
         // mucho, y cierra una sola época. Hacen falta trece millones de segmentos, y sin repetir letra.
         let bytes = SEGMENT as usize * n;
         self.fonts.size += bytes;
-        self.hold(bytes, budget)?;
-        self.outlines.insert((owner, gid), drawn.path.clone());
-        Ok(drawn.path)
-    }
-
-    /// Apunta `bytes` de letras que retiene la cinta.
-    pub(super) fn hold(&mut self, bytes: usize, budget: &Budget) -> Result<()> {
-        self.drawn = self.drawn.saturating_add(bytes);
+        self.drawn += bytes;
         if self.drawn > MOST_DRAWN {
-            // Se da por soltado al cerrar la época: que no lo retenga nadie más.
-            self.letters.clear();
-            self.cache.clear();
-            (self.last, self.pixels) = (None, 0);
             budget.take(std::mem::take(&mut self.drawn) as u64)?;
         }
-        Ok(())
+        self.outlines.insert((owner, gid), drawn.path.clone());
+        Ok(drawn.path)
     }
 
     /// Cobra un sello de la fila `y`, que da `work`: como `Budget::spread`, lo de la franja más cargada o la cuarta parte de
@@ -403,9 +397,10 @@ impl Run {
                 Some(letter) => letter.clone(),
                 None => {
                     let price = price(&path, &fine(&path.bounds().transform(&m), &m).1, 1.);
-                    // Aplanada se queda en la cinta, una por cuerpo: como los contornos, se cuenta de golpe.
-                    stamps.hold((price as usize / EDGE as usize * Flat::EDGE).min(Flat::MOST), budget)?;
-                    let letter = Arc::new(Letter { path, price, flat: OnceLock::new() });
+                    // Aplanada se queda en la cinta, una por cuerpo. Las que ya no caben se rellenan como cualquier figura.
+                    stamps.flats += (price as usize / EDGE as usize * Flat::EDGE).min(Flat::MOST);
+                    let flat = if stamps.flats > MOST_FLATS { (None, 0).into() } else { OnceLock::new() };
+                    let letter = Arc::new(Letter { path, price, flat });
                     stamps.letters.insert(gid, letter.clone());
                     letter
                 }

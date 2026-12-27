@@ -2,7 +2,7 @@
 use crate::dense::Dense;
 use crate::edges::{Edge, Edges, Ends};
 use crate::exact::{Exact, PAIRS, Rows, settle, untangle};
-use gr_base::{Coverage, Error, FillRule, IRect, Matrix, Path, Point, Result, Seg, pool};
+use gr_base::{Coverage, Error, FillRule, IRect, Path, Point, Result, Seg, pool};
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
@@ -25,8 +25,6 @@ const HUGE: f64 = 4e6;
 /// en ambos ejes. Afinar solo ahí, sin aumentar la rejilla del compositor, y solo con [`fill_fine`]: cuesta ocho veces más.
 const CROSSES: f64 = 128.0;
 const FINE: usize = 64;
-/// Aristas de una página entera que se admite tener para saber lo que cuesta: 160 MB.
-const MOST_EDGES: usize = 1 << 22;
 /// Trabajo (filas y columnas que recorren las aristas) por debajo del cual no se reparte.
 const SERIAL: f64 = 30_000.0;
 /// Aristas hasta las que se prueba si el contorno es simple (glifos, figuras sueltas).
@@ -117,48 +115,40 @@ pub fn fill_fine(path: &Path, rule: FillRule, area: IRect) -> Result<Coverage> {
     if area.is_empty() { blank(area) } else { outline(std::iter::once(path), rule, area, true) }
 }
 
-/// Trabajo que [`fill_fine`] añade al de [`fill`] en cada banda de `step` filas al dibujar lo que cae en `area`, más o menos.
-/// Vacío si no lo añade en ninguna.
-pub fn fine_cost(path: &Path, area: IRect, step: usize) -> Vec<u64> {
-    // Casi ningún trazado llega, ni sumando los lados que unen sus puntos.
-    let (mut all, mut from) = (0.0, Point::default());
-    let mut side = |p: Point| {
-        all += (p.x - from.x).abs() + (p.y - from.y).abs();
-        from = p;
-    };
-    path.segs().for_each(|s| match s {
-        Seg::Move(p) | Seg::Line(p) => side(p),
-        Seg::Curve(a, b, p) => [a, b, p].into_iter().for_each(&mut side),
-        Seg::Close => {}
+/// Trabajo que [`fill_fine`] añade al de [`fill`] al rellenar `area` por bandas de `step` filas, [`BAND`] o menos. Es lo que
+/// cuesta de verdad, así que quien lo pide lo cuenta aparte: `fill_fine` no lo suma a [`spent`].
+pub fn fine_cost(path: &Path, area: IRect, step: usize) -> u64 {
+    // Casi ningún trazado llega, ni sumando los lados que unen sus puntos y otro tanto por los que lo cierran.
+    let far = |(all, from): (f64, Point), p: Point| (all + (p.x - from.x).abs() + (p.y - from.y).abs(), p);
+    let (all, _) = path.segs().fold((0.0, Point::default()), |at, s| match s {
+        Seg::Move(p) => (at.0, p),
+        Seg::Line(p) => far(at, p),
+        Seg::Curve(a, b, p) => far(far(far(at, a), b), p),
+        Seg::Close => at,
     });
-    // Ni cabe siempre entero: por bandas, sus curvas se parten mucho menos.
-    if area.is_empty() || 2.0 * all < HUGE || crate::pieces(path, &Matrix::IDENTITY) > MOST_EDGES {
-        return Vec::new();
-    }
     let mut edges = Vec::new();
-    if Edges::add(path, area, &mut edges, &mut Vec::new()).is_err() {
-        return Vec::new();
+    if area.is_empty() || 2.0 * all < HUGE || Edges::add(path, area, &mut edges, &mut Vec::new()).is_err() {
+        return 0;
     }
     let n = merge(&mut edges);
+    spend(SORT * edges.len() as u64);
     let (top, h) = (area.y0 as usize, area.height());
     let mut load = vec![0.0; (top + h).div_ceil(step)];
-    let mut steps = 0;
     for e in &edges[..n] {
         let (y0, y1) = (e.y0 + top as f64, e.y1.min(h as f64) + top as f64);
         let slope = (e.x1 - e.x0).abs() / (e.y1 - e.y0).max(1e-300);
-        for b in y0 as usize / step..(y1.ceil() as usize).div_ceil(step) {
+        let last = (y1.ceil() as usize).div_ceil(step);
+        for (b, load) in load.iter_mut().enumerate().take(last).skip(y0 as usize / step) {
             let dy = y1.min(((b + 1) * step) as f64) - y0.max((b * step) as f64);
-            load[b] += dy * (1.0 + slope);
-            steps += 1;
+            *load += dy * (1.0 + slope);
         }
     }
-    spend(SORT * edges.len() as u64 + 4 * steps);
     let cost = |(b, &load): (usize, &f64)| {
         let pixels = area.width() * (((b + 1) * step).min(top + h) - (b * step).max(top));
         if load < HUGE.max(CROSSES * pixels as f64) { 0 } else { (FINE / 8 - 1) as u64 * scan(pixels, load) }
     };
     // Las bandas de antes de `area` no tienen nada.
-    load.iter().enumerate().skip(top / step).map(cost).collect()
+    load.iter().enumerate().skip(top / step).map(cost).sum()
 }
 
 /// Barrer una banda densa.
@@ -540,7 +530,8 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
         sizes.push(n);
         rest = z;
     }
-    let many = sizes.iter().sum::<usize>() >= MANY;
+    // Al mirar lo que cuesta afinar se han fundido.
+    let many = fine || sizes.iter().sum::<usize>() >= MANY;
     each(groups.len(), &|i| {
         let mut g = groups[i].lock().unwrap_or_else(PoisonError::into_inner);
         if many {
@@ -592,14 +583,13 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
             }
         }
         let pixels = w * (y1 - y0);
-        let scan = scan(pixels, load);
-        work += scan + SHORT * count;
+        work += scan(pixels, load) + SHORT * count;
         let sorted = if load < HUGE {
             dense.band(edges, near, (y0, y1), w, rule, flat)?
         } else if fine && load >= CROSSES * pixels as f64 {
             // Frente a las ocho sublíneas de una banda grande, se repiten los cortes y el
-            // barrido de casillas, pero el reparto de aristas se hace una sola vez.
-            work = work.saturating_add(scan.saturating_mul((FINE / 8 - 1) as u64));
+            // barrido de casillas, pero el reparto de aristas se hace una sola vez. Lo cuenta
+            // quien lo pide ([`fine_cost`]).
             Dense::<FINE>::default().band(edges, near, (y0, y1), w, rule, flat)?
         } else {
             coarse.band(edges, near, (y0, y1), w, rule, flat)?

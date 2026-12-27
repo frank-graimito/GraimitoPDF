@@ -139,8 +139,10 @@ impl Switch {
         };
         Some(Self { types, kind, count, prev: 1, current: 0, remaining })
     }
-    fn next(&mut self, b: &mut Bits) -> Option<usize> {
+    /// El tipo de lo que toca. Suma a `cost` los cambios de tipo, que puede haber uno por letra.
+    fn next(&mut self, b: &mut Bits, cost: &mut u64) -> Option<usize> {
         if self.remaining == 0 {
+            *cost += 20;
             let next = match self.kind.read(b)? {
                 0 => self.prev,
                 1 => (self.current + 1) % self.types,
@@ -303,14 +305,17 @@ fn compressed(
     let limit = end.min(limit);
     while out.data.len() < end {
         out.cost += 50;
+        if out.cost > MAX_COST {
+            return None;
+        }
         let old = (out.data.len(), b.pos);
-        let cmd = cc[commands.next(b)?].read(b)?;
+        let cmd = cc[commands.next(b, &mut out.cost)?].read(b)?;
         let (i, c) =
             [(0, 0), (0, 8), (0, 0), (0, 8), (8, 0), (8, 8), (0, 16), (16, 0), (8, 16), (16, 8), (16, 16)][cmd / 64];
         let insert = length(b, &INSERT, i + ((cmd >> 3) & 7), 0)?;
         let copy = length(b, &COPY, c + (cmd & 7), 2)?;
         for _ in 0..insert {
-            let group = literals.next(b)?;
+            let group = literals.next(b, &mut out.cost)?;
             let index = ml[64 * group + context(&out.data, modes[group])];
             out.append(&[lc[index as usize].read(b)? as u8], limit)?;
         }
@@ -320,7 +325,7 @@ fn compressed(
         let code = if cmd < 128 {
             0
         } else {
-            let index = md[4 * distances.next(b)? + (copy - 2).min(3)];
+            let index = md[4 * distances.next(b, &mut out.cost)? + (copy - 2).min(3)];
             dc[index as usize].read(b)?
         };
         let d = distance(b, code, recent, direct, post)?;
@@ -367,7 +372,6 @@ fn decode(b: &mut Bits, out: &mut Decoded, limit: usize) -> Option<()> {
     loop {
         out.cost += 10;
         if out.cost > MAX_COST {
-            out.cost = UNPAYABLE;
             return None;
         }
         let last = b.take(1)? != 0;
@@ -414,5 +418,8 @@ fn decode(b: &mut Bits, out: &mut Decoded, limit: usize) -> Option<()> {
 pub fn brotli(data: &[u8], max_out: usize) -> Decoded {
     let mut out = Decoded::default();
     out.complete = decode(&mut Bits { data, pos: 0 }, &mut out, max_out).is_some();
+    if out.cost > MAX_COST {
+        out.cost = UNPAYABLE;
+    }
     out
 }

@@ -458,6 +458,10 @@ impl<'a> InflateReader<'a> {
         reader.decoder.cost = self.decoder.cost;
         reader
     }
+    /// Lo de [`Decoded::cost`], de lo leído hasta ahora.
+    fn cost(&self) -> u64 {
+        if self.decoder.cost > self.most { UNPAYABLE } else { self.decoder.cost }
+    }
     pub fn complete(&self) -> bool {
         self.valid && !self.damaged && self.start == self.end
     }
@@ -533,7 +537,7 @@ fn collect(mut reader: InflateReader) -> Decoded {
         out.data.extend_from_slice(bytes);
     }
     out.complete = reader.complete();
-    out.cost = if reader.decoder.cost > reader.most { UNPAYABLE } else { reader.decoder.cost };
+    out.cost = reader.cost();
     out
 }
 
@@ -543,14 +547,16 @@ pub fn inflate(data: &[u8], max_out: usize) -> Decoded {
 }
 
 /// Verifica el flujo por trozos sin retener la salida. Devuelve si está
-/// completo, los bytes leídos (incluido Adler si hay zlib) y los producidos.
+/// completo, los bytes leídos (incluido Adler si hay zlib) y lo que ha costado:
+/// un nanosegundo por byte producido y lo de sus bloques, como en [`Decoded::cost`].
 pub fn inflate_counted(data: &[u8], max_out: usize) -> (bool, usize, usize) {
-    let mut r = InflateReader::new(data, max_out);
+    let mut r = InflateReader::open(data, max_out, MAX_COST);
     let mut produced = 0;
     while let Some(bytes) = r.next_chunk() {
         produced += bytes.len();
     }
-    (r.complete(), r.bits.pos.div_ceil(8), produced)
+    let blocks = usize::try_from(r.cost()).unwrap_or(usize::MAX / 2);
+    (r.complete(), r.bits.pos.div_ceil(8), produced + blocks)
 }
 
 #[test]
@@ -593,6 +599,7 @@ fn blocks_without_output() {
     let data = repeat(unit, 90, 100);
     let all = inflate(&data, 9);
     assert!(all.data.is_empty() && all.cost > 100 * 4000, "{}", all.cost);
+    assert_eq!(inflate_counted(&data, 9).2 as u64, all.cost);
     assert_eq!(collect(InflateReader::open(&data, 9, 10 * 4000)).cost, UNPAYABLE);
 }
 

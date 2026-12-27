@@ -99,6 +99,26 @@ fn prediction() {
     }
     assert_eq!(predictor(&input, p).data, expected);
 }
+/// Lo que se cobra por deshacer filas va por su tipo: las baratas, que son casi todas, casi nada.
+#[test]
+fn prediction_costs_by_row() {
+    let p = PredictorParams { predictor: 15, colors: 3, bits_per_component: 8, columns: 1000 };
+    let cost = |kind: u8| {
+        let mut d = vec![0; 3001 * 100];
+        d.iter_mut().step_by(3001).for_each(|v| *v = kind);
+        10 * predictor(&d, p).cost / d.len() as u64
+    };
+    assert!((0..3).all(|k| cost(k) < 3) && (3..5).all(|k| (10..20).contains(&cost(k))));
+}
+/// Treinta mil letras y en cada una cambia el tipo de bloque: ocupan seis bits, pero cuestan por seis.
+#[test]
+fn brotli_switches_cost() {
+    let mut d = vec![0; 22519];
+    d[..18].copy_from_slice(&[240, 82, 39, 42, 10, 4, 0, 56, 13, 18, 34, 50, 34, 240, 11, 192, 157, 3]);
+    d[22518] = 6;
+    let out = brotli(&d, 1 << 20);
+    assert!(out.complete && out.data == vec![b' '; 30_000] && out.cost > 20 * 30_000, "{}", out.cost);
+}
 #[test]
 fn mutations() {
     let z = &[120, 156, 75, 76, 74, 78, 164, 18, 2, 0, 67, 89, 28, 183];

@@ -31,17 +31,12 @@ impl From<&PredictorParams> for PredictorParams {
     }
 }
 
+/// El vecino más parecido a `a + b - c`; si empatan, `a` y luego `b`. Sin saltos: con ruido, ninguno se acierta.
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let x = b as i16 - c as i16;
-    let y = a as i16 - c as i16;
-    let z = (x + y).abs();
-    if x.abs() <= y.abs().min(z) {
-        a
-    } else if y.abs() <= z {
-        b
-    } else {
-        c
-    }
+    let (lo, hi) = (a.min(b), a.max(b));
+    let t = 3 * c as i16 - a as i16 - b as i16;
+    let v = if t <= lo as i16 { hi } else { c };
+    if t >= hi as i16 { lo } else { v }
 }
 /// Reconstruye una fila PNG in situ. Una fila anterior vacía equivale a ceros.
 pub fn png_row(kind: u8, row: &mut [u8], prev: &[u8], stride: usize) -> bool {
@@ -80,6 +75,14 @@ fn png_rest(kind: u8, row: &mut [u8], prev: &[u8], stride: usize, done: usize) -
         2 => {
             for (v, &b) in row[done..].iter_mut().zip(prev.get(done..).unwrap_or(&[])) {
                 *v = v.wrapping_add(b)
+            }
+        }
+        // Con píxeles de un byte manda la vuelta por la memoria: el de la izquierda y el de encima van en registros.
+        4 if stride == 1 && done == 0 && !prev.is_empty() => {
+            let (mut a, mut c) = (0, 0);
+            for (v, &b) in row.iter_mut().zip(prev) {
+                *v = v.wrapping_add(paeth(a, b, c));
+                (a, c) = (*v, b);
             }
         }
         3 | 4 => {
@@ -232,12 +235,15 @@ pub fn predictor(data: &[u8], params: impl Into<PredictorParams>) -> Decoded {
     let Some(bits) = samples.checked_mul(p.bits_per_component) else { return result };
     let width = bits.div_ceil(8);
     let stride = (p.colors * p.bits_per_component).div_ceil(8);
-    let len = data.len() as u64;
-    // Tres nanosegundos por fila, que puede ser de un byte.
-    let lines = 3 * (len / width as u64);
     if p.predictor == 2 {
-        // Con muestras de menos de un byte se va una a una.
-        result.cost = if p.bits_per_component < 8 { 16 / p.bits_per_component as u64 * len } else { len } + lines;
+        let len = data.len() as u64;
+        // Con muestras de menos de un byte se va una a una. Y cinco nanosegundos por fila, que puede ser de un byte.
+        let each = match p.bits_per_component {
+            8 => len / 4,
+            16 => len,
+            bits => 28 / bits as u64 * len,
+        };
+        result.cost = each + 5 * (len / width as u64);
         if result.append(data, data.len()).is_none() {
             return result;
         }
@@ -246,9 +252,14 @@ pub fn predictor(data: &[u8], params: impl Into<PredictorParams>) -> Decoded {
         }
         result.complete = data.len().is_multiple_of(width);
     } else if (10..=15).contains(&p.predictor) {
-        result.cost = 2 * len + lines;
         let pitch = width + 1;
-        let n = data.chunks(pitch).take_while(|r| r[0] <= 4).count();
+        // Lo que cuesta un byte de cada tipo de fila, en dieciseisavos de nanosegundo: Average y Paeth van uno a uno.
+        let slow = if stride <= 2 { 32 } else { 16 };
+        let mut n = 0usize;
+        for r in data.chunks(pitch).take_while(|r| r[0] <= 4) {
+            n += 1;
+            result.cost += 5 + [1, 4, 1, slow, slow][r[0] as usize] * r.len() as u64 / 16;
+        }
         let size = data.len().min(n.saturating_mul(pitch));
         let Ok(mut out) = try_vec(size - n, 0u8) else { return result };
         let src = &data[..size];
@@ -307,6 +318,13 @@ mod tests {
                         let (mut a, mut b) = (line.clone(), line.clone());
                         assert_eq!(png_row(kind, &mut a, above, stride), png_rest(kind, &mut b, above, stride, 0));
                         assert_eq!(a, b, "tipo {kind}, píxel {stride}, longitud {len}");
+                        if kind == 4 && stride == 1 && !above.is_empty() {
+                            // Con el primero ya hecho, por el camino general.
+                            let mut b = line.clone();
+                            b[0] = b[0].wrapping_add(above[0]);
+                            png_rest(4, &mut b, above, 1, 1);
+                            assert_eq!(a, b, "un byte por píxel, longitud {len}");
+                        }
                     }
                 }
                 let mut rows = noise((len + 1) * 40 + len / 2, len as u64 + 1);

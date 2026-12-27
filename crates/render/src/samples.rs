@@ -32,6 +32,8 @@ const CAP: u64 = 8 * N as u64;
 /// Lo que puede separarse del área exacta la cuenta de muestras de una figura con dos bordes rectos en el píxel
 /// (una tira, una esquina): 1/16 por borde.
 const TRUST: f32 = 1.0 / 8.0 + 1e-4;
+/// Lo que pueden diferir las áreas de una raya pintada dos veces.
+const SAME: f32 = 1.0 / 256.0;
 /// Trabajo de aplanar una figura que compensa por cada píxel que la necesita: el de componerlo 64 veces.
 const WORTH: u64 = 64 * N as u64;
 
@@ -76,6 +78,10 @@ struct Pass<'a> {
     want: Vec<(i32, i32)>,
     /// Recorte más fino que la rejilla: conservar la cobertura inicial de estos píxeles.
     keep: Vec<bool>,
+    /// Lo último que se pintó en cada píxel de la tanda, si lo cubre a medias: sus muestras, su área y su puesto en la cinta.
+    last: Vec<(u64, f32, usize)>,
+    /// Figuras que la orden en curso repite.
+    twins: Vec<usize>,
 }
 
 /// Sustituye en `layers[0]`, recién dibujada por `Tape::draw` con `Layer::track`, los píxeles en conflicto: lo
@@ -112,6 +118,8 @@ pub(super) fn refine(
         hits: Vec::new(),
         want: Vec::new(),
         keep: Vec::new(),
+        last: Vec::new(),
+        twins: Vec::new(),
     };
     let mut done = Vec::new();
     done.try_reserve(marks.len()).map_err(|_| Error::Limit("memoria de muestras"))?;
@@ -198,6 +206,8 @@ impl Pass<'_> {
         let (tape, pre) = (self.tape, self.pre);
         self.keep.clear();
         self.keep.resize(at.len(), false);
+        self.last.clear();
+        self.last.resize(at.len(), Default::default());
         let slots = &Slots::new(at);
         let bbox = slots.bbox;
         if self.layers.is_empty() {
@@ -210,7 +220,7 @@ impl Pass<'_> {
         let mut clips: HashMap<u32, Rc<Vec<u64>>> = HashMap::new();
         let mut masks: HashMap<usize, Mask> = HashMap::new();
         // Grupos abiertos; `None`, los que no tocan ningún píxel de estos y no tienen capa.
-        let mut open: Vec<Option<&Group>> = Vec::new();
+        let mut open: Vec<Option<(&Group, std::ops::Range<usize>)>> = Vec::new();
         let mut depth = 0;
         let mut marks = tape.marks.iter().enumerate().peekable();
         // Solo las órdenes que pintaron algo en la banda, y al final las marcas que queden.
@@ -232,11 +242,13 @@ impl Pass<'_> {
                         let spec = gr_comp::Group { isolated, knockout, space, blind };
                         children[0].begin_group(&parents[depth], IRect::new(0, a as i32, N as i32, b as i32), spec)?;
                         self.work += 2 * (N * (b - a)) as u64;
-                        open.push(Some(group));
+                        self.last[a..b].fill(Default::default());
+                        open.push(Some((group, a..b)));
                         depth += 1;
                     }
                     Mark::End => {
-                        if let Some(Some(group)) = open.pop() {
+                        if let Some(Some((group, touched))) = open.pop() {
+                            self.last[touched].fill(Default::default());
                             let b = &group.blend;
                             let key = self.mask(b, slots, &mut masks)?;
                             let soft_mask = key.map(|k| &masks[&k]);
@@ -306,7 +318,7 @@ impl Pass<'_> {
             // La tinta de un trazo finísimo no es un área: no tiene contorno que muestrear.
             let sampled =
                 partial > 0 && cost <= WORTH * partial && !matches!(how, How::Ink(_) | How::Cover(_) | How::Dabs(_));
-            let mut tint = 0.0;
+            let (mut tint, mut whole) = (0.0, true);
             self.faint.clear();
             if sampled {
                 self.work += cost + 8 * partial;
@@ -319,7 +331,7 @@ impl Pass<'_> {
                     }
                     self.raster.set(&solid, FillRule::NonZero, &self.want, &mut self.solid)?;
                     self.raster.set(&faint, FillRule::NonZero, &self.want, &mut self.faint)?;
-                    tint = alpha as f32;
+                    (tint, whole) = (alpha as f32, faint.is_empty());
                 } else if let How::Later(n) = how {
                     let made = tape.redo(pre, order, *n, edges)?;
                     self.budget.work(gr_raster::spent() + EDGE * made.0.len() as u64)?;
@@ -345,14 +357,39 @@ impl Pass<'_> {
                 self.colors.clear();
                 self.colors.resize(b - a, [0.0; 4]);
             }
+            // La misma raya otra vez: mismo color, misma área y las mismas muestras que lo último que se pintó en algún
+            // píxel, sin que el recorte le quite nada. Se reparte uniforme en todos los que comparten, como en los demás
+            // lectores: las muestras las unirían en una sola y, si es más fina que la rejilla, con menos tinta que al
+            // pintarla una vez. Dos rayas vecinas pueden cubrir la misma área, pero no las mismas muestras.
+            let cut = |j: usize| clip.as_ref().map_or(u64::MAX, |k| k[j]);
+            self.twins.clear();
+            if sampled && whole && solid.is_some() {
+                for (&(j, area), &mask) in self.hits.iter().filter(|h| h.1 < 1.0).zip(&self.solid) {
+                    let (seen, before, twin) = self.last[j];
+                    if mask != 0
+                        && mask == seen
+                        && mask & !cut(j) == 0
+                        && (area - before).abs() <= SAME
+                        && !self.twins.contains(&twin)
+                        && tape.orders[twin].paint.solid() == solid
+                    {
+                        self.twins.push(twin);
+                    }
+                }
+            }
             let mut k = 0;
             for &(j, area) in &self.hits {
                 if direct.is_none() {
                     c.rows.resize(j - a + 1, c.spans.len() as u32);
                 }
                 let (x, y) = at[j];
-                let cut = clip.as_ref().map_or(u64::MAX, |k| k[j]);
+                let cut = cut(j);
                 let (mut full, mut some, mut v) = (cut, 0, 0.0);
+                // Lo que no se ve no cuenta como pintado, y lo que tapa el píxel entero borra lo de antes.
+                let (seen, before, twin) = self.last[j];
+                if cut != 0 {
+                    self.last[j] = Default::default();
+                }
                 if area < 1.0 {
                     (full, some, v) = (0, cut, area);
                     k += 1;
@@ -362,7 +399,14 @@ impl Pass<'_> {
                         let count = solid.count_ones() as f32 + tint * faint.count_ones() as f32;
                         // Aceptar también el cero: compensar solo las rayas que caen entre muestras
                         // sesgaría la media hacia las que sí tocan una fila entera.
-                        if (count / N as f32 - area).abs() <= TRUST {
+                        let inside = solid & !cut == 0;
+                        if cut != 0 && inside {
+                            self.last[j] = (solid, area, i);
+                        }
+                        if inside && solid == seen && (area - before).abs() <= SAME && self.twins.contains(&twin) {
+                            // Entera dentro del recorte: su área ya es lo que se ve.
+                            some = if solid == 0 { cut } else { u64::MAX };
+                        } else if (count / N as f32 - area).abs() <= TRUST {
                             (full, some, v) = (solid & cut, faint & cut, tint);
                         }
                     }

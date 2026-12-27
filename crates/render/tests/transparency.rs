@@ -696,6 +696,43 @@ fn thin_stripes_are_unbiased() {
 }
 
 #[test]
+fn a_line_drawn_twice_keeps_its_ink() {
+    // 0,3 píxeles de alto repartidos entre dos filas, y la misma tabla con la línea en las dos casillas.
+    let line = "0 10.76 100 .3 re f ";
+    let ink = |content: &str| {
+        let doc = pdf("", content, &[]);
+        let img = Image(render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: None }).unwrap());
+        [11, 10].map(|y| 255 - img.at(20, y)[0])
+    };
+    assert_eq!(ink(line), [15, 61]);
+    let (twice, thrice) = (ink(&line.repeat(2)), ink(&line.repeat(3)));
+    assert!(twice[0] >= 15 && twice[1] >= 100, "{twice:?}");
+    assert!(thrice[0] > twice[0] && thrice[1] > twice[1], "{thrice:?}");
+}
+
+/// Lo que se parece a una raya repetida y no lo es: sale como si la otra no estuviera.
+#[test]
+fn only_what_shows_is_a_repeated_line() {
+    let ink = |content: &str, x: usize, y: usize| {
+        let doc = pdf("", content, &[]);
+        255 - Image(render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: None }).unwrap()).at(x, y)[0]
+    };
+    // La primera no se ve en (60, 70): cae fuera de su recorte. La otra va recortada por su propia figura.
+    let clipped = "q 20 10 60 60.5 re W n 20 10 60 60.5 re f Q ";
+    let hidden = format!("q 0 0 m 100 0 l 0 100 l h W n 20 10 60 60.5 re f Q {clipped}");
+    assert_eq!(ink(&hidden, 60, 70), ink(clipped, 60, 70));
+    // Dos trazados que repiten una raya y se reparten otra fila por mitades.
+    let halves = "0 10 100 .5 re 0 20.25 100 .5 re f 0 10.5 100 .5 re 0 20.25 100 .5 re f";
+    assert_eq!(ink(halves, 40, 10), 255);
+    // La primera queda tapada por el blanco, y la última es la vecina de la segunda.
+    let line = "0 g 20 10.5 40 10 re f ";
+    assert_eq!(ink(&format!("{line}1 g 20 5 40 20 re f {line}20 5 40 5.5 re f"), 40, 10), 255);
+    // Con guiones también se repite.
+    let dashed = "[3 3] 0 d .3 w 0 11 m 100 11 l S ";
+    assert!(ink(&dashed.repeat(2), 1, 10) as u32 * 10 > ink(dashed, 1, 10) as u32 * 16);
+}
+
+#[test]
 fn nested_clip_edge_in_knockout() {
     let mut content = String::from("1 0 0 rg 0 0 100 100 re f 0 g ");
     for i in 1..=8 {

@@ -395,3 +395,29 @@ gigas con un fichero pequeño. Un proceso cortado cuenta como caso perdido; un e
   reloj, así que es la única excepción a la regla de decidir por trabajo contado: puede cortar una página, nunca cambiar su dibujo. En macOS se
   mira la huella y no la memoria residente, que no cuenta lo que el sistema ha comprimido.
 - **Se queda**: unos pocos ataques siguen acabando en la red y no en el presupuesto. Encarecer su operación acercaría el tope a páginas sanas.
+
+## La misma raya pintada dos veces (27-12-2026)
+- **Qué pasaba**: `gr_comp::track` marcaba dos figuras seguidas con la misma cobertura para repasarlas por muestras, porque el producto de coberturas deja
+  asomar la de abajo. Si las dos son del mismo color no asoma nada, y el repaso las unía en una con 8 × 8 muestras: una línea de 0,3 px pintada dos o tres
+  veces (las rejillas de las tablas pintan cada borde con las dos casillas) salía más clara que pintada una sola vez, 64 niveles frente a 66, y la fila de al
+  lado se quedaba en 0. Los demás lectores componen el producto (92-115 con dos, 125-151 con tres).
+- **Ahora** el repaso (`samples.rs`) reconoce la raya repetida: mismo color, misma área y las mismas muestras que lo último que se vio en algún píxel. En
+  los que comparten se reparte uniforme, que es el producto de los demás. No cuenta lo que el recorte quitó o partió, lo que otra figura tapó después ni
+  lo de otro grupo: sin eso, dos mitades vecinas volvían a dejar costura (`only_what_shows_is_a_repeated_line`). `standard_fonts` de pdf.js pasa de
+  0,0173 a 0,0001 de bloques distintos con MuPDF y `7132432|2` baja también del límite (0,01): eran las dos páginas reales que perdíamos.
+- **Se queda**: una raya repetida de menos de 1/8 de píxel que cae entre dos filas de muestras no pinta nada, como antes.
+- **Descartado**: no marcar las coincidencias entre figuras del mismo color. Arregla las dos páginas y ahorra trabajo, pero no distingue la misma raya de dos
+  rayas vecinas: 16 tiras de 1/16 que llenan un píxel salían al 64 % en vez de negras (`thin_stripes_are_unbiased`).
+- **Descartado**: usar Courier New en vez de Courier del sistema para las fuentes sin incrustar. Su trazo (41 milésimas) es el de Acrobat, pero a tamaño de
+  pantalla se aleja de los jueces (tinta distinta de 0,31 a 0,37 con MuPDF): dibujan más oscuro de lo que dice el contorno.
+
+## 27-12-2026 · Centro de píxel en sombreados de función
+
+Cuando la CTM es la de la página se conserva la caja y el tamaño en píxeles antes de redondear. Tras deshacer el giro,
+la distancia al borde superior o izquierdo se calcula multiplicando por el lado en puntos y dividiendo por el lado en píxeles.
+El producto de un centro de píxel y un lado entero ordinario es exacto. La traslación de /Matrix se sigue restando antes de
+aplicar su inversa. Una transformación de usuario que siga activa conserva el camino afín.
+
+Oráculo de la semilla 344430630 en las cuatro escrituras, diferencia 0,466484 → 0,025718; con la 714203 no cambia (0,337 y 0,338).
+Medir desde abajo da 0,332382: cambia el último bit de la altura aunque se quite el redondeo del recíproco. Se mantiene el orden
+del PDF en la función. En una página que no es cuadrada, el lado menor sale de una cuenta ya redondeada y puede fallar en el último bit.

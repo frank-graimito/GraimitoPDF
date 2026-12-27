@@ -423,3 +423,14 @@ aplicar su inversa. Una transformación de usuario que siga activa conserva el c
 
 Oráculo en las cuatro escrituras, diferencia 0,466484 → 0,025718. Medir desde abajo da 0,332382: cambia el último bit
 de la altura aunque se quite el redondeo del recíproco. Se mantiene el orden del PDF en la función.
+
+## 27-12-2026 · Integración de rellenos con muchos cruces
+
+El error de las agujas está en la cobertura de una sola figura. Se mantiene el repaso de conflictos entre figuras.
+En las bandas de al menos cuatro millones de cruces de filas y columnas, si hay al menos 128 por píxel de media,
+se integran 64 sublíneas por eje. En el resto no cambia la resolución. Se cobra el barrido y los cortes en proporción a
+las sublíneas adicionales, y el reparto de aristas una vez. La memoria auxiliar de esa banda se suelta en el acto.
+
+Ovillo, diferencia con 8, 32, 48, 64, 96 y 128 sublíneas por eje en las bandas grandes de la versión 0:
+0,20768, 0,14221, 0,13174, 0,12591, 0,12161 y 0,11876. Con 128 el CLI corta a los 30 s si trabaja un solo hilo.
+Se deja margen con 64, con menos diferencia que 48. La elección es independiente del número de hilos.

@@ -100,12 +100,11 @@ impl Interp<'_> {
             let guess = Mutex::new(self.guess());
             let now = || guess.lock().unwrap_or_else(PoisonError::into_inner);
             let map = |bytes: &[u8]| {
-                let cost = price(b' ', bytes);
                 let piece = device.filter(|_| bytes.len() <= *EPOCH as usize).and_then(|device| {
                     let guess = now().clone();
                     analyze(bytes, device, guess.as_ref())
                 });
-                (cost, piece)
+                (piece.as_ref().map_or_else(|| price(b' ', bytes), |p| p.cost), piece)
             };
             // Sin nada que deshacer antes, los datos son los del fichero: `pread` cuesta menos que un fallo por página.
             let whole = std::ptr::eq(&*data.data, self.doc.stream_raw(s));

@@ -379,7 +379,7 @@ fn shrink(k: usize) -> Matrix {
 
 /// Filas de salida por banda: unos 2 MB de lienzo, que caben en la caché y reparten bien el trabajo.
 pub(crate) fn band_rows(w: usize, k: usize) -> usize {
-    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 64)
+    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 32)
 }
 
 impl Prepared {
@@ -872,12 +872,11 @@ impl Tape {
         for (o, r) in self.orders.iter().zip(&shapes) {
             if let (Ok((.., How::Ink(ink))), Shape::Stroke(style)) = (r, &o.shape) {
                 let n = o.path.len();
-                // Pocas tareas: cada una recorre el trazado desde el principio hasta llegar a lo suyo.
-                let tasks = n.div_ceil(1 << 12).min(16);
+                let tasks = ink.tasks(n);
                 let m = o.ctm.then(m);
                 budget.spread(tasks, |i, budget| {
                     gr_raster::spent(); // lo de otros no es de esta
-                    ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks);
+                    ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks)?;
                     budget.work(gr_raster::spent())
                 })?;
             }

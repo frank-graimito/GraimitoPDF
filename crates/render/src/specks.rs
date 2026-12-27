@@ -237,6 +237,10 @@ impl Specks {
             work: self.work(),
         };
         let mut merger = Merger::default();
+        if let Kind::Text { .. } = self.kind {
+            // Una cadena ilegible suele caer en un píxel que no ha tocado ninguna.
+            merger.at.reserve(self.ends.len());
+        }
         let mut stamp = gr_raster::Stamp::default();
         let (mut shape, mut delta, mut small) = (Vec::new(), None, false);
         let b = &mut out.bounds;

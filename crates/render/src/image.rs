@@ -1523,8 +1523,11 @@ impl Loader<'_> {
         }
         let (mut cost, mut scale) = (0, 0);
         let raster = match early.and_then(|e| lock(&e).take()) {
-            // El tope de la que se adelanta es el de una por hilo: sola puede caber.
-            Some((done, c, s)) if self.nested || !matches!(done, Err(Error::Limit(_))) => {
+            // El tope de la que se adelanta es el de una por hilo: sola puede caber. Y si la clave no decía que era un JPEG
+            // reducido (lleva otro filtro detrás), puede ser la reducción de otro uso.
+            Some((done, c, s))
+                if (s == 0 || s == head.shrink) && (self.nested || !matches!(done, Err(Error::Limit(_)))) =>
+            {
                 (cost, scale) = (c, s);
                 done
             }

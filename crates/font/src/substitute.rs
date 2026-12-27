@@ -140,7 +140,7 @@ impl Choice {
 
 /// Las del sistema se proyectan una vez y ya no se sueltan: la de CJK ocupa 23 MB y de ella se usan unas pocas letras.
 /// Son las de la lista de arriba, así que las proyecciones están contadas.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn read(file: &str) -> Option<&'static [u8]> {
     use std::{collections::BTreeMap, os::fd::AsRawFd, sync::Mutex};
     unsafe extern "C" {
@@ -166,7 +166,7 @@ fn read(file: &str) -> Option<&'static [u8]> {
     Some(data)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "macos"))]
 fn read(_: &str) -> Option<&'static [u8]> {
     None
 }

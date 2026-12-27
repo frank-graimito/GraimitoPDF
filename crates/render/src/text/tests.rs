@@ -567,6 +567,21 @@ fn outlines_count_as_open_fonts() {
     assert!(budget.used().0 > 0);
 }
 
+/// La cinta retiene cada letra aplanada, una por cuerpo: con muchos cuerpos de una letra enorme también son gigas.
+#[test]
+fn flattened_letters_are_counted() {
+    let _alone = lock(&FLOOD);
+    let doc = document(CROSSED, "", &[&heavy()]);
+    let (budget, page) = (gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK), doc.page(0).unwrap());
+    let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+    it.fx.page = Some(gr_base::Rect { x0: 0., y0: 0., x1: 100., y1: 100. });
+    let line = |i: usize| format!("BT /F 12.{i:03} Tf 1 {i} Td (a{}) Tj ET ", "b".repeat(63));
+    let content = (0..20).map(line).collect::<String>();
+    it.run(content.as_bytes(), page.resources.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
+    let drawn = it.text.stamps.drawn;
+    assert!(drawn >= 20 * gr_raster::Flat::MOST, "{drawn}");
+}
+
 /// Un programa Type 1 con una letra, la `a`, de 90 tramos que cruzan de lado a lado su caja: rellenarla cuesta cientos de
 /// veces lo que dice su [`run::price`].
 fn crossed() -> String {

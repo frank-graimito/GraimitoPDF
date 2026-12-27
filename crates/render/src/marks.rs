@@ -249,7 +249,8 @@ impl View<'_> {
                 let sign = neg | (c == b'+') as u32;
                 at += sign as usize;
                 let n = n + sign;
-                (stop, dot) = (stop.wrapping_shr(n), dot.wrapping_shr(n));
+                // Con 64 no queda nada que mirar, y `len` sale demasiado largo.
+                (stop, dot) = (stop.checked_shr(n).unwrap_or(0), dot.checked_shr(n).unwrap_or(0));
                 let len = stop.trailing_zeros();
                 let int = dot.trailing_zeros().min(len);
                 let word = Word { digits: self.text.as_ptr().add(at), int, frac: len - int - (int < len) as u32, neg };
@@ -446,5 +447,13 @@ mod tests {
             }
         }
         assert!(n > 60, "{n}");
+        // Blancos hasta el final de lo que se mira de una vez.
+        for (blanks, sign) in [(62, "-"), (63, "+"), (63, "-"), (64, "")] {
+            let t = format!("{}{sign}5{}1 7 3{}", " ".repeat(blanks), " ".repeat(62), " ".repeat(ROOM));
+            let mut m = Marks::default();
+            // SAFETY: detrás hay blancos de sobra.
+            let (v, _, ok) = unsafe { m.view(t.as_bytes()).0.pair(0, true) };
+            assert!(!ok || v == [format!("{sign}5").parse().unwrap(), 1.0], "{blanks} {sign} {v:?}");
+        }
     }
 }

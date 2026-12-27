@@ -25,6 +25,8 @@ const HUGE: f64 = 4e6;
 /// en ambos ejes. Afinar solo ahí, sin aumentar la rejilla del compositor.
 const CROSSES: f64 = 128.0;
 const FINE: usize = 64;
+/// Y hasta este recorrido: cuesta ocho veces más, y con todas las bandas de una página así aún cabe en su presupuesto.
+const MOST_FINE: f64 = 8e6;
 /// Trabajo (filas y columnas que recorren las aristas) por debajo del cual no se reparte.
 const SERIAL: f64 = 30_000.0;
 /// Aristas hasta las que se prueba si el contorno es simple (glifos, figuras sueltas).
@@ -539,7 +541,7 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
         work += scan + SHORT * count;
         let sorted = if load < HUGE {
             dense.band(edges, near, (y0, y1), w, rule, flat)?
-        } else if load >= CROSSES * pixels as f64 {
+        } else if load < MOST_FINE && load >= CROSSES * pixels as f64 {
             // Frente a las ocho sublíneas de una banda grande, se repiten los cortes y el
             // barrido de casillas, pero el reparto de aristas se hace una sola vez.
             work = work.saturating_add(scan.saturating_mul((FINE / 8 - 1) as u64));

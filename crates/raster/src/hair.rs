@@ -3,7 +3,7 @@
 use crate::edges::{point, steps};
 use crate::exact::Rows;
 use crate::{Cap, StrokeStyle, TOL};
-use gr_base::{Coverage, IRect, Matrix, Path, Point, Result, Seg, try_vec};
+use gr_base::{Coverage, Error, IRect, Matrix, Path, Point, Result, Seg, try_vec};
 use std::sync::{Mutex, PoisonError};
 
 /// Grosor máximo, en píxeles.
@@ -14,6 +14,8 @@ const SPREAD: usize = 16;
 /// Segmentos por tarea, y cuántas como mucho: cada una cuenta los puntos que tiene delante.
 const TASK: usize = 1 << 15;
 const TASKS: usize = 32;
+/// Contadores que puede haber a la vez entre todas las tareas de un trazo: 256 MB.
+const CELLS: usize = 1 << 26;
 /// Filas que se juntan a la vez.
 const TALL: usize = 32;
 /// Un píxel entero en las unidades de un contador, y desde dónde ya no hace falta sumar más.
@@ -44,9 +46,10 @@ impl Ink {
         Ok(Some(Ink { area, drops: Mutex::default() }))
     }
 
-    /// En cuántas partes repartir `n` segmentos.
+    /// En cuántas partes repartir `n` segmentos. Cada una puede tocar todas las filas: entre todas, [`CELLS`] como mucho.
     pub fn tasks(&self, n: usize) -> usize {
-        n.div_ceil(TASK).clamp(1, TASKS)
+        let cells = (self.area.width() * self.area.height()).max(1);
+        n.div_ceil(TASK).min(CELLS / cells).clamp(1, TASKS)
     }
 
     /// Deposita los segmentos `from..to` de `path`.
@@ -66,7 +69,7 @@ impl Ink {
         let free = lock().pop();
         let mut drops = match free {
             Some(drops) => drops,
-            None => Drops { area: self.area, cells: try_vec(self.area.height(), Vec::new())?, work: 0 },
+            None => Drops { area: self.area, cells: try_vec(self.area.height(), Vec::new())?, work: 0, lost: false },
         };
         let seg = |drops: &mut Drops, a: (Point, Point), b: (Point, Point)| {
             let (dx, dy) = (b.0.x - a.0.x, b.0.y - a.0.y);
@@ -130,6 +133,9 @@ impl Ink {
             drops.line(cur.1, cur.1, end);
         }
         crate::fill::spend(std::mem::take(&mut drops.work));
+        if drops.lost {
+            return Err(Error::Limit("memoria de la tinta"));
+        }
         lock().push(drops);
         Ok(())
     }
@@ -190,6 +196,8 @@ struct Drops {
     /// Por filas, y cada una se pide al tocarla: lo normal es que un trozo del trazado caiga en unas pocas.
     cells: Vec<Vec<u32>>,
     work: u64,
+    /// No hubo memoria para alguna fila.
+    lost: bool,
 }
 
 impl Drops {
@@ -199,7 +207,10 @@ impl Drops {
         let (x, y) = (x.wrapping_sub(self.area.x0 as i64) as usize, y.wrapping_sub(self.area.y0 as i64) as usize);
         let Some(row) = self.cells.get_mut(y) else { return };
         if row.is_empty() {
-            row.resize(self.area.width(), 0);
+            match try_vec(self.area.width(), 0) {
+                Ok(new) => *row = new,
+                Err(_) => self.lost = true,
+            }
         }
         if let Some(c) = row.get_mut(x) {
             *c += if *c < PLENTY { (ink.min(1.0) * ONE + 0.5) as u32 } else { 0 };
@@ -322,6 +333,9 @@ mod tests {
         let area = IRect::new(0, 0, 100, 110);
         let ink = Ink::new(&p, &style, &m, area).unwrap().unwrap();
         assert_eq!((ink.tasks(p.len()), ink.tasks(1 << 20)), (1, 32));
+        // En una página enorme no puede haber una rejilla por hilo.
+        let huge = Ink { area: IRect::new(0, 0, 4000, 5656), drops: Mutex::default() };
+        assert_eq!(huge.tasks(1 << 21), 2);
         for i in 0..7 {
             ink.stroke(&p, &style, &m, i * 700, (i + 1) * 700).unwrap();
         }

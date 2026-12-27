@@ -4,6 +4,7 @@ use super::super::SEGMENT;
 use super::{Blend, Font, Order, Shape};
 use gr_base::{Budget, FillRule, IRect, Matrix, Paint, Path, Point, Rect, Result, Rgba, Seg, try_vec};
 use gr_doc::{Bytes, Obj};
+use gr_raster::Flat;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, atomic::AtomicU64, atomic::Ordering::Relaxed};
 
@@ -41,14 +42,14 @@ struct Letter {
     /// Lo que cuesta cada sello ([`price`]).
     price: u64,
     /// Aplanada, si se puede, y lo que ha costado. Dos hilos a la vez pueden repetirlo.
-    flat: OnceLock<(Option<gr_raster::Flat>, u64)>,
+    flat: OnceLock<(Option<Flat>, u64)>,
 }
 
 impl Letter {
-    fn flat(&self, m: &Matrix) -> Result<&(Option<gr_raster::Flat>, u64)> {
+    fn flat(&self, m: &Matrix) -> Result<&(Option<Flat>, u64)> {
         if self.flat.get().is_none() {
             gr_raster::spent(); // lo de otros no es de esta letra
-            let flat = gr_raster::Flat::new(&self.path, m, FillRule::NonZero)?;
+            let flat = Flat::new(&self.path, m, FillRule::NonZero)?;
             _ = self.flat.set((flat, gr_raster::spent()));
         }
         self.flat.get().ok_or(gr_base::Error::Limit("letra"))
@@ -174,7 +175,7 @@ pub(super) struct Stamps {
     outlines: HashMap<(usize, u32), Option<Arc<Path>>>,
     segments: usize,
     /// Bytes de los que se han sacado desde la última vez que se contaron.
-    drawn: usize,
+    pub(super) drawn: usize,
     /// Trabajo de los sellos: el de cada franja de la página, el de todas y lo que ya se ha cobrado.
     rows: HashMap<i32, u64>,
     pub(super) work: u64,
@@ -212,12 +213,18 @@ impl Stamps {
         // mucho, y cierra una sola época. Hacen falta trece millones de segmentos, y sin repetir letra.
         let bytes = SEGMENT as usize * n;
         self.fonts.size += bytes;
-        self.drawn += bytes;
+        self.hold(bytes, budget)?;
+        self.outlines.insert((owner, gid), drawn.path.clone());
+        Ok(drawn.path)
+    }
+
+    /// Apunta `bytes` que retiene la cinta.
+    fn hold(&mut self, bytes: usize, budget: &Budget) -> Result<()> {
+        self.drawn = self.drawn.saturating_add(bytes);
         if self.drawn > MOST_DRAWN {
             budget.take(std::mem::take(&mut self.drawn) as u64)?;
         }
-        self.outlines.insert((owner, gid), drawn.path.clone());
-        Ok(drawn.path)
+        Ok(())
     }
 
     /// Cobra un sello de la fila `y`, que da `work`: como `Budget::spread`, lo de la franja más cargada o la cuarta parte de
@@ -388,12 +395,19 @@ impl Run {
             if path.is_empty() {
                 return Ok(true);
             }
-            let letter = stamps.letters.entry(gid).or_insert_with(|| {
-                let price = price(&path, &fine(&path.bounds().transform(&m), &m).1, 1.);
-                Arc::new(Letter { path, price, flat: OnceLock::new() })
-            });
+            let letter = match stamps.letters.get(&gid) {
+                Some(letter) => letter.clone(),
+                None => {
+                    let price = price(&path, &fine(&path.bounds().transform(&m), &m).1, 1.);
+                    // Aplanada se queda en la cinta, una por cuerpo: como los contornos, se cuenta de golpe.
+                    stamps.hold((price as usize / EDGE as usize * Flat::EDGE).min(Flat::MOST), budget)?;
+                    let letter = Arc::new(Letter { path, price, flat: OnceLock::new() });
+                    stamps.letters.insert(gid, letter.clone());
+                    letter
+                }
+            };
             let price = letter.price;
-            let Some(s) = Stamp::new(key, letter.clone(), m) else { return Ok(false) };
+            let Some(s) = Stamp::new(key, letter, m) else { return Ok(false) };
             stamps.pay(y, price, budget)?;
             if stamps.cache.len() >= 4096 || stamps.pixels >= 1 << 20 {
                 stamps.cache.clear();

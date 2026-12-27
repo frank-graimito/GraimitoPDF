@@ -105,6 +105,10 @@ fn small(b: &Rect) -> bool {
 }
 
 impl Flat {
+    /// Bytes de cada arista, y los que ocupa como mucho.
+    pub const EDGE: usize = size_of::<Edge>() + size_of::<f64>();
+    pub const MOST: usize = EDGES * Self::EDGE;
+
     /// `path` con la parte lineal de `m`. `None` si no es pequeño o cuesta demasiado: eso lo resuelve [`crate::fill`].
     pub fn new(path: &Path, m: &Matrix, rule: FillRule) -> Result<Option<Flat>> {
         let m = Matrix { e: 0.0, f: 0.0, ..*m };

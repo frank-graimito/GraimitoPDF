@@ -346,7 +346,9 @@ impl Stripe {
                         if again {
                             // Entera dentro del recorte: su área ya es lo que se ve.
                             some = if solid == 0 { cut } else { u64::MAX };
-                        } else if faint != u64::MAX && (count / N as f32 - area).abs() <= TRUST {
+                        } else if (faint != u64::MAX || area <= d.tint) && (count / N as f32 - area).abs() <= TRUST {
+                            // Las muestras pueden caer todas dentro sin que el borde llene el píxel.
+                            // Solo una cobertura mayor que la de una pasada delata un cruce.
                             (full, some, v) = (solid & cut, faint & cut, d.tint);
                         }
                     }

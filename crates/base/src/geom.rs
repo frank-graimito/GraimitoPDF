@@ -243,7 +243,9 @@ impl Path {
     /// Los operadores desde el número `verb`, sin recorrer los puntos de los anteriores.
     pub fn segs_from(&self, verb: usize) -> impl Iterator<Item = Seg> + '_ {
         let (before, verbs) = self.verbs.split_at(verb.min(self.verbs.len()));
-        let mut i = before.iter().map(|v| [1, 1, 3, 0][*v as usize]).sum();
+        // Sin tablas ni sumas anchas, para que se vectorice: puede haber millones delante. 64 operadores son 192 puntos.
+        let points = |v: &Verb| (*v != Verb::Close) as u8 + 2 * (*v == Verb::Curve) as u8;
+        let mut i = before.chunks(64).map(|c| c.iter().map(points).sum::<u8>() as usize).sum();
         verbs.iter().map(move |v| {
             let p = &self.pts[i..];
             match v {
@@ -312,6 +314,11 @@ mod tests {
         p.rect(5.0, 6.0, 7.0, 8.0);
         for i in 0..=p.len() + 1 {
             assert!(p.segs_from(i).eq(p.segs().skip(i)));
+        }
+        let mut long = Path::new();
+        (0..150).for_each(|_| long.append(&p));
+        for i in [63, 64, 65, 500, long.len()] {
+            assert!(long.segs_from(i).eq(long.segs().skip(i)));
         }
         p = Path { verbs: p.verbs[..6].to_vec(), pts: p.pts[..7].to_vec() };
         assert_eq!(p.segs().last(), Some(Seg::Curve(Point::default(), Point::default(), Point { x: 9.0, y: 9.0 })));

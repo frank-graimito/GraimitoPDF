@@ -165,7 +165,14 @@ impl Fast {
                 if d > p {
                     break;
                 }
-                if n <= 16 {
+                if n <= 32 && d >= 32 {
+                    // Lo normal en un texto. Preguntar además si caben en 16 es una moneda al aire: se copian los 32.
+                    // SAFETY: d <= p < stop, detrás de stop hay sitio de sobra y no se pisan.
+                    unsafe {
+                        let to = out.as_mut_ptr().add(p);
+                        std::ptr::copy_nonoverlapping(to.sub(d), to, 32);
+                    }
+                } else if n <= 16 {
                     // SAFETY: 1 <= d <= p < stop, y detrás de stop hay sitio de sobra.
                     unsafe { copy_short(out.as_mut_ptr().add(p), d) };
                 } else {

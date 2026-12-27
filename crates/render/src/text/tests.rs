@@ -649,3 +649,32 @@ fn unseen_strings_leave_their_letters_to_pay() {
         }
     }
 }
+
+/// Muchas cadenas en un solo lote, que se hace a trozos, dan los mismos píxeles que en lotes seguidos.
+#[test]
+fn long_batches_of_strings_are_split() {
+    use crate::{specks::BATCH, tape::Shape};
+    let line = |i: usize| {
+        let size = if i / 5000 % 2 == 0 { ".5" } else { ".3" }; // cambia dentro de un trozo y sigue en otros
+        format!("BT /F {size} Tf {}.{} {}.{} Td (aBc) Tj ET\n", i % 97, i % 7, i % 89, i % 5)
+    };
+    let doc = document(SIMPLE, &(0..3 * BATCH + 99).map(line).collect::<String>(), &[]);
+    let budget = || gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+    let mut tape = crate::walk(&doc, &doc.page(0).unwrap(), (100, 100), Some(None), &budget()).unwrap().0;
+    let expected = tape.replay(100, 100, 1, &budget()).unwrap();
+    let mut rest = std::mem::take(&mut tape.orders).into_iter();
+    let mut first = rest.next().unwrap();
+    let Shape::Specks(all) = &mut first.shape else { panic!() };
+    for o in rest {
+        let Shape::Specks(s) = o.shape else { panic!() };
+        assert!(s.kind == all.kind && s.inks == all.inks);
+        let (n, bytes) = (all.ends.len() as u32, all.bytes.len() as u32);
+        all.forms.extend(s.forms.iter().map(|f| (f.0 + n, f.1)));
+        all.ends.extend(s.ends.iter().map(|e| e + bytes));
+        all.pts.extend(s.pts);
+        all.bytes.extend(s.bytes);
+    }
+    assert!(all.ends.len() == 3 * BATCH + 99 && all.forms.len() >= 3);
+    tape.orders.push(first);
+    assert!(expected.iter().any(|&v| v != 255) && tape.replay(100, 100, 1, &budget()).unwrap() == expected);
+}

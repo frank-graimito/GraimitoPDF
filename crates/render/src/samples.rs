@@ -261,7 +261,7 @@ impl Stripe {
         let Range { start, end } = self.at;
         self.layers[0].reset(IRect::new(0, start as i32, N as i32, end as i32))?;
         for j in self.at.clone().filter(|&j| under[j] != [0.0; 4]) {
-            (0..N as i32).for_each(|i| self.layers[0].set(i, j as i32, under[j]));
+            self.layers[0].fill_samples(j - start, under[j]);
         }
         Ok(())
     }
@@ -563,17 +563,9 @@ impl<'a> Pass<'a> {
         }
         self.compose(count, &masks)?;
         for stripe in &self.stripes[..count] {
-            let samples = &mut lock(stripe).layers[0];
-            let samples = samples.pixels().ok_or(Error::Syntax("capa de muestras"))?;
-            for row in samples.as_chunks::<N>().0 {
-                let mut sum = [0.0f64; 4];
-                for p in row {
-                    for (s, v) in sum.iter_mut().zip(p) {
-                        *s += *v as f64;
-                    }
-                }
-                done.push((!self.keep[done.len() % CHUNK]).then(|| sum.map(|s| (s / N as f64) as f32)));
-            }
+            let stripe = &*lock(stripe);
+            let kept = stripe.at.clone().zip(&self.keep[stripe.at.clone()]);
+            done.extend(kept.map(|(j, k)| (!k).then(|| stripe.layers[0].mean_samples(j - stripe.at.start))));
         }
         Ok(true)
     }

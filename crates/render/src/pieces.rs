@@ -40,6 +40,8 @@ pub(crate) struct Guess {
 }
 
 pub(crate) struct Piece {
+    /// `marks::price` detrás de un blanco.
+    pub cost: u64,
     /// Primer byte analizado; lo de antes toca comprobarlo.
     pub start: usize,
     /// Los elementos cubren `start..end` seguidos. Lo que quede detrás no se ha podido analizar.
@@ -241,6 +243,8 @@ struct Scan<'a> {
     marks: View<'a>,
     i: usize,
     device: &'a Device,
+    /// El color con el que empieza cada uno de esos espacios: puede haber un `cs` por figura.
+    first: [[f32; 3]; 3],
     items: Vec<Item>,
     run: Run,
     /// Dónde acaba la última unidad completa del lote y dónde empieza.
@@ -259,13 +263,14 @@ pub(crate) fn analyze(d: &[u8], device: &Device, guess: Option<&Guess>) -> Optio
     thread_local!(static MARKS: RefCell<Marks> = RefCell::default());
     let start = seek(d)?;
     MARKS.with_borrow_mut(|marks| {
-        let marks = marks.view(d);
+        let (marks, cost) = marks.view(d);
         let (items, run, space) = (Vec::new(), Run::None, [None; 2]);
         let (done, last, spare) = (start, start, None);
-        let mut s = Scan { d, marks, i: start, device, items, run, done, last, space, guess, spare };
+        let first = device.each_ref().map(|c| c.to_rgb(&c.initial()));
+        let mut s = Scan { d, marks, i: start, device, first, items, run, done, last, space, guess, spare };
         while s.unit() {}
         s.close();
-        Some(Piece { start, items: s.items, end: s.i })
+        Some(Piece { cost, start, items: s.items, end: s.i })
     })
 }
 
@@ -583,24 +588,28 @@ impl Scan<'_> {
     /// Una figura del lote en curso, o de uno nuevo, que empieza en `from` con el operador `code`, ya leído. `false` y
     /// de vuelta en `from` si no es de esas.
     fn figure(&mut self, from: usize, code: u32, a: Args) -> bool {
+        // Antes de pedir sitio para los puntos: así heredan el del lote que se cierra.
+        if matches!(&self.run, Run::Figs(f) if f.ends.len() == MOST) {
+            self.close();
+        }
         let mut pts = match &mut self.run {
-            Run::Figs(f) if f.ends.len() < MOST => std::mem::take(&mut f.pts),
-            _ => Vec::new(),
+            Run::Figs(f) => std::mem::take(&mut f.pts),
+            _ => self.spare.as_mut().map_or(Vec::new(), |s| std::mem::take(&mut s.0)),
         };
         let base = pts.len();
         let found = self.outline(&mut pts, base, code, a);
         let (Some((rule, size)), to) = (found, self.i) else {
             self.i = from;
-            if let Run::Figs(f) = &mut self.run
-                && f.ends.len() < MOST
-            {
-                pts.truncate(base);
-                f.pts = pts;
+            pts.truncate(base);
+            match (&mut self.run, &mut self.spare) {
+                (Run::Figs(f), _) => f.pts = pts,
+                (_, Some(s)) => s.0 = pts,
+                _ => {}
             }
             return false;
         };
         // Otra forma de pintar es otro lote.
-        if matches!(&self.run, Run::Figs(f) if !f.ends.is_empty() && f.rule != rule && f.ends.len() < MOST) {
+        if matches!(&self.run, Run::Figs(f) if !f.ends.is_empty() && f.rule != rule) {
             let tail = pts.split_off(base);
             if let Run::Figs(f) = &mut self.run {
                 f.pts = pts;
@@ -707,7 +716,7 @@ impl Scan<'_> {
         }
         let mut rgb = [[0.0; 3]];
         if set {
-            rgb[0] = cs.to_rgb(&cs.initial());
+            rgb[0] = self.first[space];
         } else {
             // `to_rgb`, sin reservar memoria: puede haber un color por figura.
             let v: [&[f64]; 4] = [&a.v[0..1], &a.v[1..2], &a.v[2..3], &a.v[3..4]];

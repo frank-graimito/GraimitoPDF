@@ -67,9 +67,9 @@ const PICK: [[u8; 16]; 64] = {
 const TEN: [f64; 8] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
 
 impl Marks {
-    pub(crate) fn set(&mut self, d: &[u8]) {
+    /// Devuelve lo que cuesta: [`price`] detrás de un blanco.
+    fn set(&mut self, d: &[u8]) -> u64 {
         self.size = 8 * (d.len() / 64 + 4);
-        self.bits.clear();
         self.bits.resize(4 * self.size, 0);
         let (blocks, tail) = d.as_chunks::<64>();
         let mut last = [0; 64];
@@ -77,16 +77,29 @@ impl Marks {
         let (one, rest) = self.bits.split_at_mut(self.size);
         let (two, rest) = rest.split_at_mut(self.size);
         let (three, four) = rest.split_at_mut(self.size);
-        let out = one.as_chunks_mut().0.iter_mut().zip(two.as_chunks_mut().0);
-        let out = out.zip(three.as_chunks_mut().0.iter_mut().zip(four.as_chunks_mut().0));
-        for (b, ((o, p), (q, r))) in blocks.iter().chain([&last]).zip(out) {
-            [*o, *p, *q, *r] = masks(b).map(u64::to_le_bytes);
+        // Lo que sobra puede ser de otro texto.
+        let used = 8 * blocks.len() + 8;
+        for class in [&mut *one, &mut *two, &mut *three, &mut *four] {
+            class[used..].fill(0);
         }
+        let out = one.as_chunks_mut().0.iter_mut().zip(two.as_chunks_mut().0);
+        let mut out = out.zip(three.as_chunks_mut().0.iter_mut().zip(four.as_chunks_mut().0));
+        let mut tally = Tally::after(b' ');
+        // El último, aparte: encadenarlo a los demás se paga en cada bloque.
+        for blocks in [blocks, &[last]] {
+            for (b, ((o, p), (q, r))) in blocks.iter().zip(&mut out) {
+                let m = masks(b);
+                tally.add(&m);
+                [*o, *p, *q, *r] = m.map(u64::to_le_bytes);
+            }
+        }
+        tally.price(d.len())
     }
 
-    pub(crate) fn view<'a>(&'a mut self, text: &'a [u8]) -> View<'a> {
-        self.set(text);
-        View { text, bits: self.bits.as_ptr(), size: self.size }
+    /// Las marcas de `text` y su [`price`] detrás de un blanco.
+    pub(crate) fn view<'a>(&'a mut self, text: &'a [u8]) -> (View<'a>, u64) {
+        let cost = self.set(text);
+        (View { text, bits: self.bits.as_ptr(), size: self.size }, cost)
     }
 }
 
@@ -102,19 +115,32 @@ pub(crate) fn price(before: u8, d: &[u8]) -> u64 {
     let (blocks, tail) = d.as_chunks::<64>();
     let mut last = [b' '; 64];
     last[..tail.len()].copy_from_slice(tail);
-    let mut first = [b' '; 64];
-    first[63] = before;
-    let mut end = masks(&first)[1] >> 63;
-    let mut n = [0u64; 3];
-    for b in blocks.iter().chain([&last]) {
-        let [blank, stop, _, letter] = masks(b);
-        let start = !stop & (stop << 1 | end);
-        end = stop >> 63;
-        n[0] += (start & letter).count_ones() as u64;
-        n[1] += (start & !letter).count_ones() as u64;
-        n[2] += (stop & !blank).count_ones() as u64;
+    let mut tally = Tally::after(before);
+    blocks.iter().chain([&last]).for_each(|b| tally.add(&masks(b)));
+    tally.price(d.len())
+}
+
+/// Palabras, números y delimitadores, y si lo último acababa palabra.
+struct Tally([u64; 3], u64);
+
+impl Tally {
+    fn after(before: u8) -> Tally {
+        let mut first = [b' '; 64];
+        first[63] = before;
+        Tally([0; 3], masks(&first)[1] >> 63)
     }
-    4 * d.len() as u64 + 8 * (WORD * n[0] + NUMBER * n[1] + DELIMITER * n[2])
+
+    #[inline(always)]
+    fn add(&mut self, &[blank, stop, _, letter]: &[u64; 4]) {
+        let start = !stop & (stop << 1 | self.1);
+        self.1 = stop >> 63;
+        let new = [start & letter, start & !letter, stop & !blank];
+        self.0.iter_mut().zip(new).for_each(|(n, b)| *n += b.count_ones() as u64);
+    }
+
+    fn price(&self, len: usize) -> u64 {
+        4 * len as u64 + 8 * (WORD * self.0[0] + NUMBER * self.0[1] + DELIMITER * self.0[2])
+    }
 }
 
 /// Un operador que solo lleva números normales.
@@ -157,7 +183,7 @@ impl View<'_> {
         unsafe { self.at(1, i) }.trailing_zeros() as usize
     }
 
-    /// El operador que hay a partir de `i`, si solo lleva números normales, que van a `v`: signo menos, hasta 7 cifras,
+    /// El operador que hay a partir de `i`, si solo lleva números normales, que van a `v`: signo, hasta 7 cifras,
     /// punto y hasta 7 más. Se busca él primero, y así ya se sabe cuántos lleva. `count` da los de cada código: seis como
     /// mucho.
     #[inline(always)]
@@ -218,9 +244,11 @@ impl View<'_> {
             let mut next = || {
                 let n = (!blank).trailing_zeros();
                 at += n as usize;
-                let neg = (*self.text.get_unchecked(at) == b'-') as u32;
-                at += neg as usize;
-                let n = n + neg;
+                let c = *self.text.get_unchecked(at);
+                let neg = (c == b'-') as u32;
+                let sign = neg | (c == b'+') as u32;
+                at += sign as usize;
+                let n = n + sign;
                 (stop, dot) = (stop.wrapping_shr(n), dot.wrapping_shr(n));
                 let len = stop.trailing_zeros();
                 let int = dot.trailing_zeros().min(len);
@@ -359,7 +387,10 @@ mod tests {
         }
         let mut m = Marks::default();
         let text = format!("{}12.5 l", " ".repeat(60));
-        let v = m.view(text.as_bytes());
+        // Las de antes, de un texto más largo, no se quedan.
+        m.view(&[b'('; 999]);
+        let (v, cost) = m.view(text.as_bytes());
+        assert_eq!(cost, price(b' ', text.as_bytes()));
         assert_eq!((v.skip(9), v.word(60), v.skip(1000), v.word(1000)), (60, 4, 1000, 64));
     }
 
@@ -395,11 +426,11 @@ mod tests {
                 let t = format!("{before}{a}{gap}{b}{end}{}", " ".repeat(ROOM));
                 let mut m = Marks::default();
                 // SAFETY: detrás hay blancos de sobra.
-                let (v, to, ok) = unsafe { m.view(t.as_bytes()).pair(0, true) };
+                let (v, to, ok) = unsafe { m.view(t.as_bytes()).0.pair(0, true) };
                 let near = |w: &str| {
                     let side = |s: &str| s.len() <= 7 && s.bytes().all(|c| c.is_ascii_digit());
-                    let (i, f) =
-                        w.strip_prefix('-').unwrap_or(w).split_once('.').unwrap_or((w.trim_start_matches('-'), ""));
+                    let bare = w.strip_prefix(['-', '+']).unwrap_or(w);
+                    let (i, f) = bare.split_once('.').unwrap_or((bare, ""));
                     (side(i) && side(f) && i.len() + f.len() > 0).then(|| w.parse::<f64>().unwrap().to_bits())
                 };
                 let want = (near(a), near(b));

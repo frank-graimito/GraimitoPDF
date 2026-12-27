@@ -368,7 +368,7 @@ fn carve(cov: &Coverage, hole: IRect) -> Coverage {
     out
 }
 
-fn union(a: IRect, b: IRect) -> IRect {
+pub(crate) fn union(a: IRect, b: IRect) -> IRect {
     if a.is_empty() {
         b
     } else if b.is_empty() {
@@ -767,7 +767,7 @@ impl Tape {
             }
             Shape::Specks(s) => {
                 // Lo ya hecho se hizo con esta matriz: los lotes solo existen a escala 1.
-                let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.dabs(&m, page)));
+                let dabs = s.done.clone().unwrap_or_else(|| Arc::new(s.spread(&m, page)));
                 return Ok((Path::new(), FillRule::NonZero, dabs.bounds, How::Dabs(dabs)));
             }
             Shape::Stroke(style) => {
@@ -885,17 +885,17 @@ impl Tape {
             .map(|i| if flat(i).is_some() { order(i) } else { made.next().unwrap_or(Err(Error::Limit("figura"))) })
             .collect();
         // Cada trazo finísimo de miles de segmentos da trabajo a todos los hilos: van de uno en uno.
-        for (o, r) in self.orders.iter().zip(&shapes) {
+        for (o, r) in self.orders.iter().zip(&mut shapes) {
             if let (Ok((.., How::Ink(ink))), Shape::Stroke(style)) = (r, &o.shape) {
                 let n = o.path.len();
-                // Pocas tareas: cada una recorre el trazado desde el principio hasta llegar a lo suyo.
-                let tasks = n.div_ceil(1 << 12).min(16);
+                let tasks = ink.tasks(n);
                 let m = o.ctm.then(m);
                 budget.spread(tasks, |i, budget| {
                     gr_raster::spent(); // lo de otros no es de esta
-                    ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks);
+                    ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks)?;
                     budget.work(gr_raster::spent())
                 })?;
+                ink.finish();
             }
         }
         crate::onion::covers(self, &mut shapes, &boxes, m);

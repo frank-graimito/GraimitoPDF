@@ -66,9 +66,10 @@ const FINE: f64 = 65536.0;
 /// una vez por fase.
 #[derive(Default)]
 pub struct Stamp {
-    key: Vec<[i32; 2]>,
     rule: FillRule,
     p: Vec<Point>,
+    /// Los de la que se acaba de pedir, para compararla con la de antes.
+    new: Vec<Point>,
     lo: Point,
     hi: Point,
     simple: bool,
@@ -84,49 +85,42 @@ struct Mask {
     row: i32,
     col: i32,
     rows: [u32; GRID + 2],
+    /// Filas hasta la última con algo: casi todas las figuras no tapan ninguna muestra.
+    used: usize,
 }
 
 impl Stamp {
     /// Cambia la forma por la del polígono (cerrado, en píxeles) de vértices `p`. `false` si mide más de un píxel de
     /// lado o no es finito.
     pub fn set(&mut self, p: impl Iterator<Item = Point>, rule: FillRule) -> bool {
-        // Comparar sobre la marcha: lo normal es que sea la de antes.
-        let (mut n, mut same) = (0, rule == self.rule);
-        for q in p {
-            let k = [(q.x * FINE).round() as i32, (q.y * FINE).round() as i32];
-            if same && self.key.get(n) != Some(&k) {
-                same = false;
-                self.key.truncate(n);
-            }
-            if !same {
-                self.key.truncate(n);
-                self.key.push(k);
-            }
-            n += 1;
-        }
-        if same && n == self.key.len() {
+        self.new.clear();
+        // Todo de una pasada: son pocos vértices, y cada bucle más acaba en un salto que no se adivina. Si la figura cabe,
+        // redondeados así ni las sumas ni los productos pierden nada: da igual el orden.
+        let (mut lo, mut hi) = (Point { x: f64::MAX, y: f64::MAX }, Point { x: f64::MIN, y: f64::MIN });
+        let (mut sum, mut twice, mut a) = (Point::default(), 0.0, Point::default());
+        self.new.extend(p.map(|q| {
+            let b = Point { x: (q.x * FINE).round() / FINE, y: (q.y * FINE).round() / FINE };
+            lo = Point { x: lo.x.min(b.x), y: lo.y.min(b.y) };
+            hi = Point { x: hi.x.max(b.x), y: hi.y.max(b.y) };
+            sum = Point { x: sum.x + b.x, y: sum.y + b.y };
+            // La arista desde el origen de la primera no suma nada.
+            twice += a.x * b.y - a.y * b.x;
+            a = b;
+            b
+        }));
+        if rule == self.rule && self.new == self.p {
             return self.fits();
         }
-        self.key.truncate(n);
+        std::mem::swap(&mut self.p, &mut self.new);
         self.rule = rule;
         self.ready = 0;
-        self.p.clear();
-        self.p.extend(self.key.iter().map(|k| Point { x: k[0] as f64 / FINE, y: k[1] as f64 / FINE }));
-        (self.lo, self.hi) = (Point { x: f64::MAX, y: f64::MAX }, Point { x: f64::MIN, y: f64::MIN });
-        for q in &self.p {
-            self.lo = Point { x: self.lo.x.min(q.x), y: self.lo.y.min(q.y) };
-            self.hi = Point { x: self.hi.x.max(q.x), y: self.hi.y.max(q.y) };
-        }
+        (self.lo, self.hi) = (lo, hi);
         if !self.fits() {
             return false;
         }
-        self.simple = is_simple(&self.p);
-        let mut twice = 0.0;
-        let mut a = self.p[self.p.len() - 1];
-        for &b in &self.p {
-            twice += a.x * b.y - a.y * b.x;
-            a = b;
-        }
+        let (n, b) = (self.p.len() as f64, self.p[0]);
+        self.simple = is_simple(&self.p, Point { x: sum.x / n, y: sum.y / n });
+        twice += a.x * b.y - a.y * b.x;
         self.area = (0.5 * twice.abs() * ONE) as u64;
         true
     }
@@ -174,12 +168,14 @@ impl Stamp {
         if self.ready & 1 << i == 0 {
             let mid = |f: usize| (f as f64 + 0.5) / PHASES as f64;
             let rule = if self.simple { FillRule::EvenOdd } else { self.rule };
-            self.masks[i] = samples(&self.p, (mid(fx), mid(fy)), self.lo, rule);
+            let mut m = samples(&self.p, (mid(fx), mid(fy)), self.lo, rule);
+            m.used = m.rows.iter().rposition(|&r| r != 0).map_or(0, |j| j + 1);
+            self.masks[i] = m;
             self.ready |= 1 << i;
         }
         let m = &self.masks[i];
         let (row, col) = (m.row + by as i32, m.col + bx as i32);
-        for (j, &bits) in m.rows.iter().enumerate() {
+        for (j, &bits) in m.rows[..m.used].iter().enumerate() {
             let j = row + j as i32;
             if bits == 0 || !(0..2 * GRID as i32).contains(&j) {
                 continue;
@@ -238,11 +234,8 @@ fn areas(p: &[Point], o: Point) -> [f64; 4] {
     [t[0], t[0] + t[1], b[0], b[0] + b[1]]
 }
 
-/// ¿Se ve todo el contorno desde su centro, dando una sola vuelta? Entonces no se corta a sí mismo.
-fn is_simple(p: &[Point]) -> bool {
-    let n = p.len() as f64;
-    let (sx, sy) = p.iter().fold((0.0, 0.0), |s, q| (s.0 + q.x, s.1 + q.y));
-    let c = Point { x: sx / n, y: sy / n };
+/// ¿Se ve todo el contorno desde su centro, `c`, dando una sola vuelta? Entonces no se corta a sí mismo.
+fn is_simple(p: &[Point], c: Point) -> bool {
     let (mut left, mut right, mut turns) = (false, false, 0);
     let mut a = p[p.len() - 1];
     for &b in p {
@@ -260,7 +253,7 @@ fn samples(p: &[Point], o: (f64, f64), lo: Point, rule: FillRule) -> Mask {
     const N: f64 = GRID as f64;
     const W: usize = GRID + 2;
     let (col, row) = ((lo.x * N + o.0).floor(), (lo.y * N + o.1).floor());
-    let mut m = Mask { row: row as i32, col: col as i32, rows: [0; W] };
+    let mut m = Mask { row: row as i32, col: col as i32, rows: [0; W], used: 0 };
     let put = |q: Point| Point { x: q.x * N + o.0 - col, y: q.y * N + o.1 - row };
     let mut a = put(p[p.len() - 1]);
     // Cada cruce de una fila cambia lo que hay desde su columna: con la regla par, voltea bits.
@@ -369,7 +362,8 @@ mod tests {
             p[1..].iter().for_each(|q| path.line_to(*q));
             let rule = if i % 2 == 0 { FillRule::NonZero } else { FillRule::EvenOdd };
             let want = crate::fill(&path, rule, IRect::new(0, 0, 12, 12)).unwrap();
-            let simple = is_simple(&p);
+            let c = p.iter().fold(Point::default(), |s, q| Point { x: s.x + q.x / n as f64, y: s.y + q.y / n as f64 });
+            let simple = is_simple(&p, c);
             let tol = if simple { 1e-4 } else { 0.12 };
             if simple {
                 exact += 1

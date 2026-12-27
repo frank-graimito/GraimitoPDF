@@ -55,6 +55,7 @@ fn memory() -> u64 {
 pub fn watch(lost: fn(&str, i64, &str)) {
     // Sin hilo no hay red, pero se puede leer igual.
     _ = std::thread::Builder::new().spawn(move || {
+        gr_base::pool::awaited();
         loop {
             std::thread::sleep(Duration::from_millis(20));
             let now = step();

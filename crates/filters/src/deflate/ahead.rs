@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// Lo que se espera sacar de cada trozo, y lo que cabe.
-const TARGET: usize = 3 << 20;
+const TARGET: usize = 2 << 20;
 const LIMIT: usize = 2 * TARGET;
 /// Sitio de más tras el límite: un bloque sin comprimir y lo que escribe por delante el bucle rápido.
 const SPARE: usize = 65535 + 1024;
@@ -30,6 +30,10 @@ const MARGIN: usize = 64 << 10;
 const ENOUGH: usize = 6 * STEP + (128 << 10);
 /// Bytes comprimidos por trozo.
 const PIECE: std::ops::RangeInclusive<usize> = (4 << 10)..=(2 << 20);
+/// Al acercarse el final los trozos encogen, para no quedarse esperando a que un núcleo lento acabe uno entero: cada uno
+/// lleva como mucho esta parte de lo que queda, o estos bits.
+const TAIL: usize = 16;
+const LEAST: usize = 1 << 19;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -251,7 +255,13 @@ impl Buffers {
     fn resolve(&mut self) -> &mut [u8] {
         if let Some(table) = self.table.first_chunk::<65536>() {
             let marked = &self.marked[WINDOW.min(self.marked.len())..];
-            self.bytes[WINDOW..WINDOW + self.marks].iter_mut().zip(marked).for_each(|(b, &v)| *b = table[v as usize]);
+            let (bytes, tail) = self.bytes[WINDOW..WINDOW + self.marks].as_chunks_mut::<8>();
+            let (words, rest) = marked[..self.marks].as_chunks::<8>();
+            // De ocho en ocho se escribe una vez y no ocho.
+            for (b, w) in bytes.iter_mut().zip(words) {
+                *b = (0..8).fold(0, |all, k| all | (table[w[k] as usize] as u64) << (8 * k)).to_le_bytes();
+            }
+            tail.iter_mut().zip(rest).for_each(|(b, &v)| *b = table[v as usize]);
         }
         &mut self.bytes[WINDOW..WINDOW + self.size]
     }
@@ -337,6 +347,15 @@ impl<T> State<T> {
             let (piece, sure) = match c.stage {
                 Stage::Guessed(p) => (p.filter(|p| p.start == self.bit), false),
                 Stage::Known(p) => (Some(p), true),
+                // No quedaba memoria para lo que sigue: quizá ahora sí.
+                Stage::Chained | Stage::Worked(_) if c.more => {
+                    self.chained += 1;
+                    if self.split() {
+                        continue;
+                    }
+                    self.chained -= 1;
+                    return;
+                }
                 _ => return,
             };
             let ok = piece.filter(|_| c.buffers.as_mut().is_some_and(|b| b.chain(&mut self.window)) || sure);
@@ -382,7 +401,7 @@ impl<T> State<T> {
     /// Lo que falta del último trozo encadenado, que se llenó, pasa a otro nuevo: así no espera a que se acabe con lo
     /// que ya tiene. `false` si no queda memoria.
     fn split(&mut self) -> bool {
-        let Some(mut new) = self.buffers() else { return false };
+        let Some(mut new) = self.buffers().or_else(|| self.steal()) else { return false };
         let Some(c) = self.chunks.get_mut(self.chained - 1) else { return false };
         c.more = false;
         let target = c.target;
@@ -394,6 +413,18 @@ impl<T> State<T> {
         let chunk = Chunk { stage: Stage::Pending(true), buffers: Some(new), ..self.chunk(target) };
         self.chunks.insert(self.chained, chunk);
         true
+    }
+
+    /// La memoria del último trozo adelantado: si donde el flujo empieza a comprimirse mejor la tienen toda los que
+    /// esperan, la cadena va de uno en uno. Se infla otra vez cuando le vuelva a tocar.
+    fn steal(&mut self) -> Option<Buffers> {
+        let last = self.chunks.pop_back_if(|c| matches!(c.stage, Stage::Guessed(_)))?;
+        self.next = self.chunks.back().map_or(self.bit, |c| c.target);
+        let mut b = last.buffers?;
+        if std::mem::take(&mut b.lent) {
+            self.marks.push(std::mem::take(&mut b.marked));
+        }
+        Some(b)
     }
 
     fn chunk(&mut self, target: usize) -> Chunk<T> {
@@ -461,7 +492,8 @@ impl<T> State<T> {
         }
         let mut b = self.buffers()?;
         let from = if first { self.bit } else { self.next };
-        self.next = from.saturating_add(self.step).min(bits);
+        let step = self.step.min((bits.saturating_sub(from) / TAIL).max(LEAST));
+        self.next = from.saturating_add(step).min(bits);
         let chunk = self.chunk(self.next);
         let id = chunk.id;
         if !first {
@@ -527,7 +559,10 @@ pub(super) fn inflate_beside<T: Send>(
 ) -> Result<Option<(Option<usize>, u64)>> {
     let Some(engine) = Engine::new(len, &read, max_out)? else { return Ok(None) };
     std::thread::scope(|scope| {
-        let worker = || engine.run(Role::Worker, &work, |_, _, _| true);
+        let worker = || {
+            pool::awaited();
+            engine.run(Role::Worker, &work, |_, _, _| true)
+        };
         let started = (0..pool::threads())
             .filter(|_| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, worker).is_ok())
             .count();
@@ -560,7 +595,7 @@ impl<'a, T: Send> Engine<'a, T> {
             chained: 0,
             free: Vec::new(),
             marks: vec![Vec::new(); pool::threads() + 2],
-            spare: 2 * pool::threads().min(16),
+            spare: 5 * pool::threads().min(16) / 2,
             next: start,
             step: 2 << 20, // 256 KB; luego, según lo que se infle
             bit: start,

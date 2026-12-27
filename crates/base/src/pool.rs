@@ -122,6 +122,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Dice al sistema que alguien está esperando lo que hace este hilo: así no reparte los núcleos a partes iguales con lo
+/// que haya de fondo. Los hilos nuevos no lo heredan. Si no lo atiende, todo va igual.
+pub fn awaited() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+        }
+        const USER_INITIATED: u32 = 0x19;
+        // SAFETY: solo cambia la prioridad de este hilo; un valor que no le guste lo devuelve como error.
+        unsafe { pthread_set_qos_class_self_np(USER_INITIATED, 0) };
+    }
+}
+
 /// Hilos que trabajan a la vez, contando el que llama. `GRAIMITO_THREADS` lo fija en las pruebas.
 pub fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
@@ -152,6 +166,7 @@ fn pool() -> &'static Pool {
 }
 
 fn worker(p: &'static Pool) {
+    awaited();
     p.work(None, |mut jobs| {
         jobs.1 += 1;
         let mut jobs = p.wake.wait(jobs).unwrap_or_else(PoisonError::into_inner);

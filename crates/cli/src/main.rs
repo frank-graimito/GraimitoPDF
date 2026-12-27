@@ -72,6 +72,7 @@ fn run(args: &[OsString]) -> i32 {
         error("abrir", 0, "LADO_PX no es un tamaño válido");
         return 1;
     };
+    gr_base::pool::awaited();
     net::watch(error);
     net::begin("abrir", 0);
     let t = Instant::now();

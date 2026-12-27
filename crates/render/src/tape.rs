@@ -1217,6 +1217,7 @@ impl Tape {
                 _ => None,
             };
             let mut local = None;
+            let mut tint = None;
             let cov = if let Some(c) = saved {
                 c
             } else if let How::Flat(f, dx, dy) = how
@@ -1225,7 +1226,11 @@ impl Tape {
                 &spare
             } else {
                 local.insert(match how {
-                    How::Dashed(d) => gr_raster::stroke(&order.path, &d.0, &d.1, part)?,
+                    How::Dashed(d) => {
+                        let (c, alpha) = gr_raster::stroke_with_tint(&order.path, &d.0, &d.1, part)?;
+                        tint = alpha;
+                        c
+                    }
                     How::Ink(ink) => ink.coverage(part)?,
                     How::Split(s) => s.fill(*rule, part)?,
                     // El área la corta por un lado: como cualquier otra figura.
@@ -1265,7 +1270,7 @@ impl Tape {
             let soft_mask = key.map(|k| &masks[&k]);
             let blend = gr_comp::Blend { mode: b.mode, alpha: b.alpha, shape_alpha: b.shape_alpha, soft_mask };
             let layer = &mut layers[top];
-            layer.label(i, matches!(how, How::Dashed(_)));
+            layer.label(i, tint);
             if *back == Matrix::IDENTITY || order.paint.solid().is_some() {
                 let source = Known(&*order.paint, &pre.opaque[i]);
                 gr_comp::paint(layer, cov, clip.as_deref(), &source, &blend)?;

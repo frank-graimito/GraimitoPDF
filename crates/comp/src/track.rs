@@ -168,9 +168,8 @@ impl Tracker {
         !self.off
     }
 
-    /// Empieza una figura, con su número y si es una tinta (ver [`Layer::label`]). Devuelve su cobertura de
-    /// meseta: 1, o menos si es una tinta rebajada y toda ella queda por debajo; su interior no es un borde.
-    pub(super) fn begin(&mut self, (label, tint): (u32, bool), figure: &Coverage) -> f32 {
+    /// La meseta es la tinta de una pasada, aunque dos se crucen y cubran más.
+    pub(super) fn begin(&mut self, (label, tint): (u32, Option<f32>), figure: &Coverage) -> f32 {
         let size = 4 * figure.rows.len() + 12 * figure.spans.len() + 4 * figure.values.len();
         let serial = self.found.figures.len() as u32 + 1;
         if !self.spend(size) || serial >= MARK {
@@ -178,10 +177,7 @@ impl Tracker {
             return 1.;
         }
         self.me = serial;
-        let mut top = 1.;
-        if tint && figure.spans.iter().all(|s| s.at != FULL) {
-            top = figure.values.iter().fold(0., |a: f32, &v| a.max(v)).clamp(f32::MIN_POSITIVE, 1.);
-        }
+        let top = tint.unwrap_or(1.).clamp(f32::MIN_POSITIVE, 1.);
         let (rows, spans, values) = &mut self.found.kept;
         let at = [rows.len(), spans.len(), values.len()];
         rows.extend_from_slice(&figure.rows);
@@ -273,7 +269,7 @@ impl Tracker {
             for j in from..to {
                 let (f, c) = (p.map_or(1., |v| v[j] * inv), q.map_or(1., |v| v[j]));
                 // Lo que la figura cubre de verdad en este píxel.
-                let own = f * c;
+                let own = f.min(1.) * c;
                 if !partial(own) {
                     continue;
                 }
@@ -360,10 +356,10 @@ impl Layer {
     }
 
     /// Número de la figura que va a pintar el siguiente `paint` en esta capa: es el que la acompaña en
-    /// [`Conflicts::figures`]. `tint` avisa de que su cobertura puede venir rebajada entera por un factor
+    /// [`Conflicts::figures`]. `tint` indica la cobertura del interior de una pasada
     /// (guiones más finos que el píxel, integrados): el interior de una tinta así no es un borde. Lo que se
     /// pinte sin número deja sus píxeles fuera del repaso.
-    pub fn label(&mut self, figure: usize, tint: bool) {
+    pub fn label(&mut self, figure: usize, tint: Option<f32>) {
         self.label = Some((figure as u32, tint));
     }
 
@@ -464,7 +460,7 @@ mod tests {
         let mut layer = Layer::new(figures[0].0.area).unwrap();
         layer.track(false).unwrap();
         for (i, (figure, clip)) in figures.iter().enumerate() {
-            layer.label(i, false);
+            layer.label(i, None);
             paint(&mut layer, figure, clip.as_ref(), &Solid([0., 0., 0., 1.]), &Blend::default()).unwrap();
         }
         layer
@@ -472,6 +468,16 @@ mod tests {
 
     fn marks(figures: &[(Coverage, Option<Coverage>)]) -> Vec<i32> {
         xs(&mut tracked(figures))
+    }
+
+    #[test]
+    fn integrated_plateau() {
+        let c = row(&[0.25, 0.4375, 0.25]);
+        let mut layer = Layer::new(c.area).unwrap();
+        layer.track(false).unwrap();
+        layer.label(0, Some(0.25));
+        paint(&mut layer, &c, None, &Solid([0., 0., 0., 1.]), &Blend::default()).unwrap();
+        assert_eq!(layer.conflicts().unwrap().figures[0].top, 0.25);
     }
 
     #[test]
@@ -517,7 +523,7 @@ mod tests {
         paint(&mut layer, &row(&[1.0, 0.5, 1.0, 1.0]), None, &Solid([0., 0., 1., 1.]), &Blend::default()).unwrap();
         layer.track(true).unwrap();
         for (i, v) in [0.3, 0.7].into_iter().enumerate() {
-            layer.label(i, false);
+            layer.label(i, None);
             paint(&mut layer, &row(&[v; 4]), None, &Solid([1., 0., 0., 1.]), &Blend::default()).unwrap();
         }
         let found = layer.conflicts().unwrap();

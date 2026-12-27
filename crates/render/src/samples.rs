@@ -92,7 +92,7 @@ struct Draw<'a> {
     /// Desde dónde está en [`Pass::colors`] su pintura en cada uno de `hits`, si no es de un color.
     colors: usize,
     mask: Option<usize>,
-    /// El contorno que se muestrea, si se muestrea, y lo que en un trazo con guiones se tinta con `tint`.
+    /// El contorno que se muestrea, si se muestrea, y los guiones integrados con tinta `tint` por pasada.
     outline: Option<Outline<'a>>,
     faint: Path,
     tint: f32,
@@ -346,7 +346,7 @@ impl Stripe {
                         if again {
                             // Entera dentro del recorte: su área ya es lo que se ve.
                             some = if solid == 0 { cut } else { u64::MAX };
-                        } else if (count / N as f32 - area).abs() <= TRUST {
+                        } else if faint != u64::MAX && (count / N as f32 - area).abs() <= TRUST {
                             (full, some, v) = (solid & cut, faint & cut, d.tint);
                         }
                     }
@@ -476,8 +476,8 @@ impl<'a> Pass<'a> {
                 Some(c) => Some(self.clip(c, slots, &mut clips)?),
                 None => None,
             };
-            // Dónde cubre la figura los píxeles que cubre a medias. Los guiones integrados cubren su contorno
-            // con la parte pintada de su periodo.
+            // En los guiones integrados el contorno señala dónde hay tinta. El área guardada
+            // distingue la cobertura de una pasada de la de varias que se cruzan.
             let (path, rule, _, how) = pre.shapes[i].as_ref().map_err(Clone::clone)?;
             // De una figura aplanada no se guardó el contorno colocado, ni de las que no cupieron.
             let path = match how {

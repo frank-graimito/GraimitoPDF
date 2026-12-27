@@ -569,3 +569,47 @@ fn tangles_give_up_in_time() {
     let paid = spent();
     assert!(paid < 200_000_000, "{paid}");
 }
+
+fn integrated(p: &Path, period: f64) -> Vec<f32> {
+    let style = StrokeStyle { width: 4., dash: [period * 0.25, period * 0.75].into(), ..Default::default() };
+    dense(&stroke(p, &style, &Matrix::IDENTITY, AREA).unwrap())
+}
+
+#[test]
+fn integrated_duplicate() {
+    let mut rect = line(pt(4., 4.), pt(28., 4.));
+    rect.line_to(pt(28., 28.));
+    rect.line_to(pt(4., 28.));
+    rect.close();
+    for p in [rect, line(pt(4., 16.), pt(28., 16.))] {
+        let mut twice = p.clone();
+        twice.append(&p);
+        for period in [0.01, 1e-6] {
+            assert!(integrated(&p, period) == integrated(&twice, period));
+        }
+    }
+}
+
+#[test]
+fn integrated_aligned_parallel_lines() {
+    let mut p = line(pt(4., 15.), pt(28., 15.));
+    p.append(&line(pt(4., 17.), pt(28., 17.)));
+    for period in [0.01, 1e-6] {
+        assert_eq!(integrated(&p, period)[15 * 32 + 15], 0.25);
+    }
+}
+
+#[test]
+fn integrated_short_joint() {
+    let mut p = line(pt(13., 16.), pt(16., 16.));
+    p.line_to(pt(16., 19.));
+    assert_eq!(integrated(&p, 1e-6)[16 * 32 + 15], 0.25);
+}
+
+#[test]
+fn integrated_three_directions() {
+    let mut p = line(pt(4., 16.), pt(28., 16.));
+    p.append(&line(pt(16., 4.), pt(16., 28.)));
+    p.append(&line(pt(4., 4.), pt(28., 28.)));
+    assert_eq!(integrated(&p, 1e-6)[15 * 32 + 15], 1. - 0.75_f32.powi(3));
+}

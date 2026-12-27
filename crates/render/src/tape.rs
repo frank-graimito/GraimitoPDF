@@ -468,7 +468,7 @@ impl Prepared {
         };
         // Los grupos los abren y cierran todas.
         EACH * self.groups.len() * self.page.height().div_ceil(step)
-            + self.shapes.iter().map(one).sum::<usize>()
+            + self.shapes.iter().chain(&self.clips).map(one).sum::<usize>()
             + self.masks.values().map(|m| m.weight(step)).sum::<usize>()
     }
 
@@ -1621,7 +1621,15 @@ mod tests {
         let (tall, low) = (tall_rows(1000, 1), band_rows(1000, 1));
         assert!(tall > low);
         assert_eq!([rows(fill(200, Blend::NORMAL), 0), rows(fill(200, Blend::NORMAL), HEAVY)], [low, tall]);
-        assert_eq!([dashed(), fill(200, blend), fill(1000, Blend::NORMAL)].map(|t| rows(t, 0)), [tall; 3]);
+        let mut cut = fill(200, Blend::NORMAL);
+        cut.clips.push(Clip {
+            path: fill(1000, Blend::NORMAL).orders[0].path.clone(),
+            rule: FillRule::NonZero,
+            ctm: Matrix::IDENTITY,
+            parent: None,
+            bounds: gr_base::Rect { x0: 0.0, y0: 0.0, x1: 1000.0, y1: 1000.0 },
+        });
+        assert_eq!([dashed(), fill(200, blend), fill(1000, Blend::NORMAL), cut].map(|t| rows(t, 0)), [tall; 4]);
     }
 
     /// Quitar el hueco deja lo demás igual, también dentro de un tramo con valores.

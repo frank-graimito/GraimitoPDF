@@ -26,11 +26,13 @@ pub struct Limits {
     /// Quien llama ya tiene a todos los hilos ocupados, cada uno con su imagen: no se hace trabajo de más para acabar
     /// antes, y la memoria se divide entre ellos. Si una da `Error::Limit`, hay que repetirla sin esto.
     pub nested: bool,
+    /// Con `nested`: quedan hilos libres, y el trabajo de más para acabar antes sí se hace.
+    pub spare: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_pixels: 1 << 28, max_bytes: 512 << 20, color_transform: None, nested: false }
+        Limits { max_pixels: 1 << 28, max_bytes: 512 << 20, color_transform: None, nested: false, spare: false }
     }
 }
 

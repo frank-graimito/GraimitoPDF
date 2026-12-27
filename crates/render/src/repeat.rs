@@ -307,7 +307,8 @@ pub(crate) fn ahead(mut list: Vec<(FlatKey, Arc<Path>, Shape, gr_base::Matrix)>,
         let all = lock(all);
         list.retain(|w| !all.known.contains_key(&w.0));
     }
-    let made: Vec<_> = list.iter().map(|(_, path, shape, m)| flatten(path, shape, m)).collect();
+    // Unas cuestan mil veces más que otras: que ayude quien esté libre.
+    let made = pool::map(list.len(), |i| flatten(&list[i].1, &list[i].2, &list[i].3));
     let mut done = lock(done);
     for ((key, path, ..), flat) in list.iter().zip(made) {
         if full(&done) {

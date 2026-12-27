@@ -527,7 +527,7 @@ fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<P
         done
     };
     // Si no hay teselas para todos los hilos, de una en una, que por dentro también se reparten.
-    let few = limits.nested || tiles.len() < pool::threads() || pool::threads() == 1;
+    let few = (limits.nested && !limits.spare) || tiles.len() < pool::threads() || pool::threads() == 1;
     let mut shared = if few { Vec::new() } else { pool::map(tiles.len(), |i| tile(i, pool::threads())) }.into_iter();
     // Aunque una falle se leen todas, que es lo que hacen los hilos: el coste sale igual con uno.
     let mut all = Ok(());

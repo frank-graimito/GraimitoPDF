@@ -179,7 +179,13 @@ fn mutations() {
             encoded_byte_align: i % 3 == 0,
             end_of_block: i % 4 != 0,
             black_is_1: i % 2 == 1,
-            limits: Limits { max_pixels: 1 << 16, max_bytes: 1 << 20, color_transform: None, nested: false },
+            limits: Limits {
+                max_pixels: 1 << 16,
+                max_bytes: 1 << 20,
+                color_transform: None,
+                nested: false,
+                spare: false,
+            },
         };
         let _ = ccitt::decode(&data, &params);
     }

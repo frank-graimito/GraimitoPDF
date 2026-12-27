@@ -78,7 +78,7 @@ fn corpus_111() {
 #[test]
 fn limits_and_empty() {
     assert!(jbig2::decode(&[], None, Limits::default()).is_err());
-    let huge = Limits { max_pixels: 16, max_bytes: 1024, color_transform: None, nested: false };
+    let huge = Limits { max_pixels: 16, max_bytes: 1024, color_transform: None, nested: false, spare: false };
     let dir = corpus();
     let p = dir.join("base.jb2");
     if p.is_file() {
@@ -99,7 +99,7 @@ fn mutations() {
         state ^= state << 17;
         state
     };
-    let limits = Limits { max_pixels: 1 << 16, max_bytes: 1 << 20, color_transform: None, nested: false };
+    let limits = Limits { max_pixels: 1 << 16, max_bytes: 1 << 20, color_transform: None, nested: false, spare: false };
     for i in 0..20_000 {
         let mut data = if i % 3 == 0 { seed.clone() } else { vec![0u8; (next() as usize % 120) + 1] };
         for _ in 0..=(next() as usize % 12) {

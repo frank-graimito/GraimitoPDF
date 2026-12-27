@@ -354,7 +354,8 @@ impl Layer {
     ///
     /// Una marca sin otra al lado se descarta: un borde compartido las deja en fila, y una suelta es casi
     /// siempre una coincidencia fortuita de dos bordes que se cruzan, que no gana nada y cuesta aplanar otra
-    /// vez las dos figuras. Tampoco se da por conflicto un píxel pintado además con `dab` o sin número: esa
+    /// vez las dos figuras. En la primera y la última fila no se descarta: su vecina puede estar en la banda de al lado,
+    /// y la costura se vería. Tampoco se da por conflicto un píxel pintado además con `dab` o sin número: esa
     /// tinta no está entre las figuras y quien lo repasara la perdería.
     pub fn conflicts(&mut self) -> Option<Conflicts> {
         let t = self.tracker.take()?;
@@ -370,7 +371,8 @@ impl Layer {
                 inside && bit(&t.edged, at(x, y)) && t.grid[cell(at(x, y))].owner & MARK != 0
             };
             let near = |x: i32, y: i32| (-1..=1).any(|i| (-1..=1).any(|j| (i, j) != (0, 0) && marked(x + i, y + j)));
-            found.marks.retain(|&(x, y)| near(x, y) && !bit(&dabs, at(x, y)));
+            let rim = |y: i32| y == a.y0 || y == a.y1 - 1;
+            found.marks.retain(|&(x, y)| (rim(y) || near(x, y)) && !bit(&dabs, at(x, y)));
             found.marks.sort_unstable_by_key(|&(x, y)| (y, x));
             // Sin copia, o nadie ha pintado encima (lo de antes sigue ahí) o no había nada.
             let before = |i: usize| {
@@ -464,7 +466,13 @@ mod tests {
         let c = (row(&[0.0, 0.0, 0.0, 0.0, 0.3, 0.3]), None);
         assert_eq!(marks(&[a, b, c]), [0, 1, 4, 5]);
         // Una coincidencia suelta, sin otra al lado, no cuenta.
-        assert_eq!(marks(&[(row(&[0.3, 0.3, 0.6]), None), (row(&[0.7, 0.2, 0.0]), None)]), []);
+        let inner = |values: &[f32]| {
+            let c = row(values);
+            (Coverage { area: IRect { y1: 3, ..c.area }, rows: vec![0, 0, 1, 1], ..c }, None)
+        };
+        assert_eq!(marks(&[inner(&[0.3, 0.3, 0.6]), inner(&[0.7, 0.2, 0.0])]), []);
+        // Salvo en el borde de la banda: la de al lado puede estar en la siguiente.
+        assert_eq!(marks(&[(row(&[0.3, 0.3, 0.6]), None), (row(&[0.7, 0.2, 0.0]), None)]), [0]);
         // Dos figuras con la misma cobertura (el mismo recorte para las dos), en los píxeles 1 y 2.
         let under = || (row(&[1.0, 1.0, 1.0, 0.0]), Some(row(&[1.0, 0.4, 0.7, 0.4])));
         assert_eq!(marks(&[under(), under()]), [1, 2]);

@@ -202,7 +202,7 @@ fn limits_and_empty() {
     assert!(jpx::decode(&[], Limits::default()).is_err());
     assert!(jpx::decode(&[0xFF, 0x4F], Limits::default()).is_err());
     let (data, w, h, _, _) = pillow_jpx("gray");
-    let tight = Limits { max_pixels: 4, max_bytes: 64, color_transform: None, nested: false };
+    let tight = Limits { max_pixels: 4, max_bytes: 64, color_transform: None, nested: false, spare: false };
     assert!(jpx::decode(&data, tight).is_err());
     let _ = (w, h);
 }
@@ -218,7 +218,7 @@ fn mutations() {
         state ^= state << 17;
         state
     };
-    let limits = Limits { max_pixels: 1 << 16, max_bytes: 1 << 20, color_transform: None, nested: false };
+    let limits = Limits { max_pixels: 1 << 16, max_bytes: 1 << 20, color_transform: None, nested: false, spare: false };
     for i in 0..20_000 {
         let mut data = if i % 3 == 0 { seed.clone() } else { vec![0u8; (next() as usize % 80) + 1] };
         for _ in 0..=(next() as usize % 10) {
@@ -266,6 +266,13 @@ fn memory_is_shared_between_threads() {
     let tiles = threads.max(2) as u32;
     let all = jpx::decode(&precincts(tiles, side.min(1448)), Limits::default()).unwrap();
     assert!(all.width == tiles * side.min(1448) && all.data.iter().all(|&v| v == 128));
+    // Con hilos libres se reparten las teselas: sale y cuesta lo mismo.
+    let read = |spare| {
+        let limits = Limits { nested: true, spare, ..Limits::default() };
+        let (image, ns) = jpx::decode_counted(&precincts(2 * tiles, 64), 0, false, limits);
+        (image.unwrap().image.data, ns)
+    };
+    assert!(read(true) == read(false));
 }
 
 /// Los precintos de todas las teselas tienen un tope, y no solo los de cada una; lo leído se cuenta aunque no salga nada.

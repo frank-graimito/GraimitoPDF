@@ -46,33 +46,34 @@ pub(super) fn find(mut b: Bits) -> Option<usize> {
     None
 }
 
-fn finish(mut r: InflateReader, mut consumer: impl FnMut(&[u8]) -> bool) -> bool {
+fn finish(mut r: InflateReader, mut consumer: impl FnMut(&[u8]) -> bool) -> (bool, u64) {
     while let Some(bytes) = r.next_chunk() {
         if !consumer(bytes) {
-            return false;
+            return (false, r.cost());
         }
     }
-    r.complete()
+    (r.complete(), r.cost())
 }
 
 /// Emite en orden, hasta max_out bytes. Devuelve true solo con un final y suma válidos. Si el consumidor
 /// devuelve false, no se infla más. Corre en el hilo que llama y no necesita ser Sync.
 pub fn inflate_parallel(data: &[u8], max_out: usize, mut consumer: impl FnMut(&[u8]) -> bool) -> bool {
     let read = |at: usize, out: &mut [u8]| out.copy_from_slice(&data[at..at + out.len()]);
-    inflate_parallel_map(data, read, max_out, |_| (), |bytes, _| consumer(bytes))
+    inflate_parallel_map(data, read, max_out, |_| (), |bytes, _| consumer(bytes)).0
 }
 
 /// Como [`inflate_parallel`]; de cada trozo inflado en paralelo, el mismo hilo que lo acaba calcula además `map`.
 /// Los que se inflan en serie llegan al consumidor sin él. Mientras consume no se para de inflar (ver ahead.rs).
 /// `read(at, out)` copia los mismos bytes que hay en `data`, si puede ser sin traer a memoria un fichero proyectado.
+/// Lo segundo es [`Decoded::cost`]: lo que da un flujo no dice lo que cuestan sus bloques, y hay que cobrarlo.
 pub fn inflate_parallel_map<T: Send>(
     data: &[u8],
     read: impl Fn(usize, &mut [u8]) + Sync,
     max_out: usize,
     map: impl Fn(&[u8]) -> T + Sync,
     mut consumer: impl FnMut(&[u8], Option<T>) -> bool,
-) -> bool {
-    let mut r = InflateReader::new(data, max_out);
+) -> (bool, u64) {
+    let mut r = InflateReader::open(data, max_out, MAX_COST);
     if pool::threads() == 1 || data.len() < 512 * 1024 || max_out < WINDOW || r.done || r.end != 0 || r.damaged {
         return finish(r, |b| consumer(b, None));
     }
@@ -93,11 +94,12 @@ pub fn inflate_parallel_map<T: Send>(
         consumer(bytes, Some(mapped))
     });
     match done {
-        Ok(Some(Some(end))) => {
+        Ok(Some((Some(end), cost))) => {
             r.bits.pos = end;
-            !wrapped || r.bits.bytes(4).is_some_and(|x| x == (adler.value() as u32).to_be_bytes())
+            (!wrapped || r.bits.bytes(4).is_some_and(|x| x == (adler.value() as u32).to_be_bytes()), cost)
         }
+        Ok(Some((None, cost))) => (false, cost),
         Ok(None) => finish(r, |b| consumer(b, None)),
-        _ => false,
+        Err(_) => (false, 0),
     }
 }

@@ -268,8 +268,10 @@ for z in (zlib.compress(noise,1),zlib.compress(text,6),zlib.compress(mixed,9),zl
                 got.extend(copy);
                 true
             });
-            if done.unwrap().is_some() {
+            if let Some((_, cost)) = done.unwrap() {
                 assert!(expected == got, "{} y {} bytes", expected.len(), got.len());
+                // Lo que cuestan los bloques no depende de cómo se repartan.
+                assert!(limit < usize::MAX || cost == inflate(z, limit).cost);
             }
         };
         check(z, usize::MAX);

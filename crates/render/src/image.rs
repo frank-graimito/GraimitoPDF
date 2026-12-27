@@ -13,7 +13,9 @@ use crate::tile::same;
 use gr_base::{Budget, Error, FillRule, Matrix, Paint, Path, Rect, Result, Rgba, Solid, pool};
 use gr_codecs::{Limits, ccitt, dct, jbig2, jpx};
 use gr_doc::{Bytes, Dict, Doc, Lexer, Obj, Stream, StreamData, Token, is_space};
-use gr_filters::{InflateReader, PredictorParams, inflate_ahead, png_row, png_rows, predictor, tiff_rows};
+use gr_filters::{
+    InflateReader, MAX_COST, PredictorParams, UNPAYABLE, inflate_ahead, png_row, png_rows, predictor, tiff_rows,
+};
 use gr_paint::{ColorSpace, Image, ImageSpec, MaskKind, Place, Plane, Rows, Slab, Stencil};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -355,6 +357,11 @@ fn unfilter<'a>(doc: &Doc, d: &Dict, data: &'a [u8], max: usize, cost: &mut u64)
     for (i, f) in filters.iter().enumerate() {
         let f = doc.resolve(f)?;
         let p = doc.resolve(parms.get(i).unwrap_or(&Obj::Null))?;
+        // Como en `Doc::stream`: el tope de cada filtro no basta.
+        if *cost > MAX_COST / 2 {
+            *cost = UNPAYABLE;
+            return Err(BAD);
+        }
         let mut v = match f.as_name().ok_or(BAD)? {
             b"FlateDecode" | b"Fl" => gr_filters::inflate(&out.data, max),
             b"LZWDecode" | b"LZW" => {
@@ -369,9 +376,10 @@ fn unfilter<'a>(doc: &Doc, d: &Dict, data: &'a [u8], max: usize, cost: &mut u64)
                 return Ok(out);
             }
         };
-        *cost += INFLATE * v.data.len() as u64;
+        *cost += INFLATE * (v.data.len() as u64 + v.cost);
         if let Some(p) = predictor_params(doc, &p)? {
             v = predictor(&v.data, p);
+            *cost += INFLATE * v.cost;
         }
         out.data = Cow::Owned(v.data);
     }
@@ -418,9 +426,9 @@ fn before_flate(doc: &Doc, s: &Arc<Stream>) -> Result<Option<(Stream, Option<Pre
     Ok(Some((out, predictor)))
 }
 
-/// Infla `data` a trozos y los pasa a `rows`, hasta que no haga falta más.
-fn flow<const C: usize>(data: &[u8], max: u64, p: Option<PredictorParams>, rows: &mut Rows<C>) -> Result<()> {
-    let mut reader = InflateReader::new(data, usize::try_from(max).unwrap_or(usize::MAX));
+/// Infla `data` a trozos y los pasa a `rows`, hasta que no haga falta más. Devuelve lo que han costado sus bloques.
+fn flow<const C: usize>(data: &[u8], max: u64, p: Option<PredictorParams>, rows: &mut Rows<C>) -> Result<u64> {
+    let mut reader = InflateReader::open(data, usize::try_from(max).unwrap_or(usize::MAX), MAX_COST);
     let stop = (rows.needed().end as u64).saturating_mul(rows.stride() as u64);
     // Fila del predictor: sus bytes, y si lleva delante el del tipo.
     let (line, png, step) = match p {
@@ -477,7 +485,7 @@ fn flow<const C: usize>(data: &[u8], max: u64, p: Option<PredictorParams>, rows:
         }
         pending.drain(..whole);
         if ended || pushed >= stop {
-            return Ok(());
+            return Ok(reader.cost());
         }
     }
 }
@@ -490,7 +498,7 @@ struct Seam {
 }
 
 /// Como [`flow`], con `read` en vez de los datos: cada trozo inflado se deshace y se reduce en el hilo que lo infló,
-/// desde su primera fila que no dependa de la de encima. Las de antes esperan al trozo anterior. `false`, sin haber
+/// desde su primera fila que no dependa de la de encima. Las de antes esperan al trozo anterior. `None`, sin haber
 /// tocado `rows`, si no se puede ir por aquí.
 fn flow_ahead<const C: usize>(
     len: usize,
@@ -498,7 +506,7 @@ fn flow_ahead<const C: usize>(
     max: u64,
     p: Option<PredictorParams>,
     rows: &Rows<C>,
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     let line = rows.stride();
     // Sin predictor, TIFF (cada fila va por libre) o PNG, con filas iguales que las de la imagen.
     let (png, step) = match p {
@@ -506,17 +514,17 @@ fn flow_ahead<const C: usize>(
         Some(p) => {
             let bits = p.colors.checked_mul(p.bits_per_component).ok_or(BAD)?;
             if bits.checked_mul(p.columns).ok_or(BAD)?.div_ceil(8) != line {
-                return Ok(false);
+                return Ok(None);
             }
             match p.predictor {
                 2 if tiff_rows(&mut [], p) => (false, 1),
                 10.. => (true, bits.div_ceil(8)),
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
     };
     if line == 0 || line > MAX_DATA {
-        return Ok(false);
+        return Ok(None);
     }
     let pitch = line + png as usize;
     // Lo que falta del trozo que empieza en `offset` hasta la primera fila que empieza en él, y cuál es.
@@ -565,7 +573,7 @@ fn flow_ahead<const C: usize>(
         true
     };
     let stop = (rows.needed().end as u64).saturating_mul(pitch as u64);
-    inflate_ahead(len, read, max.min(stop), work, join).map(|done| done.is_some())
+    inflate_ahead(len, read, max.min(stop), work, join).map(|done| done.map(|d| d.1))
 }
 
 /// Claves y valores abreviados de una imagen en línea (tablas 91 y 92). Los nombres de filtros y espacios se
@@ -1372,23 +1380,21 @@ impl Loader<'_> {
                 let max = expected.saturating_mul(2).saturating_add(CHUNK as u64);
                 // Si se guarda menos de lo que se lee. Sin otros filtros ni cifrado, los datos no se tocan aquí: leerlos
                 // de la proyección dejaría en memoria el fichero entero.
-                let ahead = (rows.bytes(0) as u64) < expected
-                    && match &d.data {
-                        Cow::Borrowed(b) => flow_ahead(
-                            b.len(),
-                            |at, out| self.doc.stream_copy(&before, at, out),
-                            max,
-                            predictor,
-                            &rows,
-                        )?,
-                        Cow::Owned(v) => {
-                            let read = |at: usize, out: &mut [u8]| out.copy_from_slice(&v[at..at + out.len()]);
-                            flow_ahead(v.len(), read, max, predictor, &rows)?
-                        }
-                    };
-                if !ahead {
-                    flow(&d.data, max, predictor, &mut rows)?;
-                }
+                let ahead = match &d.data {
+                    _ if rows.bytes(0) as u64 >= expected => None,
+                    Cow::Borrowed(b) => {
+                        flow_ahead(b.len(), |at, out| self.doc.stream_copy(&before, at, out), max, predictor, &rows)?
+                    }
+                    Cow::Owned(v) => {
+                        let read = |at: usize, out: &mut [u8]| out.copy_from_slice(&v[at..at + out.len()]);
+                        flow_ahead(v.len(), read, max, predictor, &rows)?
+                    }
+                };
+                let blocks = match ahead {
+                    Some(cost) => cost,
+                    None => flow(&d.data, max, predictor, &mut rows)?,
+                };
+                self.budget.work(price(INFLATE * blocks))?;
                 return Ok(rows.finish());
             }
         };
@@ -1609,7 +1615,7 @@ fn ahead_matches_flow() {
             fast.reserve().unwrap();
             flow(data, u64::MAX, p, &mut slow).unwrap();
             let read = |at: usize, out: &mut [u8]| out.copy_from_slice(&data[at..at + out.len()]);
-            assert!(flow_ahead(data.len(), read, u64::MAX, p, &fast).unwrap());
+            assert!(flow_ahead(data.len(), read, u64::MAX, p, &fast).unwrap().is_some());
             let [slow, fast] = [slow, fast].map(|r| Image::new(r.finish(), None, None));
             assert_eq!(slow.opaque(), fast.opaque(), "caso {n}");
             for y in area.y0..area.y1 {

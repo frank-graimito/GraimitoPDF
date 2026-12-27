@@ -93,6 +93,7 @@ impl Interp<'_> {
         let device = device.as_ref();
         let mut done = Ok(());
         // Un flujo cortado o corrupto se ejecuta hasta donde llegue.
+        let mut blocks = 0;
         let complete = if deflated {
             let guess = Mutex::new(self.guess());
             let now = || guess.lock().unwrap_or_else(PoisonError::into_inner);
@@ -112,7 +113,7 @@ impl Interp<'_> {
                 false => out.copy_from_slice(&data.data[at..at + out.len()]),
             };
             let mut first = true;
-            gr_filters::inflate_parallel_map(&data.data, read, usize::MAX, map, |bytes, piece| {
+            let consume = |bytes: &[u8], piece: Option<(u64, Option<_>)>| {
                 // Solo en el primer trozo: buscarlas en todos, en serie, cuesta más de lo que ahorra.
                 if std::mem::take(&mut first) {
                     self.open_fonts(&[bytes], res);
@@ -124,7 +125,10 @@ impl Interp<'_> {
                 });
                 *now() = self.guess();
                 done.is_ok()
-            })
+            };
+            let (complete, cost) = gr_filters::inflate_parallel_map(&data.data, read, usize::MAX, map, consume);
+            blocks = cost;
+            complete
         } else {
             if whole >= MAX_WHOLE as u64 {
                 return Err(Error::Limit("contenido demasiado grande"));
@@ -139,6 +143,7 @@ impl Interp<'_> {
             data.complete
         };
         done?;
+        self.budget.work(crate::color::price(blocks))?;
         if complete { self.serial(rd, b"\n", res) } else { self.finish_reading(rd, res) }
     }
 

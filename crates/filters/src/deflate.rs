@@ -202,13 +202,14 @@ impl Tables {
 
 #[derive(Default)]
 struct Decoder {
-    fast: fast::Fast,
-    tables: Tables,
-    /// Las tablas montadas son las de los códigos fijos, que son siempre las mismas.
-    fixed: bool,
+    /// Las de los códigos fijos, que son siempre las mismas y se montan una vez, y las del bloque dinámico en curso.
+    codes: [(fast::Fast, Tables); 2],
+    /// El bloque en curso es dinámico.
+    dynamic: bool,
     active: bool,
     last: bool,
-    /// Nanosegundos gastados en empezar bloques, que la salida no enseña: los hay que no dan ni un byte.
+    /// Nanosegundos gastados en empezar bloques, que la salida no enseña: los hay que no dan ni un byte. Depende solo de
+    /// los bloques: montar las tablas fijas, una vez por hilo, no se cuenta.
     cost: u64,
 }
 /// Lo que se tarda en empezar un bloque, y en montar tablas.
@@ -257,31 +258,35 @@ impl Decoder {
                     *pos += available;
                     return (available == n).then_some(());
                 }
-                1 if self.fixed => {}
-                kind @ (1 | 2) => {
-                    self.cost += TABLES;
-                    self.fixed = false;
-                    if kind == 1 {
-                        self.tables.fixed()?
-                    } else {
-                        self.tables.dynamic(b)?
+                1 => {
+                    let (fast, tables) = &mut self.codes[0];
+                    if tables.lit.mask == 0 {
+                        tables.fixed()?;
+                        fast.build(tables)?;
                     }
-                    self.fast.build(&self.tables)?;
-                    self.fixed = kind == 1;
+                    self.dynamic = false;
+                }
+                2 => {
+                    self.cost += TABLES;
+                    let (fast, tables) = &mut self.codes[1];
+                    tables.dynamic(b)?;
+                    fast.build(tables)?;
+                    self.dynamic = true;
                 }
                 _ => return None,
             }
             self.active = true;
         }
+        let (fast, tables) = &self.codes[self.dynamic as usize];
         while *pos < stop {
-            self.fast.run(b, out, pos, stop);
+            fast.run(b, out, pos, stop);
             if *pos >= stop {
                 break;
             }
 
             // Un par longitud/distancia ocupa como máximo 15+5+15+13 bits.
             let word = b.peek();
-            let e = self.tables.lit.lookup(word)?;
+            let e = tables.lit.lookup(word)?;
             let c = e.value as usize;
             if c <= 256 {
                 b.skip(e.bits as usize)?;
@@ -296,7 +301,7 @@ impl Decoder {
                 let le = if k == 28 { 0 } else { (k / 4).saturating_sub(1) };
                 let n = *LENGTH.get(k)? + ((word >> e.bits) as usize & ((1 << le) - 1));
                 let shift = e.bits as usize + le;
-                let de = self.tables.dist.lookup(word >> shift)?;
+                let de = tables.dist.lookup(word >> shift)?;
                 let code = de.value as usize;
                 if code >= 30 {
                     return None;
@@ -395,7 +400,8 @@ impl<'a> InflateReader<'a> {
     pub fn new(data: &'a [u8], max_out: usize) -> Self {
         Self::open(data, max_out, u64::MAX)
     }
-    fn open(data: &'a [u8], max_out: usize, most: u64) -> Self {
+    /// Se para si sus bloques cuestan más de `most`: ver [`Self::cost`].
+    pub fn open(data: &'a [u8], max_out: usize, most: u64) -> Self {
         // Un primer bloque sin comprimir puede empezar con un CMF aparente:
         // los cinco bits de relleno no tienen significado en DEFLATE crudo.
         let stored = data.len() >= 5 && data[0] & 6 == 0 && data[1] ^ data[3] == 255 && data[2] ^ data[4] == 255;
@@ -459,7 +465,7 @@ impl<'a> InflateReader<'a> {
         reader
     }
     /// Lo de [`Decoded::cost`], de lo leído hasta ahora.
-    fn cost(&self) -> u64 {
+    pub fn cost(&self) -> u64 {
         if self.decoder.cost > self.most { UNPAYABLE } else { self.decoder.cost }
     }
     pub fn complete(&self) -> bool {
@@ -563,13 +569,10 @@ pub fn inflate_counted(data: &[u8], max_out: usize) -> (bool, usize, usize) {
 fn raw_zlib_limit_checksum() {
     let z = [120, 156, 75, 76, 74, 78, 164, 18, 2, 0, 67, 89, 28, 183];
     for data in [&z[..], &z[2..10]] {
-        assert_eq!(inflate(data, 75), Decoded { data: b"abc".repeat(25), complete: true, cost: BLOCK + TABLES });
-        assert_eq!(
-            inflate(data, 74),
-            Decoded { data: b"abc".repeat(25)[..74].to_vec(), complete: false, cost: BLOCK + TABLES }
-        );
+        assert_eq!(inflate(data, 75), Decoded { data: b"abc".repeat(25), complete: true, cost: BLOCK });
+        assert_eq!(inflate(data, 74), Decoded { data: b"abc".repeat(25)[..74].to_vec(), complete: false, cost: BLOCK });
     }
-    assert_eq!(inflate(&z[..12], 100), Decoded { data: b"abc".repeat(25), complete: false, cost: BLOCK + TABLES });
+    assert_eq!(inflate(&z[..12], 100), Decoded { data: b"abc".repeat(25), complete: false, cost: BLOCK });
 }
 
 /// Los códigos fijos no se montan en cada bloque, y lo que cuestan los demás se cuenta y tiene un tope.

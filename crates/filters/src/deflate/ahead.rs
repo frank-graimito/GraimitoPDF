@@ -63,6 +63,8 @@ struct Buffers {
     size: usize,
     /// Byte de cada marca.
     table: Vec<u8>,
+    /// De cada bloque empezado, dónde, contando la ventana, y lo que ha costado.
+    blocks: Vec<(usize, u64)>,
 }
 
 /// Cómo acabó de inflarse un trozo.
@@ -126,6 +128,7 @@ impl Buffers {
         }
         loop {
             let (from, at, active) = (*bit, *pos, self.decoder.active);
+            self.decoder.cost = 0;
             let mut b = Bits { data: &self.input, pos: from - self.at * 8 };
             let done = if MARKED {
                 self.decoder.block(&mut b, &mut self.marked, pos, stop)
@@ -135,6 +138,10 @@ impl Buffers {
             *bit = b.pos + self.at * 8;
             let ahead = self.at + self.input.len() - from / 8;
             if done.is_some() || self.at + self.input.len() == input.len || ahead >= ENOUGH {
+                if self.decoder.cost > 0 {
+                    self.blocks.try_reserve(1).map_err(|_| Error::Limit("memoria"))?;
+                    self.blocks.push((at, self.decoder.cost));
+                }
                 return Ok(done.is_some());
             }
             (*bit, *pos, self.decoder.active) = (from, at, active);
@@ -148,6 +155,7 @@ impl Buffers {
         let Some(start) = find(Bits { data: &self.input, pos: from - self.at * 8 }) else { return Ok(None) };
         let mut p = Piece { start: start + self.at * 8, ..Piece::default() };
         self.decoder.active = false;
+        self.blocks.clear();
         if self.marked.is_empty() {
             room(&mut self.marked, WINDOW)?;
         }
@@ -179,6 +187,7 @@ impl Buffers {
     fn known(&mut self, input: &Input, window: &[u8], start: usize, target: usize, resume: bool) -> Result<Piece> {
         self.load(input, start / 8, (target / 8).max(start / 8) + MARGIN)?;
         self.decoder.active &= resume;
+        self.blocks.clear();
         self.bytes[WINDOW - window.len()..WINDOW].copy_from_slice(window);
         (self.marks, self.size) = (0, 0);
         let missing = WINDOW - window.len();
@@ -196,6 +205,7 @@ impl Buffers {
         self.size = pos - window.len();
         room(&mut self.bytes, pos + missing)?;
         self.bytes.copy_within(0..pos, missing);
+        self.blocks.iter_mut().for_each(|b| b.0 += missing);
         p.end = bit;
         if p.last || p.bad || (bit >= target && !self.decoder.active) {
             return Ok(p);
@@ -291,6 +301,8 @@ struct State<T> {
     bit: usize,
     offset: u64,
     window: Vec<u8>,
+    /// Lo que han costado los bloques de lo encadenado, que empiecen antes de `max_out`.
+    cost: u64,
     /// Tras lo encadenado no hay nada más que inflar.
     ended: bool,
     complete: bool,
@@ -345,6 +357,14 @@ impl<T> State<T> {
             c.offset = self.offset;
             c.take = (max_out - self.offset).min(size as u64) as usize;
             c.stage = Stage::Chained;
+            let blocks = c.buffers.as_ref().map_or(&[][..], |b| &b.blocks);
+            // Los que empiecen donde ya no hace falta nada dependen del reparto: esos no cuentan.
+            let whole = self.offset + (size as u64) < max_out;
+            self.cost += blocks.iter().take_while(|b| whole || b.0 < WINDOW + c.take).map(|b| b.1).sum::<u64>();
+            if self.cost > MAX_COST {
+                (self.cost, self.stop) = (UNPAYABLE, true);
+                return;
+            }
             self.offset += size as u64;
             self.bit = p.end;
             self.chained += 1;
@@ -480,29 +500,31 @@ impl<T> Drop for Alarm<'_, T> {
 /// El reparto en trozos depende de los datos y de la prisa de cada hilo: lo que se calcule no puede depender de él.
 ///
 /// De un flujo dañado sale lo que hay antes del daño, igual que con [`InflateReader`]. Devuelve `None`, sin haber
-/// llamado a nadie, si la cabecera es dudosa y hay que ir por ahí. La suma Adler no se comprueba.
+/// llamado a nadie, si la cabecera es dudosa y hay que ir por ahí. La suma Adler no se comprueba. Lo segundo es
+/// [`crate::Decoded::cost`].
 pub fn inflate_ahead<T: Send>(
     len: usize,
     read: impl Fn(usize, &mut [u8]) + Sync,
     max_out: u64,
     work: impl Fn(u64, &mut [u8]) -> T + Sync,
     join: impl FnMut(u64, &mut [u8], T) -> bool + Send,
-) -> Result<Option<bool>> {
+) -> Result<Option<(bool, u64)>> {
     let Some(engine) = Engine::new(len, &read, max_out)? else { return Ok(None) };
     let join = Mutex::new(join);
     pool::run(pool::threads(), |_| engine.run(Role::Any, &work, |o, b, t| (*lock(&join))(o, b, t)));
-    engine.finish().map(|end| Some(end.is_some()))
+    engine.finish().map(|(end, cost)| Some((end.is_some(), cost)))
 }
 
 /// Como [`inflate_ahead`], con hilos propios para inflar y `work`: `join` corre en el que llama, que mientras tanto
-/// puede repartir trabajo en el `pool`. Al acabar bien da el bit donde termina el flujo, para comprobar su suma.
+/// puede repartir trabajo en el `pool`. Al acabar bien da el bit donde termina el flujo, para comprobar su suma. Y lo que
+/// han costado sus bloques.
 pub(super) fn inflate_beside<T: Send>(
     len: usize,
     read: impl Fn(usize, &mut [u8]) + Sync,
     max_out: u64,
     work: impl Fn(u64, &mut [u8]) -> T + Sync,
     join: impl FnMut(u64, &mut [u8], T) -> bool,
-) -> Result<Option<Option<usize>>> {
+) -> Result<Option<(Option<usize>, u64)>> {
     let Some(engine) = Engine::new(len, &read, max_out)? else { return Ok(None) };
     std::thread::scope(|scope| {
         let worker = || engine.run(Role::Worker, &work, |_, _, _| true);
@@ -544,6 +566,7 @@ impl<'a, T: Send> Engine<'a, T> {
             bit: start,
             offset: 0,
             window: Vec::with_capacity(2 * WINDOW),
+            cost: 0,
             ended: max_out == 0,
             complete: false,
             joining: false,
@@ -554,10 +577,10 @@ impl<'a, T: Send> Engine<'a, T> {
         Ok(Some(Engine { input: Input { len, read }, bits: len * 8, max_out, state, wake: Condvar::new() }))
     }
 
-    /// Dónde acaba el flujo, si está entero.
-    fn finish(self) -> Result<Option<usize>> {
+    /// Dónde acaba el flujo, si está entero, y lo que han costado sus bloques.
+    fn finish(self) -> Result<(Option<usize>, u64)> {
         let s = self.state.into_inner().unwrap_or_else(PoisonError::into_inner);
-        s.failed.map_or(Ok(s.complete.then_some(s.bit)), Err)
+        s.failed.map_or(Ok((s.complete.then_some(s.bit), s.cost)), Err)
     }
 
     /// Lo que hace un hilo hasta que no queda nada.

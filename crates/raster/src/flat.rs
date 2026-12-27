@@ -194,6 +194,12 @@ impl Flat {
         Ok(true)
     }
 
+    /// Como [`Flat::fill`], con la memoria que haya soltado [`crate::recycle`].
+    pub fn cover(&self, dx: f64, dy: f64, area: IRect) -> Result<Option<Coverage>> {
+        let mut out = crate::fill::blank(area)?;
+        Ok(self.fill(dx, dy, area, &mut out)?.then_some(out))
+    }
+
     /// Lo mismo que [`Flat::fill`], fila a fila según se calcula y sin guardarlo. `false`, sin llamar a `to`, en los
     /// mismos casos.
     pub fn each(&self, dx: f64, dy: f64, area: IRect, to: impl FnMut(Step)) -> Result<bool> {

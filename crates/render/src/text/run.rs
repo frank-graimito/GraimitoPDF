@@ -35,11 +35,31 @@ const ERRAND: u64 = 1 << 18;
 /// segundo de un hilo.
 pub(super) const MOST_AHEAD: u64 = 1 << 28;
 
+/// Una letra a un cuerpo: aplanarla no depende de en qué parte del píxel caiga.
+struct Letter {
+    path: Arc<Path>,
+    /// Lo que cuesta cada sello ([`price`]).
+    price: u64,
+    /// Aplanada, si se puede, y lo que ha costado. Dos hilos a la vez pueden repetirlo.
+    flat: OnceLock<(Option<gr_raster::Flat>, u64)>,
+}
+
+impl Letter {
+    fn flat(&self, m: &Matrix) -> Result<&(Option<gr_raster::Flat>, u64)> {
+        if self.flat.get().is_none() {
+            gr_raster::spent(); // lo de otros no es de esta letra
+            let flat = gr_raster::Flat::new(&self.path, m, FillRule::NonZero)?;
+            _ = self.flat.set((flat, gr_raster::spent()));
+        }
+        self.flat.get().ok_or(gr_base::Error::Limit("letra"))
+    }
+}
+
 pub(super) struct Stamp {
     key: Key,
     bounds: Rect,
     area: IRect,
-    path: Arc<Path>,
+    letter: Arc<Letter>,
     m: Matrix,
     values: Lazy,
     /// Lo que ha contado `gr_raster::spent` al dibujarlo.
@@ -47,38 +67,42 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    fn new(key: Key, path: Arc<Path>, m: Matrix) -> Option<Self> {
-        let bounds = path.bounds().transform(&m);
+    fn new(key: Key, letter: Arc<Letter>, m: Matrix) -> Option<Self> {
+        let bounds = letter.path.bounds().transform(&m);
         if !(bounds.x0 >= -64. && bounds.y0 >= -64. && bounds.x1 <= 64. && bounds.y1 <= 64.) {
             return None;
         }
         let area = bounds.pixels(IRect::new(-64, -64, 64, 64));
-        Some(Self { key, bounds, area, path, m, values: Lazy::default(), spent: AtomicU64::new(0) })
+        Some(Self { key, bounds, area, letter, m, values: Lazy::default(), spent: AtomicU64::new(0) })
     }
 
     fn values(&self) -> &[f32] {
         self.values.get(|| self.draw())
     }
 
-    /// Cuánto se amplía para dibujarlo, y la matriz con la que se hace.
-    fn fine(&self) -> (i32, Matrix) {
-        // En cuerpos diminutos la tolerancia de aplanado de la curva no debe
-        // comerse la tinta. Integrar áreas, no decidir por muestras puntuales.
-        let bounds = &self.bounds;
-        let extent = (bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0);
-        let k = if extent <= 1. { (16. / extent).min(65536.) as i32 } else { 1 };
-        (k, self.m.then(&Matrix::new(k as f64, 0., 0., k as f64, 0., 0.)))
-    }
-
     fn draw(&self) -> Result<Vec<f32>> {
         let area = self.area;
         let mut values = try_vec(area.width() * area.height(), 0.)?;
-        let (k, m) = self.fine();
-        let p = self.path.transform(&m);
-        let r = p.bounds().pixels(IRect::new(area.x0 * k, area.y0 * k, area.x1 * k, area.y1 * k));
-        gr_raster::spent(); // lo de otros no es de esta letra
-        let cov = gr_raster::fill(&p, FillRule::NonZero, r)?;
-        self.spent.store(gr_raster::spent(), Relaxed); // lo cobra `Mask::cost`: no lo hace siempre el mismo hilo
+        let (k, m) = fine(&self.bounds, &self.m);
+        let (mut cov, mut spent) = (None, 0);
+        if k == 1 {
+            let (flat, cost) = self.letter.flat(&m)?;
+            spent = *cost;
+            cov = flat.as_ref().map(|f| f.cover(m.e, m.f, area)).transpose()?.flatten();
+        }
+        let cov = match cov {
+            Some(cov) => cov,
+            None => {
+                let p = self.letter.path.transform(&m);
+                let r = p.bounds().pixels(IRect::new(area.x0 * k, area.y0 * k, area.x1 * k, area.y1 * k));
+                gr_raster::spent(); // lo de otros no es de esta letra
+                let cov = gr_raster::fill(&p, FillRule::NonZero, r)?;
+                spent += gr_raster::spent();
+                cov
+            }
+        };
+        self.spent.store(spent, Relaxed); // lo cobra `Mask::cost`: no lo hace siempre el mismo hilo
+        let r = cov.area;
         let factor = 1. / (k as f32 * k as f32);
         for y in r.y0..r.y1 {
             for span in cov.row(y) {
@@ -93,6 +117,15 @@ impl Stamp {
         gr_raster::recycle(cov);
         Ok(values)
     }
+}
+
+/// Cuánto se amplía para dibujar un sello de esa caja, y la matriz con la que se hace.
+fn fine(bounds: &Rect, m: &Matrix) -> (i32, Matrix) {
+    // En cuerpos diminutos la tolerancia de aplanado de la curva no debe
+    // comerse la tinta. Integrar áreas, no decidir por muestras puntuales.
+    let extent = (bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0);
+    let k = if extent <= 1. { (16. / extent).min(65536.) as i32 } else { 1 };
+    (k, m.then(&Matrix::new(k as f64, 0., 0., k as f64, 0., 0.)))
 }
 
 /// Trabajo de sacar la cobertura de `path` con la matriz `m` en un solo hilo, además de lo que cuenta `gr_raster::spent`:
@@ -131,8 +164,8 @@ pub(super) struct Stamps {
     cache: HashMap<Key, Arc<Stamp>>,
     tiny: bool,
     widths: HashMap<u32, (f64, f64)>,
-    /// [`price`] de cada letra ya vista: no depende de en qué parte del píxel caiga.
-    prices: HashMap<u32, u64>,
+    /// Las ya vistas.
+    letters: HashMap<u32, Arc<Letter>>,
     pub(super) last: Option<(Line, f64, Strip)>,
     pixels: usize,
     pub(super) fonts: super::Fonts,
@@ -211,7 +244,7 @@ impl Stamps {
         if self.linear != linear || self.face != Some(owner) {
             self.cache.clear();
             self.widths.clear();
-            self.prices.clear();
+            self.letters.clear();
             self.last = None;
             self.tiny = m.a.abs() + m.c.abs() <= 1.;
             self.pixels = 0;
@@ -355,8 +388,12 @@ impl Run {
             if path.is_empty() {
                 return Ok(true);
             }
-            let Some(s) = Stamp::new(key, path, m) else { return Ok(false) };
-            let price = *stamps.prices.entry(gid).or_insert_with(|| price(&s.path, &s.fine().1, 1.));
+            let letter = stamps.letters.entry(gid).or_insert_with(|| {
+                let price = price(&path, &fine(&path.bounds().transform(&m), &m).1, 1.);
+                Arc::new(Letter { path, price, flat: OnceLock::new() })
+            });
+            let price = letter.price;
+            let Some(s) = Stamp::new(key, letter.clone(), m) else { return Ok(false) };
             stamps.pay(y, price, budget)?;
             if stamps.cache.len() >= 4096 || stamps.pixels >= 1 << 20 {
                 stamps.cache.clear();
@@ -538,7 +575,8 @@ mod tests {
     fn exact_subpixel_ink_and_translation() {
         let mut p = Path::new();
         p.rect(0., 0., 1., 1.);
-        let stamp = Stamp::new((0, 0, 0), Arc::new(p), Matrix::new(0.5, 0., 0., 0.25, 0.875, 0.5)).unwrap();
+        let letter = Arc::new(Letter { path: Arc::new(p), price: 0, flat: OnceLock::new() });
+        let stamp = Stamp::new((0, 0, 0), letter, Matrix::new(0.5, 0., 0., 0.25, 0.875, 0.5)).unwrap();
         assert_eq!(stamp.values(), [0.03125, 0.09375]);
         let mut orders = vec![];
         stamp.spent.store(100, Relaxed); // como si costara

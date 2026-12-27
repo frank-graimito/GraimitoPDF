@@ -181,7 +181,8 @@ fn mutations() {
         state ^= state << 17;
         state
     };
-    let limits = Limits { max_pixels: 1 << 20, max_bytes: 16 << 20, color_transform: None, nested: false };
+    let limits =
+        Limits { max_pixels: 1 << 20, max_bytes: 16 << 20, color_transform: None, nested: false, spare: false };
     for i in 0..20_000 {
         let mut data = match i % 4 {
             0 => plain.clone(),

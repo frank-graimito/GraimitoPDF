@@ -443,6 +443,32 @@ En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el i
 **No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
 bandas cargadas tienen uno, más o menos).
 
+### Segunda vuelta (27-12-2026)
+Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
+- **Cada letra se aplana una vez por cuerpo** y sus sellos, uno por parte del píxel, solo la barren (`Letter`): 6799406·2, 7,5 → 5,2.
+- **Bandas de 16 filas y no de 64**: la página espera a la banda más cargada. Con 32, 1811795·17, 9,9 → 8,1, y con 16 además 1811795·15,
+  23,0 → 16,8 y 1359631·14, 12,6 → 10,8. La suma de las demás no cambia.
+- **Las fuentes del sistema se proyectan** en vez de leerse enteras: abrir un documento japonés que pide Arial Unicode (23 MB) baja 2,7 ms.
+  El pico de 0840105·3 no era eso, que sus fuentes van dentro: es la primera ejecución de cada binario, sea cual sea.
+- **Lo adelantado reparte lo suyo.** Desde la primera vuelta, un JPEG solo en su página se leía en un encargo que tenía prohibido partir el barrido
+  (`Limits::nested`), y una tanda de figuras caras la aplanaba un solo hilo mientras los demás esperaban: 2393506 perdía hasta un 50 % en casi todas
+  sus páginas y 3949439·11 un 25 % en `ampliar`. Ahora `Limits::spare` deja partir la imagen que pesa más que todas las anteriores de la página, y
+  `repeat::ahead` usa `pool::map`. 2393506·15, 8,5 → 5,4 (0.1.4: 5,6); 5233270·1, 11,4 → 7,8 (8,0); 3949439·11, 41 → 30 (33).
+- **Una marca suelta en el borde de una banda no se descarta si cuadra hasta el redondeo** (`Layer::conflicts`): su vecina puede estar en la de al
+  lado, y la costura entre dos figuras se quedaba sin repasar. Pasaba ya cada 64 filas; con 16 se veía cuatro veces más. Quedarse con todas las del
+  borde salía neutro en error, cambiaba el 37 % de los PDF y costaba 2 ms en 6152984·1: son casi todas fortuitas. Así cambian unos pocos píxeles
+  (4 por página de media) en el 21 %; en 43 que se miraron con `verdades.py` el error por canal en ellos va de 27,4 a 24,6 contra PDFium y de 14,3 a
+  15,7 contra MuPDF, y en las costuras rotas (6347380) de 34 a 0.
+- **Un JPX de muchas teselas también se reparte si va adelantado**: 1811795·14, 25,0 → 16,7; 1922368·87, 11,4 → 8,1.
+- **Un contorno pequeño que se cruza se parte antes de rellenarlo** (`cover`, hasta 128 aristas): el de un trazo se corta en cada esquina, y por eso
+  acababa fila a fila en `Exact::strip`. 1359631·15 (3.300 triángulos rellenos y perfilados), 19,5 → 16,4; la 14, 10,7 → 9,9.
+- **No gana**: aplanar por adelantado también los trazos de 3 a 5 operadores y los triángulos: quita 16 ms de procesador al relleno, pero el repaso
+  vuelve a sacar sus contornos (11 ms más) y con lo anterior sale peor (1359631·15, 18,0; la 14, 10,9).
+- **No gana, y no está**: adelantar también las figuras altas que se repiten (0760413·23 a 4000 px, dentro del ruido) y aplanar los trazos desde tres
+  operadores en vez de seis (1359631·14, igual); empezar por las bandas con más trazado (con 16 filas ya da lo mismo); sumar las 29 muestras de una
+  imagen girada en cuatro acumuladores, o de dos en dos canales en 64 bits (1 %: salen las mismas instrucciones por muestra); y no leer un formulario
+  para contar sus `Do` si ninguno de los que tiene a mano tiene otros (3949072·23, 1 %: allí los tienen).
+
 ## 27-12-2026 · Centro de píxel en sombreados de función
 
 Cuando la CTM es la de la página se conserva la caja y el tamaño en píxeles antes de redondear. Tras deshacer el giro,

@@ -678,7 +678,7 @@ impl Decoder<'_> {
         if each * total < SHARE {
             (0..groups).for_each(work);
         } else if starts.len() == 1
-            && !self.limits.nested
+            && (!self.limits.nested || self.limits.spare)
             && let Some(cuts) = cuts(&parts, self.d, start..end)
         {
             pool::run(cuts.len(), |i| {

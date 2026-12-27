@@ -218,6 +218,8 @@ struct Loader<'a> {
     /// Se lee una imagen en cada hilo. La que no quepa en su parte de la memoria da [`ALONE`], y sin haber cobrado nada:
     /// lo que se cobra no depende de los hilos.
     nested: bool,
+    /// Con `nested`: se lee sin que los demás hilos tengan aún la suya.
+    spare: bool,
     /// Las que había al crearlo no caben a la vez en la memoria de imágenes: volver a usar una es volver a leerla.
     full: bool,
 }
@@ -271,12 +273,13 @@ type Codec = (Bytes, Obj);
 
 /// COSTURA códecs: del filtro de imagen a muestras. Un error omite la imagen, no la página. Suma a `cost` los
 /// nanosegundos que cuesta, salga o no.
-fn codec(doc: &Doc, (name, parms): &Codec, data: &[u8], head: &Head, nested: bool, cost: &mut u64) -> Result<Raster> {
+fn codec(loader: &Loader, (name, parms): &Codec, data: &[u8], head: &Head, cost: &mut u64) -> Result<Raster> {
+    let &Loader { doc, nested, spare, .. } = loader;
     let empty = Dict::default();
     let p = parms.as_dict().unwrap_or(&empty);
     let int = |key: &[u8], default: i64| doc.at(p, key).map(|v| v.as_f64().map_or(default, |v| v as i64));
     let flag = |key: &[u8], default: bool| doc.at(p, key).map(|v| v.as_bool().unwrap_or(default));
-    let limits = Limits { nested, ..Limits::default() };
+    let limits = Limits { nested, spare, ..Limits::default() };
     let image = |i: gr_codecs::Image8| Raster {
         width: i.width as usize,
         height: i.height as usize,
@@ -869,6 +872,8 @@ impl Interp<'_> {
         let key = head.key(s.id.num, if jpeg { head.shrink } else { 0 });
         let out = Early::default();
         kept.early.insert(key, out.clone());
+        // Mientras pese más que todas las anteriores es la que hará esperar, y no habrá otras para todos los hilos.
+        let spare = self.images.early <= size;
         self.images.early += size;
         let (s, head, spent) = (s.clone(), *head, self.images.spent.clone());
         beside.push(Box::new(move |doc| {
@@ -876,7 +881,7 @@ impl Interp<'_> {
                 return;
             }
             let (budget, rasters) = (Budget::new(0, 0), Mutex::default());
-            let loader = Loader { doc, budget: &budget, rasters: &rasters, nested: true, full: false };
+            let loader = Loader { doc, budget: &budget, rasters: &rasters, nested: true, spare, full: false };
             let (mut cost, mut scale) = (0, 0);
             let done = loader.decode(&s.dict, &Data::File(s.clone()), &head, size, (&mut cost, &mut scale));
             spent.fetch_add(cost, Relaxed);
@@ -932,7 +937,7 @@ impl Interp<'_> {
 
     fn loader(&self) -> Loader<'_> {
         let full = lock(&self.images.rasters).seen > MAX_CACHED;
-        Loader { doc: self.doc, budget: self.budget, rasters: &self.images.rasters, nested: false, full }
+        Loader { doc: self.doc, budget: self.budget, rasters: &self.images.rasters, nested: false, spare: false, full }
     }
 
     /// Lee las imágenes que ya están en la cinta, por tandas en las que ninguna que aún no se conozca sale dos veces: las
@@ -1589,7 +1594,7 @@ impl Loader<'_> {
             if matches!(&c.0[..], b"DCTDecode" | b"DCT") {
                 *scale = head.shrink;
             }
-            return codec(self.doc, c, &d.data, head, self.nested, cost);
+            return codec(self, c, &d.data, head, cost);
         }
         let comps = match head.comps {
             // Sin espacio de color, se deduce de cuántos bytes hay.
@@ -1835,7 +1840,7 @@ fn big_images_are_read_alone() {
     let (doc, stream, head) = single("/AHx/RL/RL", &"8181".repeat(side * side / 8192 + 1), side);
     let (budget, rasters) = (gr_base::Budget::new(u64::MAX, u64::MAX), Mutex::default());
     let read = |nested| {
-        let loader = Loader { doc: &doc, budget: &budget, rasters: &rasters, nested, full: false };
+        let loader = Loader { doc: &doc, budget: &budget, rasters: &rasters, nested, spare: false, full: false };
         loader.raster(&stream.dict, &Data::File(stream.clone()), &head, head.size())
     };
     if pool::threads() >= 8 {
@@ -1858,7 +1863,7 @@ fn failures_are_paid_and_remembered() {
 fn failure(bad: &(Doc, Arc<Stream>, Head), good: &(Doc, Arc<Stream>, Head)) {
     let (budget, rasters) = (gr_base::Budget::new(u64::MAX, u64::MAX), Mutex::default());
     let read = |(doc, stream, head): &(Doc, Arc<Stream>, Head)| {
-        let loader = Loader { doc, budget: &budget, rasters: &rasters, nested: false, full: false };
+        let loader = Loader { doc, budget: &budget, rasters: &rasters, nested: false, spare: false, full: false };
         let color = ColorPlan {
             head: Head { ..*head },
             space: Some(ColorSpace::device(1).unwrap()),

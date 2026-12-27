@@ -443,6 +443,15 @@ En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el i
 **No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
 bandas cargadas tienen uno, más o menos).
 
+### Segunda vuelta (27-12-2026)
+Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
+- **Cada letra se aplana una vez por cuerpo** y sus sellos, uno por parte del píxel, solo la barren (`Letter`): 6799406·2, 7,5 → 5,2.
+- **Bandas de 32 filas y no de 64**: la página espera a la banda más cargada. 1811795·15, 23,0 → 19,8; 1811795·17, 9,9 → 8,1; 1359631·14, 12,6 → 11,5.
+- **Las fuentes del sistema se proyectan** en vez de leerse enteras: abrir un documento japonés que pide Arial Unicode (23 MB) baja 2,7 ms.
+  El pico de 0840105·3 no era eso, que sus fuentes van dentro: es la primera ejecución de cada binario, sea cual sea.
+- **No gana, y no está**: adelantar también las figuras altas que se repiten (0760413·23 a 4000 px, dentro del ruido) y aplanar los trazos desde tres
+  operadores en vez de seis (1359631·14, igual).
+
 ## 27-12-2026 · Centro de píxel en sombreados de función
 
 Cuando la CTM es la de la página se conserva la caja y el tamaño en píxeles antes de redondear. Tras deshacer el giro,

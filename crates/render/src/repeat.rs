@@ -27,7 +27,7 @@ const MAX_STATES: usize = 4;
 /// Recortes en los que puede estar metido, y operadores de cada uno: se comparan enteros.
 const MAX_CLIPS: usize = 8;
 const MAX_CLIP: usize = 64;
-/// Filas de una banda (`tape::band_rows`), como mucho.
+/// Desde esta altura una figura cae en varias bandas (`tape::band_rows`), y entre todas la rellenan antes.
 const TALL: f64 = 64.0;
 /// Bytes y número de figuras aplanadas; al pasarse, se olvidan todas.
 const MAX_FLATS: (usize, usize) = (16 << 20, 1 << 14);

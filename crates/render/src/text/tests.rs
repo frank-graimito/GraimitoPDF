@@ -642,9 +642,9 @@ fn unseen_strings_leave_their_letters_to_pay() {
         let line = |x: i32, y: i32| format!("BT /F 12 Tf {x} {y} Td {text} ET ");
         let alone = drawn(&line(10, 20));
         assert!(alone > 1_000_000, "{alone}");
-        for first in [line(-5000, 20), line(10, 500), line(-455, 60), "q /G gs Q ".into()] {
+        for first in [line(-5000, 20), line(10, 500), line(-455, 50), "q /G gs Q ".into()] {
             let both = drawn(&(first.clone() + &line(10, 20)));
-            // Las bandas se reparten, y al redondear alguna fase cambia un poco.
+            // Al redondear, alguna fase cambia un poco. Cada línea cabe en una banda: entre dos se paga solo la mayor.
             assert!(both > alone / 10 * 9, "{first}: {both} {alone}");
         }
     }

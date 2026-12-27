@@ -194,4 +194,13 @@ fn tiny_segments_are_charged() {
     let dict = segment(1, 0, &[], &[vec![4, 0, 3, 0xFF], words(&[0, 0]), vec![0]].concat());
     let (image, ns) = jbig2::decode_counted(&[page(8), dict.repeat(1000)].concat(), None, Limits::default());
     assert!(image.is_ok() && ns > 1000 * 4000, "{ns}");
+    // Las citas de las cabeceras que van todas delante, que se guardan, y los códigos de los símbolos de una región.
+    let cost = |s: &[Vec<u8>]| jbig2::decode_counted(&s.concat(), None, Limits::default()).1;
+    let cited = |n: usize| {
+        let file = [0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A, 2].to_vec();
+        cost(&[file, segment(2, 62, &vec![1; n], &[]), segment(3, 51, &[], &[])])
+    };
+    let coded = |n: usize| cost(&[huge_symbol(), segment(2, 6, &vec![1; n], &text(64, n, 10, 1))]);
+    let (cited, coded) = (cited(1000) - cited(500), coded(1000) - coded(500));
+    assert!(cited > 500 * 8 * 8 && coded > 500 * 8 * 8, "{cited} {coded}");
 }

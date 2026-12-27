@@ -465,6 +465,14 @@ fn empty_scans_are_capped() {
     };
     let (few, many) = (read(200), read(5000));
     assert!((few.0, many.0) == (800, 800) && many.1 < 2 * few.1, "{few:?} {many:?}");
+    // Y de una imagen diminuta, lo que cuesta empezarlas.
+    let jpeg = flat_jpeg(8, 8, [(1, 1); 3], |_, _, _| 90);
+    let (at, end) = (sos(&jpeg), jpeg.len() - 2);
+    let read = |scans: usize| {
+        let data = [&jpeg[..end], &jpeg[at..at + 14].repeat(scans), &jpeg[end..]].concat();
+        dct::decode_scaled_counted(&data, Limits::default(), 1).1
+    };
+    assert!(read(1000) - read(0) > 1000 * 400, "{} {}", read(1000), read(0));
 }
 
 /// Un JPEG que no sale también dice lo que ha costado.

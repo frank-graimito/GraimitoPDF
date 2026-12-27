@@ -278,12 +278,21 @@ fn precincts_are_capped_over_all_tiles() {
 
 /// Una imagen de `side` × `side` con bloques de 4 × 4 y 65.535 capas, `cod` veces ese COD, y `data` detrás.
 fn layered(comps: u8, side: u32, cod: usize, data: &[u8]) -> Vec<u8> {
+    row_of_tiles(1, comps, side, cod, data)
+}
+
+/// Lo mismo con `tiles` teselas en fila como esa, y solo la primera trae `data`.
+fn row_of_tiles(tiles: u32, comps: u8, side: u32, cod: usize, data: &[u8]) -> Vec<u8> {
     let mut d = vec![0xFF, 0x4F, 0xFF, 0x51, 0, 38 + 3 * comps, 0, 0];
-    [side, side, 0, 0, side, side, 0, 0].iter().for_each(|v| d.extend(v.to_be_bytes()));
+    [tiles * side, side, 0, 0, side, side, 0, 0].iter().for_each(|v| d.extend(v.to_be_bytes()));
     d.extend([0, comps]);
     d.extend([7, 1, 1].repeat(comps as usize));
     d.extend([0xFF, 0x52, 0, 13, 1, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 1, 0xFF].repeat(cod));
-    d.extend([0xFF, 0x5C, 0, 4, 0x40, 64, 0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0x93]);
+    d.extend([0xFF, 0x5C, 0, 4, 0x40, 64]);
+    for i in (1..tiles).rev() {
+        d.extend([0xFF, 0x90, 0, 10, (i >> 8) as u8, i as u8, 0, 0, 0, 14, 0, 1, 0xFF, 0x93]);
+    }
+    d.extend([0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0x93]);
     d.extend(data);
     d
 }
@@ -305,4 +314,13 @@ fn header_segments_are_paid_and_capped() {
     };
     let (few, many) = (read(1000), read((1 << 18) + 1));
     assert!(few.0 && few.1 > 1000 * 3 * 40 && !many.0, "{few:?} {many:?}");
+}
+
+/// Leer cabeceras tiene un tope entre todas las teselas, que pueden ir de una en una, y no solo en cada una: 8 segundos
+/// repartidos entre cien son 80 ms.
+#[test]
+fn packet_headers_are_capped_over_all_tiles() {
+    let data = row_of_tiles(100, 1, 256, 1, &[0xAA; 4000]);
+    let (image, ns) = jpx::decode_counted(&data, 0, false, Limits::default());
+    assert!(image.is_ok() && (80_000_000..200_000_000).contains(&ns), "{ns} {:?}", image.err());
 }

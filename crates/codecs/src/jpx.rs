@@ -28,9 +28,10 @@ const MAX_POC: usize = 64;
 const MAX_MARKERS: usize = 1 << 18;
 /// Subbandas de un componente, y pasos de cuantificación que se miran.
 const MAX_BANDS: usize = 3 * 32 + 1;
-/// Lo que puede costar leer las cabeceras de los paquetes de una tesela, en ns, y las de todas, repartido por igual. Al
-/// pasarse, como si se acabaran los datos: con un byte se anuncia que un millón de bloques no trae nada, y así por capa.
-const MAX_HEADERS: [u64; 2] = [8_000_000_000, 32_000_000_000];
+/// Lo que puede costar leer las cabeceras de los paquetes, en ns, entre todas las teselas, repartido por igual: pueden ir de
+/// una en una. Al pasarse, como si se acabaran los datos: con un byte se anuncia que un millón de bloques no trae nada, y así
+/// por capa. Una imagen de 2^28 muestras con veinte capas no llega a la décima parte.
+const MAX_HEADERS: u64 = 8_000_000_000;
 
 /// Color y, si el fichero lo trae, opacidad: un byte por píxel.
 pub struct Decoded {
@@ -517,7 +518,7 @@ fn codestream(d: &[u8], limits: &Limits, cost: &AtomicU64) -> Result<(Siz, Vec<P
     let planes: Vec<Mutex<Plane>> = planes.into_iter().map(Mutex::new).collect();
     // Lo que no cabe en su parte se repetirá: no cuenta como coste, que no puede depender de cuántos hilos haya.
     let tile = |i: usize, share: usize| {
-        let mut tile = Tile { d, most: MAX_HEADERS[0].min(MAX_HEADERS[1] / tiles.len() as u64), ..Tile::default() };
+        let mut tile = Tile { d, most: MAX_HEADERS / tiles.len() as u64, ..Tile::default() };
         let most = (MAX_PRECINCTS / share).min(ALL_PRECINCTS / tiles.len());
         let done = decode_tile(&mut tile, &siz, &params, (&ppm, &sections), tiles[i], &planes, (limits, share, most));
         if share == 1 || !matches!(done, Err(Error::Limit(_))) {

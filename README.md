@@ -6,7 +6,7 @@ Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra depend
 protocolo de [PDF Arena](https://pdf-arena.com/), donde el 26-12-2026 entró en primer lugar, con un 99,57 %.
 
 ```sh
-cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.4 --locked graimito
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.5 --locked graimito
 graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
@@ -25,28 +25,29 @@ No es un visor con ventana, no edita ni extrae texto.
 
 ## Cómo va
 
-Resultados oficiales de la 0.1.3 en PDF Arena, medidos por la arena el 26-12-2026 en un M1 Pro de 32 GB.
+Resultados oficiales de la 0.1.3 en PDF Arena, medidos por la arena el 27-12-2026, con las pruebas de ese día, en un M1 Pro de 32 GB.
 
 | Prueba | Resultado |
 |---|---:|
-| **Nota** | **99,57 %** |
+| **Nota** | **99,39 %** |
 | Monstruos: las 16 sesiones | 16/16 |
-| Conformidad | 99/99 |
-| Ficheros hostiles | 142/142 y 150/150 de fuzzing |
+| Conformidad | 101/101 |
+| Ficheros hostiles | 150/152 y 150/150 de fuzzing |
 | PDFs corrientes generados | 320/320 |
 | Páginas de la colección de pdf.js | 794/795 |
 | Páginas de PDFs de internet | 2.428/2.429 |
 | Interactividad | 99 % |
 | Fidelidad | 99 % |
-| Tiempo de las 16 sesiones | 10,2 s |
-| Memoria máxima en las 16 | 528 MB |
+| Tiempo de las 16 sesiones | 13,5 s |
+| Memoria máxima en las 16 | 776 MB |
 
-Las dos páginas que faltan son una de fuentes estándar sin incrustar y otra en la que difiere el grosor de una línea fina.
+La 0.1.4 arregla los dos ficheros hostiles que faltan, y la 0.1.5, las dos páginas reales: en las dos, la rejilla de una tabla pintaba cada línea dos
+veces y nos salía más clara que pintada una.
 
-Son unas 49.000 líneas de Rust en 12 crates, más 8.900 de pruebas (449). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+Son unas 49.000 líneas de Rust en 12 crates, más 8.900 de pruebas (453). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
-cargo test --workspace                                                  # 423; hace falta python3
+cargo test --workspace                                                  # 427; hace falta python3
 GRAIMITO_PY=python GRAIMITO_JBIG2=pdf-arena/jbig2 \
   cargo test -p gr-codecs -- --ignored                                  # otras 23: Python con Pillow y la carpeta jbig2 de la arena
 ```

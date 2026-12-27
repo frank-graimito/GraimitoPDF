@@ -115,9 +115,9 @@ pub fn fill_fine(path: &Path, rule: FillRule, area: IRect) -> Result<Coverage> {
     if area.is_empty() { blank(area) } else { outline(std::iter::once(path), rule, area, true) }
 }
 
-/// Trabajo que [`fill_fine`] añade al de [`fill`] al rellenar `area` por bandas de `step` filas, [`BAND`] o menos. Es lo que
-/// cuesta de verdad, así que quien lo pide lo cuenta aparte: `fill_fine` no lo suma a [`spent`].
-pub fn fine_cost(path: &Path, area: IRect, step: usize) -> u64 {
+/// Trabajo que [`fill_fine`] añade al de [`fill`] en cada banda de `step` filas al rellenar `area`; vacío si en ninguna. Es lo
+/// que cuesta de verdad, así que quien lo pide lo cuenta aparte: `fill_fine` no lo suma a [`spent`].
+pub fn fine_cost(path: &Path, area: IRect, step: usize) -> Vec<u64> {
     // Casi ningún trazado llega, ni sumando los lados que unen sus puntos y otro tanto por los que lo cierran.
     let far = |(all, from): (f64, Point), p: Point| (all + (p.x - from.x).abs() + (p.y - from.y).abs(), p);
     let (all, _) = path.segs().fold((0.0, Point::default()), |at, s| match s {
@@ -128,27 +128,32 @@ pub fn fine_cost(path: &Path, area: IRect, step: usize) -> u64 {
     });
     let mut edges = Vec::new();
     if area.is_empty() || 2.0 * all < HUGE || Edges::add(path, area, &mut edges, &mut Vec::new()).is_err() {
-        return 0;
+        return Vec::new();
     }
     let n = merge(&mut edges);
     spend(SORT * edges.len() as u64);
-    let (top, h) = (area.y0 as usize, area.height());
-    let mut load = vec![0.0; (top + h).div_ceil(step)];
+    // Las bandas en las que lo parte `cover`: cada una de `step` filas, de BAND en BAND desde donde empieza la figura.
+    let (top, end) = (area.y0 as usize, area.y1 as usize);
+    let page = |b: usize| ((b * step).max(top)..((b + 1) * step).min(end)).step_by(BAND);
+    let mut cuts: Vec<usize> = (top / step..end.div_ceil(step)).flat_map(page).collect();
+    cuts.push(end);
+    let mut load = vec![0.0; cuts.len() - 1];
     for e in &edges[..n] {
-        let (y0, y1) = (e.y0 + top as f64, e.y1.min(h as f64) + top as f64);
+        let (y0, y1) = (e.y0 + top as f64, e.y1.min(area.height() as f64) + top as f64);
         let slope = (e.x1 - e.x0).abs() / (e.y1 - e.y0).max(1e-300);
-        let last = (y1.ceil() as usize).div_ceil(step);
-        for (b, load) in load.iter_mut().enumerate().take(last).skip(y0 as usize / step) {
-            let dy = y1.min(((b + 1) * step) as f64) - y0.max((b * step) as f64);
-            *load += dy * (1.0 + slope);
+        let first = cuts.partition_point(|&c| c as f64 <= y0).max(1) - 1;
+        for (load, c) in load.iter_mut().zip(cuts.windows(2)).skip(first).take_while(|(_, c)| (c[0] as f64) < y1) {
+            *load += (y1.min(c[1] as f64) - y0.max(c[0] as f64)) * (1.0 + slope);
         }
     }
-    let cost = |(b, &load): (usize, &f64)| {
-        let pixels = area.width() * (((b + 1) * step).min(top + h) - (b * step).max(top));
-        if load < HUGE.max(CROSSES * pixels as f64) { 0 } else { (FINE / 8 - 1) as u64 * scan(pixels, load) }
-    };
-    // Las bandas de antes de `area` no tienen nada.
-    load.iter().enumerate().skip(top / step).map(cost).sum()
+    let mut cost = vec![0; end.div_ceil(step)];
+    for (load, c) in load.into_iter().zip(cuts.windows(2)) {
+        let pixels = area.width() * (c[1] - c[0]);
+        if load >= HUGE.max(CROSSES * pixels as f64) {
+            cost[c[0] / step] += (FINE / 8 - 1) as u64 * scan(pixels, load);
+        }
+    }
+    cost
 }
 
 /// Barrer una banda densa.

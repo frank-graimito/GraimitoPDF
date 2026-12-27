@@ -338,7 +338,7 @@ impl Interp<'_> {
         self.settle()?;
         if self.canvas.is_none() {
             let k = k.unwrap_or_else(|| crate::pick_k(&self.tape, w, h));
-            self.canvas = Some(Canvas::new(w, h, k, &self.tape)?);
+            self.canvas = Some(Canvas::new(w, h, k)?);
         }
         if let Some(canvas) = &mut self.canvas {
             canvas.replay(&self.tape, self.budget)?;

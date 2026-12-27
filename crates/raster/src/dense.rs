@@ -287,48 +287,15 @@ impl<const L: usize> Dense<L> {
                 // mismo. Redondear bordes equidistantes puede sesgarlos todos a la vez.
                 if hits.iter().all(|h| h.n as usize == L && h.du == 0) && t.iter().all(|&d| d == t[0]) {
                     work += hits.len() as u64 * u64::from(1 + hits.len().ilog2());
-                    hits.sort_unstable_by_key(|h| h.u);
-                    let (mut d, mut start, mut ink) = (t[0], 0, 0u64);
-                    for h in hits.iter() {
-                        if is_in(rule, d) {
-                            ink += u64::from(h.u - start);
-                        }
-                        d = d.wrapping_add(h.d);
-                        start = h.u;
-                    }
-                    if is_in(rule, d) {
-                        ink += (1u64 << 32) - u64::from(start);
-                    }
+                    let (ink, d) = repeated(hits, t[0], rule);
                     t.fill(d);
-                    cov[i] = ink as f32 / 4294967296.0;
+                    cov[i] = ink;
                     // El otro haz puede caer siempre en la misma fase. Un borde de
                     // fase uniforme tiene varianza 1/(12 L²) al medirlo con paso 1/L.
                     other[i] += hits.len() as f32 * (1.0 / (12 * L * L) as f32);
                     continue;
                 }
-                let bits = (hits.len() as u32 * 4).next_power_of_two().trailing_zeros().clamp(8, 10);
-                if bins.len() < 1 << 10 {
-                    bins.resize(1 << 10, [0; L]);
-                }
-                let bins = &mut bins[..1 << bits];
-                let mask = bins.len() - 1;
-                for h in hits {
-                    let mut u = h.u;
-                    for l in h.lane as usize..(h.lane + h.n) as usize {
-                        // SAFETY: `mask` es la longitud menos 1 y las sublíneas de un corte no pasan de `L`.
-                        unsafe {
-                            let b = bins.get_unchecked_mut((u >> (32 - bits)) as usize & mask).get_unchecked_mut(l);
-                            *b = b.wrapping_add(h.d);
-                        }
-                        u = u.wrapping_add(h.du);
-                    }
-                }
-                let n = match rule {
-                    FillRule::NonZero => scan(bins, &mut t, |t| (t != 0) as i16),
-                    FillRule::EvenOdd => scan(bins, &mut t, |t| t & 1),
-                };
-                let k = 1.0 / bins.len() as f32;
-                let (mean, variance) = stats(&n.map(|n| n as f32 * k));
+                let (mean, variance) = binned(hits, bins, &mut t, rule);
                 cov[i] = mean;
                 var[i] += variance;
             }
@@ -367,6 +334,52 @@ fn is_in(rule: FillRule, t: i16) -> bool {
         FillRule::NonZero => t != 0,
         FillRule::EvenOdd => t & 1 != 0,
     }
+}
+
+/// Media y varianza de un píxel con cortes, y en `t` las vueltas a la salida. En su propia función: dentro de
+/// [`Dense::pass`] el compilador no vectoriza el barrido y una mancha con millones de cortes tarda más del doble.
+#[inline(never)]
+fn binned<const L: usize>(hits: &[Hit], bins: &mut Vec<Lanes<L>>, t: &mut Lanes<L>, rule: FillRule) -> (f32, f32) {
+    let bits = (hits.len() as u32 * 4).next_power_of_two().trailing_zeros().clamp(8, 10);
+    if bins.len() < 1 << 10 {
+        bins.resize(1 << 10, [0; L]);
+    }
+    let bins = &mut bins[..1 << bits];
+    let mask = bins.len() - 1;
+    for h in hits {
+        let mut u = h.u;
+        for l in h.lane as usize..(h.lane + h.n) as usize {
+            // SAFETY: `mask` es la longitud menos 1 y las sublíneas de un corte no pasan de `L`.
+            unsafe {
+                let b = bins.get_unchecked_mut((u >> (32 - bits)) as usize & mask).get_unchecked_mut(l);
+                *b = b.wrapping_add(h.d);
+            }
+            u = u.wrapping_add(h.du);
+        }
+    }
+    let n = match rule {
+        FillRule::NonZero => scan(bins, t, |t| (t != 0) as i16),
+        FillRule::EvenOdd => scan(bins, t, |t| t & 1),
+    };
+    let k = 1.0 / bins.len() as f32;
+    stats(&n.map(|n| n as f32 * k))
+}
+
+/// Tinta de un píxel que todas las sublíneas cortan igual, y las vueltas a la salida.
+fn repeated(hits: &mut [Hit], mut d: i16, rule: FillRule) -> (f32, i16) {
+    hits.sort_unstable_by_key(|h| h.u);
+    let (mut start, mut ink) = (0, 0u64);
+    for h in hits.iter() {
+        if is_in(rule, d) {
+            ink += u64::from(h.u - start);
+        }
+        d = d.wrapping_add(h.d);
+        start = h.u;
+    }
+    if is_in(rule, d) {
+        ink += (1u64 << 32) - u64::from(start);
+    }
+    (ink as f32 / 4294967296.0, d)
 }
 
 /// Casillas interiores de cada sublínea; deja `t` a la salida del píxel y las casillas a cero. Las vueltas van en i16

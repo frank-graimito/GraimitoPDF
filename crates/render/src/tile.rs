@@ -38,15 +38,20 @@ const MAX_TEXTURES: u64 = 256 << 20;
 /// Trabajo para dibujar una textura (celdas solapadas incluidas).
 pub(crate) const MAX_TEXTURE_WORK: u64 = 1 << 32;
 
-/// Lo que comparten las texturas de una página: el tope de memoria.
+/// Lo que comparten las texturas de una página: el tope de memoria y los operadores de las que se dibujan por franjas.
 pub(crate) struct Shared {
     pub(crate) mem: Budget,
+    pub(crate) weight: std::sync::atomic::AtomicUsize,
     pub(crate) failed: OnceLock<Error>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
-        Shared { mem: Budget::new(MAX_TEXTURES, u64::MAX), failed: OnceLock::new() }
+        Shared {
+            mem: Budget::new(MAX_TEXTURES, u64::MAX),
+            weight: std::sync::atomic::AtomicUsize::new(0),
+            failed: OnceLock::new(),
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 //!
 //! Se hacen mientras se interpreta, no mientras se dibuja: así cada una se reparte entre los hilos por
 //! bandas, y lo que una necesita de otra ya está hecho cuando le toca.
-use crate::tape::{Prepared, Tape, band_rows};
+use crate::tape::{Prepared, Tape};
 use crate::tile::{MAX_TEXTURE_WORK, Shared, texture_work};
 use gr_base::{Budget, Error, IRect, Matrix, Paint, Point, Result, Rgba, try_vec};
 use gr_comp::Layer;
@@ -444,7 +444,8 @@ impl Strips {
         let all = IRect::new(0, 0, w, h);
         let [first, second] = [&tape, &whole].map(|t| t.prepare(&Matrix::IDENTITY, all, budget));
         let id = ID.fetch_add(1, Ordering::Relaxed);
-        let rows = band_rows(page, 1) as i32;
+        let rows = tape.rows(page, 1, 0) as i32;
+        shared.weight.fetch_add(tape.weight(&Matrix::IDENTITY, &mut Default::default()), Ordering::Relaxed);
         Ok(Strips { tape, whole, ready: [first?, second?], at, size: (w, h), rows, id, work: texture_work(), shared })
     }
 

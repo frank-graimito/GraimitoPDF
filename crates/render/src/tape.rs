@@ -181,8 +181,8 @@ pub(crate) enum How {
     /// Lo mismo, con el contorno partido porque es largo.
     Split(gr_raster::Split),
     /// Trazo con guiones: cada banda lo rasteriza con `gr_raster::stroke`, que integra los guiones menores
-    /// que el píxel en vez de dibujarlos uno a uno; su contorno es el del trazo continuo y solo sirve de caja.
-    Dashed(Box<(StrokeStyle, Matrix, Mutex<()>)>),
+    /// que el píxel en vez de dibujarlos uno a uno. El del trazo continuo solo sirve de caja: de él quedan sus operadores.
+    Dashed(Box<(StrokeStyle, Matrix, usize)>),
     /// Relleno que tapa entero su recorte, muy anidado (onion.rs).
     Cover(Rgba),
     /// Trazo finísimo de miles de segmentos: su tinta por píxel.
@@ -203,21 +203,37 @@ impl How {
 }
 
 /// Lo que pueden ocupar a la vez los contornos de una cinta y los de sus máscaras: los comparten muchas órdenes (una letra),
-/// o salen de unas pocas curvas. Los que no quepan se rehacen al dibujarlos; los enormes, ni eso: rehacerlos ocho hilos
-/// a la vez ocuparía otro tanto.
-const MAX_OUTLINES: u64 = 512 << 20;
+/// o salen de unas pocas curvas. Los que no quepan se rehacen al dibujarlos.
+const MAX_OUTLINES: u64 = 768 << 20;
 /// Lo que ocupa además cada orden lista, y lo que pueden ocupar entre todas sin contarlas: una época no llega; una máscara sí.
 const READY: (u64, u64) = (320, 256 << 20);
-/// Operadores de un contorno que se guarda siempre, porque no ocupa más que su orden, y de uno enorme; y bytes de cada uno.
+/// Operadores de un contorno que se guarda siempre, porque no ocupa más que su orden, y de uno enorme, que ya no se parte
+/// (`gr_raster::Split`) y se rehace solo por las filas que se piden.
 const SHORT: usize = 16;
 const HUGE: usize = 1 << 20;
-const VERB: usize = 17;
 
-/// Trabajo de preparar una orden (se paga en serie y otra vez en el reparto), de colocar cada operador de su trazado y de hacer
-/// cada uno del contorno de un trazo.
+/// Trabajo de preparar una orden (se paga en serie y otra vez en el reparto) y de colocar cada operador de su trazado. Lo que
+/// cuesta sacar el contorno de un trazo lo dice `gr_raster::spent`.
 const PREPARE: u64 = 96;
 const MOVE: u64 = 8;
-const OUTLINE: u64 = 32;
+
+/// Lo que ocupa guardar un contorno.
+fn weight((path, _, _, how): &(Path, FillRule, IRect, How)) -> u64 {
+    if path.len() <= SHORT {
+        return 0;
+    }
+    let curves = path.segs().filter(|s| matches!(s, gr_base::Seg::Curve(..))).count();
+    (17 * path.len() + 32 * curves) as u64 * if let How::Split(_) = how { 2 } else { 1 }
+}
+
+/// Lo suelta: quien lo dibuje lo vuelve a hacer.
+fn drop_outline(r: &mut Ready) {
+    if let Ok((path, _, _, how)) = r
+        && !matches!(how, How::Later(_))
+    {
+        *how = How::Later(std::mem::take(path).len());
+    }
+}
 
 /// La cinta lista para dibujarse con una matriz: se calcula una vez y la comparten todas las bandas.
 pub(crate) struct Prepared {
@@ -236,9 +252,8 @@ pub(crate) struct Prepared {
     /// La matriz con la que se preparó, y la superficie.
     pub(crate) m: Matrix,
     page: IRect,
-    /// Lo que ocupan todos los contornos que se han hecho para ella y para lo que se dibuja con ella, los enormes y las
-    /// órdenes.
-    outlines: Arc<[AtomicU64; 3]>,
+    /// Lo que ocupan todos los contornos que se guardan para ella y para lo que se dibuja con ella, y las órdenes.
+    outlines: Arc<[AtomicU64; 2]>,
     /// Las órdenes que tocan cada banda, y las filas de una; vacío si no se ha repartido.
     bands: (i32, Vec<Vec<u32>>),
 }
@@ -286,9 +301,14 @@ fn separable(mode: Mode) -> bool {
     !matches!(mode, Mode::Hue | Mode::Saturation | Mode::Color | Mode::Luminosity)
 }
 
-/// Trabajo de pintar una orden en una banda y de cada operador de su trazado, aparte de los píxeles.
+/// Trabajo de pintar una orden en una banda y de cada operador de su trazado, aparte de los píxeles. Lo que se hace mientras
+/// los demás hilos esperan cuesta por todos.
 const ORDER: u64 = 128;
 const EDGE: u64 = 16;
+/// Con más operadores que estos casi todo es leerlos para descartarlos: lo que cuestan los que quedan lo dice `gr_raster::spent`.
+const LONG: usize = 3072;
+const SKIM: u64 = 4;
+const WAIT: u64 = 4;
 /// Lo de un píxel de una capa: componerlo, abrir un grupo o cerrarlo.
 const PIXEL: u64 = 4;
 /// Lo de un tramo de cobertura, entre sacarlo y pintarlo: en una letra casi todo son bordes.
@@ -363,12 +383,6 @@ pub(crate) fn band_rows(w: usize, k: usize) -> usize {
 }
 
 impl Prepared {
-    /// Trabajo de rehacer un contorno de `n` operadores. Qué órdenes lo guardan depende de los hilos: si alguna no, lo
-    /// pagan todas.
-    fn again(&self, n: usize) -> u64 {
-        if n > SHORT && self.outlines[0].load(Relaxed) > MAX_OUTLINES { OUTLINE * n as u64 } else { 0 }
-    }
-
     /// Apunta qué órdenes toca cada banda de `step` filas, para que ninguna las recorra todas. Con figuras que tocan
     /// demasiadas no se hace: las listas ocuparían más que la cinta.
     fn index(&mut self, step: i32, height: i32) {
@@ -525,7 +539,7 @@ impl Canvas {
             layers.truncate(open.len() + 2);
             let masks = masks.inspect_err(|_| layers.truncate(1))?;
             if fine {
-                samples::refine(tape, &pre, layers, &masks)?;
+                samples::refine(tape, &pre, layers, &masks, budget)?;
             }
             kept.take(budget.used().0)
         });
@@ -682,7 +696,7 @@ impl Tape {
             let masks = self.draw(&pre, area, &back, &mut layers, 0, to, budget)?;
             held.flush(&mut layers[open.len()])?;
             if fine {
-                samples::refine(self, &pre, &mut layers, &masks)?;
+                samples::refine(self, &pre, &mut layers, &masks, budget)?;
             }
             if k != 1 || !gr_comp::resolve_over_paper(&layers[0], dst)? {
                 gr_comp::resolve_into(&layers[0], k, dst)?;
@@ -703,6 +717,29 @@ impl Tape {
         self.shared.as_ref().and_then(|s| s.failed.get()).map_or(Ok(()), |e| Err(e.clone()))
     }
 
+    /// El trazo sin su patrón de guiones. Grosor 0: un píxel de la imagen final, no una muestra de la rejilla k.
+    fn pen(&self, style: &StrokeStyle, ctm: &Matrix) -> StrokeStyle {
+        let scale = ctm.det().abs().sqrt();
+        let mut style = StrokeStyle { dash: Arc::default(), ..style.clone() };
+        if style.width <= 0.0 && scale.is_finite() && scale > 0.0 {
+            style.width = self.pixel.unwrap_or(1.0) / scale;
+        }
+        style
+    }
+
+    /// Otra vez el contorno de `n` operadores que no se guardó (`How::Later`), para rellenarlo en `area`.
+    fn redo(&self, pre: &Prepared, order: &Order, n: usize, area: IRect) -> Result<(Path, How, gr_raster::Turn)> {
+        if let Shape::Stroke(style) = &order.shape {
+            let (style, m) = (self.pen(style, &order.ctm), order.ctm.then(&pre.m));
+            let (path, turn) = gr_raster::stroke_rows(&order.path, &style, &m, pre.page, area.y0..area.y1)?;
+            return Ok((path, How::Fill, turn));
+        }
+        // Varias copias de uno enorme tampoco caben.
+        let turn = (n > HUGE).then(gr_raster::alone);
+        let (path, _, _, how) = self.ready(&order.path, &order.shape, &order.ctm, &pre.m, pre.page)?;
+        Ok((path, how, turn))
+    }
+
     /// El contorno de una figura con `m` detrás de su matriz, recortado a `page`, y cómo se rasteriza.
     fn ready(&self, path: &Path, shape: &Shape, ctm: &Matrix, m: &Matrix, page: IRect) -> Ready {
         let m = ctm.then(m);
@@ -718,25 +755,23 @@ impl Tape {
                 return Ok((Path::new(), FillRule::NonZero, dabs.bounds, How::Dabs(dabs)));
             }
             Shape::Stroke(style) => {
-                // Grosor 0: un píxel de la imagen final, no una muestra de la rejilla k.
-                let scale = ctm.det().abs().sqrt();
-                let mut style = style.clone();
-                if style.width <= 0.0 && scale.is_finite() && scale > 0.0 {
-                    style.width = self.pixel.unwrap_or(1.0) / scale;
-                }
+                let dash = &style.dash;
+                let pen = self.pen(style, ctm);
                 let mut b = path.bounds().transform(&m);
                 (b.x0, b.y0, b.x1, b.y1) = (b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
                 let bounds = b.pixels(page);
-                if let Some(ink) = gr_raster::Ink::new(path, &style, &m, bounds)? {
+                if dash.is_empty()
+                    && let Some(ink) = gr_raster::Ink::new(path, &pen, &m, bounds)?
+                {
                     return Ok((Path::new(), FillRule::NonZero, bounds, How::Ink(ink)));
                 }
-                let dash = std::mem::take(&mut style.dash);
-                let outline = gr_raster::stroke_outline(path, &style, &m, page)?;
-                style.dash = dash;
-                let how = match style.dash.is_empty() {
-                    true => How::fill(&outline),
-                    false => How::Dashed(Box::new((style, m, Mutex::new(())))),
-                };
+                let outline = gr_raster::stroke_outline(path, &pen, &m, page)?;
+                if !dash.is_empty() {
+                    let (n, bounds) = (outline.len(), outline.bounds().pixels(page));
+                    let style = StrokeStyle { dash: dash.clone(), ..pen };
+                    return Ok((Path::new(), FillRule::NonZero, bounds, How::Dashed(Box::new((style, m, n)))));
+                }
+                let how = How::fill(&outline);
                 (outline, FillRule::NonZero, how)
             }
         };
@@ -754,12 +789,12 @@ impl Tape {
         &self,
         m: &Matrix,
         page: IRect,
-        outlines: Arc<[AtomicU64; 3]>,
+        outlines: Arc<[AtomicU64; 2]>,
         budget: &Budget,
     ) -> Result<Prepared> {
         // Tienen que caber con lo demás hasta que se acabe de dibujar.
         let bytes = READY.0 * self.orders.len() as u64;
-        let over = (outlines[2].fetch_add(bytes, Relaxed) + bytes).saturating_sub(READY.1);
+        let over = (outlines[1].fetch_add(bytes, Relaxed) + bytes).saturating_sub(READY.1);
         budget.take(over)?;
         budget.give(over);
         let clips: Vec<Ready> = pool::map(self.clips.len(), |i| {
@@ -791,35 +826,45 @@ impl Tape {
             {
                 return Ok((Path::new(), FillRule::NonZero, NOWHERE, How::Fill));
             }
-            let mut made = self.ready(&o.path, &o.shape, &o.ctm, m, page)?;
-            let n = made.0.len();
-            if n > SHORT {
-                let bytes = (n * VERB) as u64;
-                let all = outlines[(n > HUGE) as usize].fetch_add(bytes, Relaxed) + bytes;
-                if all > MAX_OUTLINES {
-                    if n > HUGE {
-                        return Err(Error::Limit("memoria de la página"));
-                    }
-                    (made.0, made.3) = (Path::new(), How::Later(n));
-                }
-            }
-            Ok(made)
+            self.ready(&o.path, &o.shape, &o.ctm, m, page)
         };
         // Colocar una letra ya aplanada cuesta menos que repartirla.
         let rest: Vec<usize> = (0..self.orders.len()).filter(|&i| flat(i).is_none()).collect();
         budget.work(PREPARE * self.orders.len() as u64 + work).inspect_err(|_| budget.close())?;
         let step = rest.len().div_ceil(512).max(1);
+        let base = outlines[0].load(Relaxed);
+        let held = AtomicU64::new(base);
         let made = budget.spread(rest.len().div_ceil(step), |j, budget| {
             let one = |&i: &usize| {
-                let r = order(i);
-                let made = r.as_ref().map_or(0, |r| if let How::Later(n) = r.3 { n } else { r.0.len() });
-                let each = if let Shape::Stroke(_) = self.orders[i].shape { OUTLINE } else { MOVE };
-                budget.work(PREPARE + each * self.orders[i].path.len().max(made) as u64)?;
-                Ok(r)
+                gr_raster::spent(); // lo de otros no es de esta
+                let mut r = order(i);
+                budget.work(PREPARE + MOVE * self.orders[i].path.len() as u64 + gr_raster::spent())?;
+                let bytes = r.as_ref().map_or(0, weight);
+                if held.fetch_add(bytes, Relaxed) + bytes > MAX_OUTLINES {
+                    held.fetch_sub(bytes, Relaxed);
+                    drop_outline(&mut r);
+                }
+                Ok((r, bytes))
             };
-            rest[j * step..].iter().take(step).map(one).collect::<Result<Vec<Ready>>>()
+            rest[j * step..].iter().take(step).map(one).collect::<Result<Vec<_>>>()
         })?;
-        let mut made = made.into_iter().flatten();
+        // Quién se queda con el suyo lo decide el orden de la cinta, no el de los hilos: rehacerlo se paga.
+        let (mut made, mut all, mut missing): (Vec<_>, _, _) = (made.into_iter().flatten().collect(), base, Vec::new());
+        for (j, (r, bytes)) in made.iter_mut().enumerate() {
+            if all + *bytes > MAX_OUTLINES {
+                drop_outline(r);
+                continue;
+            }
+            all += *bytes;
+            if matches!(r, Ok((.., How::Later(_)))) {
+                missing.push(j);
+            }
+        }
+        outlines[0].store(all, Relaxed);
+        for (&j, r) in missing.iter().zip(pool::map(missing.len(), |j| order(rest[missing[j]]))) {
+            made[j].0 = r;
+        }
+        let mut made = made.into_iter().map(|m| m.0);
         let mut shapes: Vec<Ready> = (0..self.orders.len())
             .map(|i| if flat(i).is_some() { order(i) } else { made.next().unwrap_or(Err(Error::Limit("figura"))) })
             .collect();
@@ -828,9 +873,13 @@ impl Tape {
             if let (Ok((.., How::Ink(ink))), Shape::Stroke(style)) = (r, &o.shape) {
                 let n = o.path.len();
                 // Pocas tareas: cada una recorre el trazado desde el principio hasta llegar a lo suyo.
-                let tasks = n.div_ceil(1 << 16).min(16);
+                let tasks = n.div_ceil(1 << 12).min(16);
                 let m = o.ctm.then(m);
-                pool::run(tasks, |i| ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks));
+                budget.spread(tasks, |i, budget| {
+                    gr_raster::spent(); // lo de otros no es de esta
+                    ink.stroke(&o.path, style, &m, n * i / tasks, n * (i + 1) / tasks);
+                    budget.work(gr_raster::spent())
+                })?;
             }
         }
         crate::onion::covers(self, &mut shapes, &boxes, m);
@@ -1145,16 +1194,8 @@ impl Tape {
                 None => px.saturating_mul(PIXEL + order.paint.cost()),
             };
             let px = if separable(b.mode) { px } else { 4 * px };
-            let n = if let How::Later(n) = how { *n } else { path.len() };
-            budget.work(ORDER + EDGE * (n.max(order.path.len()) + dash) as u64 + pre.again(n) + px)?;
-            let made;
-            let (path, how) = match how {
-                How::Later(_) => {
-                    made = self.ready(&order.path, &order.shape, &order.ctm, &pre.m, pre.page)?;
-                    (&made.0, &made.3)
-                }
-                _ => (path, how),
-            };
+            let n = if let How::Dashed(d) = how { d.2 } else { path.len() }.max(order.path.len()) + dash;
+            budget.work(ORDER + if n > LONG { SKIM } else { EDGE } * n as u64 + px)?;
             if last
                 && let (How::Flat(f, dx, dy), Some(out), Some(color)) = (how, out.as_deref_mut(), order.paint.solid())
                 && let Some(mut direct) = gr_comp::Direct::new(&mut layers[top], out, part, color, b.alpha)?
@@ -1178,15 +1219,23 @@ impl Tape {
                 &spare
             } else {
                 local.insert(match how {
-                    How::Dashed(d) => {
-                        // Cada banda descompone todo el trazo. Para los enormes basta una copia simultánea.
-                        let _guard = (order.path.len() >= 1 << 16).then(|| lock(&d.2));
-                        gr_raster::stroke(&order.path, &d.0, &d.1, part)?
-                    }
+                    How::Dashed(d) => gr_raster::stroke(&order.path, &d.0, &d.1, part)?,
                     How::Ink(ink) => ink.coverage(part)?,
                     How::Split(s) => s.fill(*rule, part)?,
                     // El área la corta por un lado: como cualquier otra figura.
                     How::Flat(..) => gr_raster::fill(&order.placed(&pre.m, part)?, *rule, part)?,
+                    How::Later(n) => {
+                        // Se suelta en cuanto se rellena, y con él el turno: la máscara de la orden puede pedir otro.
+                        let (path, how, turn) = self.redo(pre, order, *n, part)?;
+                        let made = gr_raster::spent();
+                        let cov = match how {
+                            How::Split(s) => s.fill(*rule, part)?,
+                            _ => gr_raster::fill(&path, *rule, part)?,
+                        };
+                        let wait = if turn.is_some() { WAIT } else { 1 };
+                        budget.work(made + wait * ((EDGE + MOVE) * path.len() as u64 + gr_raster::spent()))?;
+                        cov
+                    }
                     _ => gr_raster::fill(path, *rule, part)?,
                 })
             };
@@ -1485,58 +1534,101 @@ mod tests {
             let mut layers = vec![Layer::new(area).unwrap()];
             layers[0].track(false).unwrap();
             let masks = tape.draw_whole(&pre, area, &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
-            samples::refine(&tape, &pre, &mut layers, &masks).unwrap();
+            samples::refine(&tape, &pre, &mut layers, &masks, &budget).unwrap();
             want.extend(gr_comp::resolve(&layers[0], 1).unwrap());
         }
         assert!(got == want);
         assert!(got.iter().any(|&v| v != 255));
     }
 
-    /// Los contornos que no caben se rehacen en cada banda y dibujan lo mismo; los enormes son un error. Y preparar se cobra.
+    /// Los contornos que no caben se rehacen en cada banda, también los enormes, y dibujan lo mismo. Cuáles son lo dice el orden
+    /// de la cinta. Y preparar se cobra.
     #[test]
     fn outlines_that_do_not_fit_are_redone() {
-        let mut tape = Tape::default();
         let zigzag = |n: usize, y: f64| {
             let mut path = Path::new();
             path.move_to(Point { x: 5.0, y });
             (0..n).for_each(|i| path.line_to(Point { x: (i * 37 % 190) as f64 + 0.3, y: y + (i * 23 % 60) as f64 }));
-            Arc::new(path)
+            path
         };
+        let mut marks = Path::new();
+        for i in 0..HUGE / 4 {
+            let (x, y) = ((i * 37 % 1901) as f64 / 10.0, (i * 23 % 1907) as f64 / 10.0);
+            marks.move_to(Point { x, y });
+            marks.line_to(Point { x: x + 0.3, y: y + 0.2 });
+        }
         let stroke = |dash: &[f64]| Shape::Stroke(StrokeStyle { width: 2.5, dash: dash.into(), ..Default::default() });
-        for (i, shape) in [Shape::Fill(FillRule::EvenOdd), stroke(&[]), stroke(&[4.0, 3.0])].into_iter().enumerate() {
-            tape.orders.push(Order {
-                path: zigzag(600, 20.0 + 50.0 * i as f64),
+        let fine = Shape::Stroke(StrokeStyle { width: 0.1, ..Default::default() });
+        let tape = |shapes: Vec<(Path, Shape)>| {
+            let order = |(i, (path, shape)): (usize, (Path, Shape))| Order {
+                path: Arc::new(path),
                 shape,
                 ctm: Matrix::IDENTITY,
-                paint: Arc::new(gr_base::Solid([0.2, 0.1 * i as f32, 0.5, 1.0])),
+                paint: Arc::new(Solid([0.2, 0.1 * i as f32, 0.5, 1.0])),
                 blend: Blend::NORMAL,
                 clip: None,
-            });
-        }
+            };
+            Tape { orders: shapes.into_iter().enumerate().map(order).collect(), ..Tape::default() }
+        };
+        let small = tape(vec![
+            (zigzag(600, 20.0), Shape::Fill(FillRule::EvenOdd)),
+            (zigzag(600, 70.0), stroke(&[])),
+            (zigzag(600, 120.0), stroke(&[4.0, 3.0])),
+        ]);
+        let huge = tape(vec![(zigzag(HUGE, 20.0), Shape::Fill(FillRule::EvenOdd)), (marks, fine)]);
         let page = IRect::new(0, 0, 200, 200);
-        let draw = |full: u64| {
-            let (budget, outlines) = (Budget::new(1 << 30, 1 << 30), Arc::new([full, 0, 0].map(AtomicU64::new)));
+        let draw = |tape: &Tape, full: u64| {
+            let (budget, outlines) = (Budget::new(1 << 30, 1 << 34), Arc::new([full, 0].map(AtomicU64::new)));
             let pre = tape.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).unwrap();
             let paid = budget.used().1;
-            let redone = pre.shapes.iter().filter(|s| matches!(s, Ok((.., How::Later(_))))).count();
-            let mut layers = vec![Layer::new(page).unwrap()];
-            layers[0].track(false).unwrap();
-            let masks = tape.draw_whole(&pre, page, &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
-            samples::refine(&tape, &pre, &mut layers, &masks).unwrap();
-            (redone, paid, gr_comp::resolve(&layers[0], 1).unwrap())
+            let later = |s: &Ready| matches!(s, Ok((.., How::Later(_))));
+            let redone: Vec<bool> = pre.shapes.iter().map(later).collect();
+            let mut out = Vec::new();
+            for y in [0, 64, 128] {
+                let mut layers = vec![Layer::new(page.intersect(IRect::new(0, y, 200, y + 64))).unwrap()];
+                layers[0].track(false).unwrap();
+                let masks =
+                    tape.draw_whole(&pre, layers[0].area(), &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
+                samples::refine(tape, &pre, &mut layers, &masks, &budget).unwrap();
+                out.extend(gr_comp::resolve(&layers[0], 1).unwrap());
+            }
+            (redone, paid, out)
         };
-        let (kept, redone) = (draw(0), draw(MAX_OUTLINES));
-        assert_eq!((kept.0, redone.0), (0, 3));
-        assert!(kept.1 > 600 * (MOVE + 2 * OUTLINE) / 4 && kept.2 == redone.2);
+        let (kept, redone) = (draw(&small, 0), draw(&small, MAX_OUTLINES));
+        assert_eq!((&kept.0[..], &redone.0[..]), (&[false; 3][..], &[true, true, false][..]));
+        assert!(kept.1 > 600 * 2 * 48 / 4 && kept.2 == redone.2);
         assert!(kept.2.iter().any(|&v| v != 255));
-        tape.orders.truncate(1);
-        tape.orders[0].path = zigzag(HUGE, 20.0);
-        let (budget, outlines) = (Budget::new(1 << 30, 1 << 30), Arc::new([0, MAX_OUTLINES, 0].map(AtomicU64::new)));
-        let pre = tape.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).unwrap();
-        assert!(pre.shapes[0].is_err());
-        // Tampoco las órdenes, si con las de otras cintas no caben.
-        let outlines = Arc::new([0, 0, 5 << 28].map(AtomicU64::new));
-        assert!(tape.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).is_err());
+        // Donde solo cabe el primero, se guarda el primero.
+        assert_eq!(draw(&small, MAX_OUTLINES - 600 * 40).0, [false, true, false]);
+        let (kept, redone) = (draw(&huge, 0), draw(&huge, MAX_OUTLINES));
+        assert_eq!((&kept.0[..], &redone.0[..]), (&[false; 2][..], &[true; 2][..]));
+        assert!(kept.2 == redone.2);
+        // Las órdenes, si con las de otras cintas no caben, son un error.
+        let (budget, outlines) = (Budget::new(1 << 30, 1 << 30), Arc::new([0, 5 << 28].map(AtomicU64::new)));
+        assert!(small.prepare_with(&Matrix::IDENTITY, page, outlines, &budget).is_err());
+    }
+
+    /// La tinta de los trazos finísimos se paga por lo que recorre, no por sus operadores.
+    #[test]
+    fn ink_is_paid() {
+        let paid = |side: f64| {
+            let mut path = Path::new();
+            path.move_to(Point::default());
+            (0..5000).for_each(|i| path.line_to(Point { x: side * (i % 2) as f64, y: side * (i % 3) as f64 / 2.0 }));
+            let order = Order {
+                path: Arc::new(path),
+                shape: Shape::Stroke(StrokeStyle { width: 0.02, ..Default::default() }),
+                ctm: Matrix::IDENTITY,
+                paint: Arc::new(Solid([0.0; 4])),
+                blend: Blend::NORMAL,
+                clip: None,
+            };
+            let (tape, budget) = (Tape { orders: vec![order], ..Tape::default() }, Budget::new(1 << 30, 1 << 34));
+            let pre = tape.prepare(&Matrix::IDENTITY, IRect::new(0, 0, 200, 200), &budget).unwrap();
+            assert!(matches!(pre.shapes[0], Ok((.., How::Ink(_)))));
+            budget.used().1
+        };
+        assert!(paid(199.0) > 10 * paid(5.0));
     }
 
     #[test]

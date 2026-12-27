@@ -1,7 +1,7 @@
 //! Trazos contra la definición: un punto está pintado si, en espacio de usuario, cae en el rectángulo de algún segmento, en
 //! una unión o en un remate. 16 × 16 puntos por píxel.
 use gr_base::{Coverage, FillRule, IRect, Matrix, Path, Point};
-use gr_raster::{Cap, Join, StrokeStyle, fill, spent, stroke, stroke_outline, wide_outline};
+use gr_raster::{Cap, Join, StrokeStyle, fill, spent, stroke, stroke_outline, stroke_parts, stroke_rows, wide_outline};
 
 struct Rng(u64);
 impl Rng {
@@ -442,7 +442,7 @@ fn dashes_are_paid() {
     p.move_to(pt(0.0, 9.0));
     (0..100).for_each(|i| p.line_to(pt(30.0 * (i % 2) as f64, 9.0)));
     stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap();
-    assert!(few > 30 * 400 && spent() > 100 * 30 * 400);
+    assert!(few > 30 * 200 && spent() > 100 * 30 * 200);
 }
 
 /// De una curva de mil millones de píxeles solo se afina lo que pasa cerca del área, y se ve lo mismo.
@@ -475,4 +475,91 @@ fn huge_pens_are_bounded() {
         }
     }
     assert_eq!(wide_outline(&p, &StrokeStyle { width: 1e2, ..Default::default() }, &Matrix::IDENTITY), 0);
+}
+
+/// Con remate redondo un guion son decenas de operadores: el tope los cuenta, que son lo que ocupa.
+#[test]
+fn round_dashes_have_a_ceiling() {
+    let mut p = Path::new();
+    p.move_to(pt(0.0, 1.0));
+    (0..20_000).for_each(|i| p.line_to(pt(31.0 * ((i + 1) % 2) as f64, 1.0 + 30.0 * i as f64 / 2e4)));
+    let s = |cap| StrokeStyle { width: 6.0, cap, dash: [0.5, 0.5].into(), ..Default::default() };
+    assert!(stroke(&p, &s(Cap::Butt), &Matrix::IDENTITY, AREA).is_ok());
+    assert!(stroke(&p, &s(Cap::Round), &Matrix::IDENTITY, AREA).is_err());
+}
+
+/// Las zonas lejanas de una curva con guiones van en un tramo, y los de cerca siguen cayendo donde caían.
+#[test]
+fn far_zones_keep_the_phase() {
+    let mut p = Path::new();
+    p.move_to(pt(3.0, 0.0));
+    p.curve_to(pt(9e4, 9e4), pt(-9e4, 9e4), pt(20.0, 9.0));
+    p.curve_to(pt(-9e4, 7e4), pt(9e4, 9e4), pt(12.0, 30.0));
+    let all = IRect::new(-100_000, -100_000, 100_000, 100_000);
+    for width in [0.0, 3.0] {
+        let s = StrokeStyle { width, dash: [2.0, 1.5].into(), ..Default::default() };
+        let near = dense(&stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap());
+        let (whole, _, _) = stroke_parts(&p, &s, &Matrix::IDENTITY, all).unwrap();
+        let whole = dense(&fill(&whole, FillRule::NonZero, AREA).unwrap());
+        let worst = near.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(near.iter().filter(|v| **v > 0.0).count() > 30 && worst < 1e-3, "{width}: {worst}");
+    }
+    // Los tramos que no llegan a guardarse también se cobran.
+    let mut p = Path::new();
+    p.move_to(pt(0.0, 0.0));
+    (0..20).for_each(|_| p.curve_to(pt(1e9, 1e9), pt(-1e9, 1e9), pt(20.0, 9.0)));
+    let s = StrokeStyle { dash: [1e8, 1e8].into(), ..Default::default() };
+    gr_raster::spent();
+    stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap();
+    let used = gr_raster::spent();
+    assert!(used > 20 * 7000 * 15, "{used}");
+}
+
+/// El contorno hecho solo para unas filas las rellena igual que el entero, hasta el último bit.
+#[test]
+fn rows_fill_like_the_whole() {
+    let mut r = Rng(5);
+    for (join, loose) in [(Join::Miter, true), (Join::Round, true), (Join::Miter, false), (Join::Round, false)] {
+        let mut p = Path::new();
+        for i in 0..300 {
+            // Sueltos, o todos seguidos en un subtrazado que sube y baja.
+            let y = if loose { r.n(9000) as f64 / 100.0 } else { 90.0 * (i as f64 / 9.0).sin().abs() };
+            let (x, y) = (r.n(3200) as f64 / 100.0, y - 30.0);
+            if loose || i == 0 {
+                p.move_to(pt(x, y));
+            }
+            p.line_to(pt(x + 2.3, y + 0.7));
+            p.curve_to(pt(x + 1.0, y + 2.0), pt(x - 3.0, y + 1.0), pt(x, y + 0.4));
+        }
+        let s = StrokeStyle { width: 0.7, join, ..Default::default() };
+        let whole = stroke_outline(&p, &s, &Matrix::IDENTITY, AREA).unwrap();
+        for y in [0, 13, 27] {
+            let part = IRect::new(0, y, 32, y + 5);
+            let (rows, turn) = stroke_rows(&p, &s, &Matrix::IDENTITY, AREA, y..y + 5).unwrap();
+            assert!(rows.len() < whole.len() / 4 && turn.is_none());
+            assert!(fill(&rows, FillRule::NonZero, part).unwrap() == fill(&whole, FillRule::NonZero, part).unwrap());
+            // Con guiones, los largos se recortan igual.
+            for on in [4.0, 900.0] {
+                let s = StrokeStyle { dash: [on, 3.0].into(), ..s.clone() };
+                let whole = fill(&stroke_outline(&p, &s, &Matrix::IDENTITY, part).unwrap(), FillRule::NonZero, part);
+                assert!(stroke(&p, &s, &Matrix::IDENTITY, part).unwrap() == whole.unwrap());
+            }
+        }
+    }
+}
+
+/// Miles de aristas que se cortan todas con todas en un píxel: se deja al pasar del tope, no después de contarlas.
+#[test]
+fn tangles_give_up_in_time() {
+    let mut p = Path::new();
+    for i in 0..1500 {
+        let (a, b) = (i as f64 / 1500.0, (i * 7 % 1500) as f64 / 1500.0);
+        p.move_to(pt(3.0 + a, 0.0));
+        p.line_to(pt(3.0 + b, 32.0));
+        p.line_to(pt(3.0 + b + 1e-4, 32.0));
+    }
+    spent();
+    fill(&p, FillRule::NonZero, AREA).unwrap();
+    let paid = spent();
+    assert!(paid < 200_000_000, "{paid}");
 }

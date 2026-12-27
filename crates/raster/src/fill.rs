@@ -11,9 +11,12 @@ use std::sync::{Mutex, PoisonError};
 pub const BAND: usize = 32;
 /// Trabajo por píxel a partir del cual una banda deja el camino exacto.
 const BUDGET: u64 = 384;
-/// Unidades de [`spent`] de cada operación de `Exact::work` y de cada arista densa, y de cada píxel de una banda densa.
-const EXACT: u64 = 4;
+/// Unidades de [`spent`] de cada operación de `Exact::work` y de cada píxel que recorre una arista densa, de cada píxel de una
+/// banda densa, de cada arista en ella, por corta que sea, y de juntar y ordenar las de un trazado con más de [`LONG`].
+const EXACT: u64 = 6;
 const DENSE: u64 = 256;
+const SHORT: u64 = 64;
+const SORT: u64 = 32;
 /// Media de aristas por píxel con la que ni se intenta.
 const CROWD: f64 = 12.0;
 /// Trabajo de una banda desde el que se mide con menos sublíneas: con cientos de aristas por píxel, cada una pesa muy
@@ -74,7 +77,9 @@ impl Split {
         let mut part = Path::new();
         let mut close = |p: &mut Path| {
             let b = p.bounds();
-            parts.push((std::mem::take(p), b.y0, b.y1));
+            // Una copia ocupa lo justo; lo que ha crecido poco a poco, hasta el doble.
+            parts.push((p.clone(), b.y0, b.y1));
+            p.clear();
         };
         for s in path.segs() {
             match s {
@@ -412,6 +417,9 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
     if edges.is_empty() {
         return Ok(c);
     }
+    if edges.len() > LONG {
+        spend(SORT * edges.len() as u64);
+    }
     let of = |e: &Edge| (e.y0 as usize / BAND).min((h - 1) / BAND);
     let (mut lo, mut hi, mut size) = (f64::INFINITY, 0.0f64, 0.0);
     for e in edges.iter() {
@@ -498,13 +506,10 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
         let (top, bot) = (y0 as f64, y1 as f64);
         let near = groups[..=i].iter().filter(|g| g.1 > top).map(|g| g.0.clone());
         let live = near.clone().flat_map(|r| &edges[r]).filter(|e| e.y1 > top);
-        let load: f64 = live
-            .clone()
-            .map(|e| {
-                let dy = e.y1.min(bot) - e.y0.max(top);
-                dy + (e.x1 - e.x0).abs() * (dy / (e.y1 - e.y0).max(1e-300)).min(1.0)
-            })
-            .sum();
+        let (load, count) = live.clone().fold((0.0, 0), |(load, n), e| {
+            let dy = e.y1.min(bot) - e.y0.max(top);
+            (load + dy + (e.x1 - e.x0).abs() * (dy / (e.y1 - e.y0).max(1e-300)).min(1.0), n + 1)
+        });
         let Scratch { edges: own, exact, dense, coarse, flat, rows, .. } = s;
         let mut work = 0;
         if load < CROWD * (w * (y1 - y0)) as f64 {
@@ -521,7 +526,7 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
                 return Ok(work);
             }
         }
-        work += DENSE * (w * (y1 - y0)) as u64 + EXACT * load as u64;
+        work += DENSE * (w * (y1 - y0)) as u64 + EXACT * load as u64 + SHORT * count;
         if load < HUGE {
             dense.band(edges, near, (y0, y1), w, rule, flat)?;
         } else {

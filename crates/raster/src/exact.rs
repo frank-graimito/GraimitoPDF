@@ -487,19 +487,20 @@ impl Exact {
             self.active.retain(|&i| edges[i as usize].y1 > bot);
             still &= self.active.len() == n;
             self.work += 2 * self.row.len() as u64;
+            let limit = budget * w as u64 * (y - y0 + 4) as u64;
             if self.row.len() <= FEW {
                 std::mem::swap(&mut self.row, &mut self.segs);
                 self.events.clear();
-                self.strip(0, (0, w), w, (top, bot), rule);
+                self.strip(0, (0, w), w, (top, bot), rule, limit);
             } else {
                 // Las horizontales no aportan área, pero cambian las vueltas del borde de las franjas que cruzan.
                 for &i in &self.flat {
                     let e = &edges[i as usize];
                     self.row.push(Seg { xa: e.x0, ya: e.y0, xb: e.x1, yb: e.y1, k: 0.0, d: e.d, role: 0, since: 0.0 });
                 }
-                self.strips(w, (top, bot), rule, budget * w as u64 * (y - y0 + 4) as u64);
+                self.strips(w, (top, bot), rule, limit);
             }
-            if self.work > budget * w as u64 * (y - y0 + 4) as u64 {
+            if self.work > limit {
                 self.acc.acc.fill(0.0);
                 self.acc.bits.fill(0);
                 out.truncate(mark.0, mark.1, mark.2);
@@ -551,7 +552,7 @@ impl Exact {
                 at = next;
                 self.cut(self.row[i as usize], j > 0, j + 1 < n, c0 as f64, c1 as f64);
             }
-            self.strip(turns, (c0, c1), w, ys, rule);
+            self.strip(turns, (c0, c1), w, ys, rule, limit);
             if self.work > limit {
                 return;
             }
@@ -584,8 +585,17 @@ impl Exact {
         }
     }
 
-    /// Acumula el área interior de una franja. `turns`: vueltas en su esquina superior izquierda.
-    fn strip(&mut self, turns: i32, (c0, c1): (usize, usize), w: usize, (top, bot): (f64, f64), rule: FillRule) {
+    /// Acumula el área interior de una franja. `turns`: vueltas en su esquina superior izquierda. Con miles de trozos que se
+    /// cortan todos con todos el trabajo va con su cubo: al pasar de `limit` lo deja a medias, que la banda ya no vale.
+    fn strip(
+        &mut self,
+        turns: i32,
+        (c0, c1): (usize, usize),
+        w: usize,
+        (top, bot): (f64, f64),
+        rule: FillRule,
+        limit: u64,
+    ) {
         let Exact { acc, segs, events, ys, order, work, .. } = self;
         ys.clear();
         ys.push(top);
@@ -613,6 +623,9 @@ impl Exact {
                         ys.push(a + (b - a) * (p / (p - q)));
                     }
                 }
+            }
+            if *work > limit {
+                return;
             }
         }
         ys.push(bot);
@@ -655,6 +668,9 @@ impl Exact {
                 n += 1;
             }
             order.truncate(n);
+            if *work > limit {
+                return;
+            }
             let mut t = turns;
             let mut now = inside(rule, t);
             if now {

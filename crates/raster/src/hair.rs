@@ -4,6 +4,7 @@ use crate::edges::{point, steps};
 use crate::exact::Rows;
 use crate::{Cap, StrokeStyle, TOL};
 use gr_base::{Coverage, IRect, Matrix, Path, Point, Result, Seg, try_vec};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Grosor máximo, en píxeles.
@@ -14,6 +15,8 @@ const SPREAD: usize = 16;
 /// Un píxel entero en las unidades de un contador, y desde dónde ya no hace falta sumar más.
 const ONE: f64 = 16777216.0;
 const PLENTY: u32 = 1 << 30;
+/// Trabajo ([`crate::spent`]) de cada segmento y de cada píxel que cruza.
+const STEP: u64 = 5;
 
 /// Tinta de un trazo por píxel de `area`. Se suma en enteros y desde varios hilos: el resultado no depende del reparto.
 ///
@@ -47,9 +50,11 @@ impl Ink {
             Cap::Square => 0.5 * style.width * line,
         };
         let (mut start, mut cur, mut drawn) = (zero, zero, false);
+        let work = Cell::new(0);
+        let lay = |p: Point, q: Point, ink: f64| work.set(work.get() + STEP * (1 + self.line(p, q, ink)));
         let seg = |a: Point, b: Point| {
             let (dx, dy) = (b.x - a.x, b.y - a.y);
-            self.line(m.apply(a), m.apply(b), (dx * dx + dy * dy).sqrt() * line)
+            lay(m.apply(a), m.apply(b), (dx * dx + dy * dy).sqrt() * line)
         };
         // El cierre de una recta y la vuelta de un rectángulo sin alto pisan exactamente la ida.
         let mut last = None;
@@ -61,7 +66,7 @@ impl Ink {
                 *last = Some(a);
             }
         };
-        let cap = |p: Point| self.line(m.apply(p), m.apply(p), end);
+        let cap = |p: Point| lay(m.apply(p), m.apply(p), end);
         // Lo que cuenta de lo anterior es dónde empezó el contorno y dónde está: basta con ir desde su `Move`.
         let mut back = from.min(64);
         while back < from && !path.segs_from(from - back).take(back).any(|s| matches!(s, Seg::Move(_))) {
@@ -106,6 +111,7 @@ impl Ink {
             cap(start);
             cap(cur);
         }
+        crate::fill::spend(work.get());
     }
 
     fn put(&self, x: i64, y: i64, ink: f64) {
@@ -119,10 +125,11 @@ impl Ink {
         }
     }
 
-    /// Reparte `ink` por igual a lo largo de `p`-`q`.
-    fn line(&self, p: Point, q: Point, ink: f64) {
+    /// Reparte `ink` por igual a lo largo de `p`-`q`. Devuelve los píxeles que toca.
+    fn line(&self, p: Point, q: Point, ink: f64) -> u64 {
         if p.x.floor() == q.x.floor() && p.y.floor() == q.y.floor() {
-            return self.put(p.x.floor() as i64, p.y.floor() as i64, ink);
+            self.put(p.x.floor() as i64, p.y.floor() as i64, ink);
+            return 1;
         }
         let (dx, dy) = (q.x - p.x, q.y - p.y);
         // Lo que cae dentro del área.
@@ -132,7 +139,7 @@ impl Ink {
             let (u, v) = ((lo as f64 - o) / d, (hi as f64 - o) / d);
             if d == 0.0 {
                 if o < lo as f64 || o >= hi as f64 {
-                    return;
+                    return 0;
                 }
             } else {
                 t0 = t0.max(u.min(v));
@@ -141,7 +148,7 @@ impl Ink {
         }
         // También descarta lo que no sea finito.
         if t0.partial_cmp(&t1) != Some(std::cmp::Ordering::Less) {
-            return;
+            return 0;
         }
         // De una línea de la rejilla a la siguiente.
         let next = |o: f64, d: f64| {
@@ -150,9 +157,10 @@ impl Ink {
             if d == 0.0 { (f64::INFINITY, 0.0) } else { ((edge - o) / d, 1.0 / d.abs()) }
         };
         let ((mut tx, sx), (mut ty, sy)) = (next(p.x, dx), next(p.y, dy));
-        for _ in 0..a.width() + a.height() + 2 {
+        let most = (a.width() + a.height() + 2) as u64;
+        for n in 0..most {
             if t0 >= t1 {
-                break;
+                return n;
             }
             let t = tx.min(ty).min(t1);
             let mid = 0.5 * (t0 + t);
@@ -165,6 +173,7 @@ impl Ink {
             }
             t0 = t;
         }
+        most
     }
 
     /// La cobertura que resulta en `part`, que tiene que estar dentro del área.

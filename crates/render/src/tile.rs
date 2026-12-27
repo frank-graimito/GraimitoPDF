@@ -321,7 +321,9 @@ impl Interp<'_> {
         if !style.dash.is_empty() || style.width <= 0.0 {
             return self.resolve(&t).map(|()| false);
         }
+        gr_raster::spent(); // lo de otros no es de esta
         let outline = Arc::new(gr_raster::stroke_outline(path, style, &gs.ctm, self.visible())?);
+        self.budget.work(gr_raster::spent())?;
         let alpha = gs.alpha_stroke;
         self.tile(&t, Figure { path: &outline, rule: FillRule::NonZero, ctm: Matrix::IDENTITY, alpha })
     }

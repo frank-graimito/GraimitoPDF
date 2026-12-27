@@ -8,7 +8,8 @@ use crate::{TOL, fill};
 use gr_base::{Coverage, Error, FillRule, IRect, Matrix, Path, Point, Result, Seg};
 use std::cell::Cell;
 use std::f64::consts::PI;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Cap {
@@ -49,11 +50,19 @@ impl Default for StrokeStyle {
 const FINE: f64 = 1.0 / 16.0;
 /// Con menos periodos que estos en un segmento se dibujan todos: así cuentan la fase y los extremos.
 const PERIODS: f64 = 32.0;
-/// Guiones que se dibujan como mucho por trazo y área; pasado de ahí, error. Cada uno ocupa unos 300 bytes entre contorno
-/// y aristas, y cada hilo puede tener los suyos.
-const DASHES: usize = 3 << 18;
-/// Trabajo ([`super::spent`]) de sacar cada operador del contorno de los guiones y de ordenar sus aristas, casi todas juntas.
-const DASH: u64 = 100;
+/// Operadores del contorno de los guiones de un trazo en un área, además de los que piden sus tramos; pasado de ahí, error. Con
+/// sus aristas, cada uno ocupa unos 60 bytes, y cada hilo puede tener los suyos. Un guion son cinco; con remate redondo, decenas.
+const DASHES: usize = 1 << 22;
+/// Tramos (sin guiones, también operadores) desde los que un trazo se hace solo, sin otros así a la vez, y los que puede
+/// tener. Los de una curva no se saben hasta que se parte.
+const ALONE: usize = 1 << 20;
+const MOST: usize = 1 << 25;
+/// Trabajo ([`super::spent`]) de sacar cada tramo del eje, de cada operador del contorno, y de ordenar las aristas de uno de los
+/// guiones, casi todas juntas. Lo que se hace solo cuesta por todos los hilos que esperan.
+const PIECE: u64 = 48;
+const EDGE: u64 = 12;
+const DASH: u64 = 40;
+const WAIT: u64 = 4;
 /// Puntos de arco que se generan como mucho por trazo; pasado de ahí, error.
 const ARCS: usize = 1 << 23;
 /// Pasos de una curva que se miran juntos cuando son muchos: casi todos los de una enorme caen lejos de lo que se ve.
@@ -66,8 +75,16 @@ const LEAST: f64 = 1e-3;
 /// Los guiones de periodo muy inferior al píxel se integran: la cobertura del trazo continuo por la parte pintada del
 /// periodo, remates incluidos. Lo decide cada segmento comparando su periodo en dispositivo con el píxel.
 pub fn stroke(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Result<Coverage> {
-    let o = outline(path, style, ctm, area, true)?;
-    super::fill::spend(DASH * o.solid.len() as u64);
+    let o = outline(path, style, ctm, area, Some(area.y0..area.y1), true)?;
+    let before = super::spent();
+    let c = cover(&o, area);
+    let wait = if o.turn.is_some() { WAIT } else { 1 };
+    super::fill::spend(before + wait * (DASH * o.solid.len() as u64 + super::spent()));
+    c
+}
+
+/// La cobertura de los guiones sueltos más la de los integrados.
+fn cover(o: &Outline, area: IRect) -> Result<Coverage> {
     if o.faint.is_empty() {
         return fill(&o.solid, FillRule::NonZero, area);
     }
@@ -82,7 +99,28 @@ pub fn stroke(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Re
 /// Contorno del trazo en espacio de dispositivo, para rellenar con la regla no nula. `area` solo sirve para no
 /// generar guiones que no se ven. Los guiones subpíxel salen uno a uno; si son demasiados, error.
 pub fn stroke_outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Result<Path> {
-    Ok(outline(path, style, ctm, area, false)?.solid)
+    Ok(outline(path, style, ctm, area, None, false)?.solid)
+}
+
+/// Turno de un contorno enorme: mientras no se suelte no se hace otro.
+pub type Turn = Option<MutexGuard<'static, ()>>;
+
+/// Espera ese turno.
+pub fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Como [`stroke_outline`], sin los subtrazados que no llegan a `rows` ni los lados que caen encima o debajo: rellenado dentro
+/// de esas filas sale lo mismo.
+pub fn stroke_rows(
+    path: &Path,
+    style: &StrokeStyle,
+    ctm: &Matrix,
+    area: IRect,
+    rows: Range<i32>,
+) -> Result<(Path, Turn)> {
+    outline(path, style, ctm, area, Some(rows), false).map(|o| (o.solid, o.turn))
 }
 
 /// Bytes de más que puede ocupar el contorno con una pluma de más de 64 píxeles de radio: cada curva, y cada unión o
@@ -102,7 +140,7 @@ pub fn wide_outline(path: &Path, style: &StrokeStyle, ctm: &Matrix) -> u64 {
 /// de los tramos cuyos guiones se integran y la parte pintada de su periodo. La cobertura de `stroke` es la primera
 /// más la segunda por ese factor.
 pub fn stroke_parts(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Result<(Path, Path, f64)> {
-    let o = outline(path, style, ctm, area, true)?;
+    let o = outline(path, style, ctm, area, None, true)?;
     Ok((o.solid, o.faint, o.alpha))
 }
 
@@ -191,16 +229,48 @@ struct Piece {
     len: f64,
     /// Continúa una curva: con el anterior no hay unión que dibujar, solo el giro de la pluma.
     smooth: bool,
+    /// Vale por una zona lejana de una curva con guiones, y `len` es lo que mide de verdad, en unidades de guion.
+    zone: bool,
+}
+
+impl Piece {
+    /// Lo que mide en unidades de guion.
+    fn measure(&self, metric: &Matrix) -> f64 {
+        let t = metric.apply_vec(sub(self.b, self.a));
+        if self.zone { self.len } else { t.x.hypot(t.y) }
+    }
 }
 
 struct Outline {
     solid: Path,
     faint: Path,
     alpha: f64,
+    turn: Turn,
 }
 
-fn outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect, fine: bool) -> Result<Outline> {
-    let mut o = Outline { solid: Path::new(), faint: Path::new(), alpha: 0.0 };
+impl Outline {
+    /// Con `n` tramos y operadores, ¿sigue cabiendo? Desde [`ALONE`] espera su turno.
+    fn room(&mut self, n: usize) -> Result<()> {
+        if n > MOST {
+            return Err(Error::Limit("tamaño del trazo"));
+        }
+        if n > ALONE && self.turn.is_none() {
+            self.turn = Some(alone());
+        }
+        Ok(())
+    }
+}
+
+/// `rows`, si está, son las únicas filas que importan: un subtrazado continuo que no llega a ellas se deja en un punto.
+fn outline(
+    path: &Path,
+    style: &StrokeStyle,
+    ctm: &Matrix,
+    area: IRect,
+    rows: Option<Range<i32>>,
+    fine: bool,
+) -> Result<Outline> {
+    let mut o = Outline { solid: Path::new(), faint: Path::new(), alpha: 0.0, turn: None };
     if !style.width.is_finite() || ![ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f].iter().all(|v| v.is_finite()) {
         return Err(Error::Syntax("trazo no finito"));
     }
@@ -255,42 +325,85 @@ fn outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect, fine: bo
             false
         });
 
-    // ponytail: el subpath entero en memoria (80 bytes por lado); si estorba, dibujar sobre la marcha los continuos.
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut run = Run::new(nib);
-    let mut dashes = 0;
-    let mut finish = |pieces: &mut Vec<Piece>, at: Option<Point>, drawn: bool, closed: bool, o: &mut Outline| {
-        if let (Some(at), true) = (at, drawn) {
-            match &dash {
-                Some(d) if !integrate => d.apply(pieces, at, closed, &mut run, area, fine, o, &mut dashes)?,
-                _ => {
-                    if pieces.is_empty() && style.cap == Cap::Round {
-                        run.dot(at, None, &mut o.solid);
-                    }
-                    for p in pieces.iter() {
-                        run.push(p, &mut o.solid);
-                    }
-                    run.end(closed, style.cap, &mut o.solid);
+    // Por subtrazado, si se queda lejos de `rows`. Con guiones, los de lejos ya no se sacan.
+    let mut lost = Vec::new();
+    if let (Some(rows), None) = (&rows, &dash) {
+        let reach = hw * big * if style.join == Join::Miter { style.miter.max(4.0) } else { 4.0 };
+        let mut b = gr_base::Rect::EMPTY;
+        let mut end = |b: &mut gr_base::Rect| {
+            lost.push(b.y1 + reach <= rows.start as f64 || b.y0 - reach >= rows.end as f64);
+            *b = gr_base::Rect::EMPTY;
+        };
+        for s in path.segs() {
+            match s {
+                Seg::Move(p) | Seg::Line(p) if !finite(p) => {}
+                Seg::Move(p) => {
+                    end(&mut b);
+                    b.add(pen.apply(p));
                 }
+                Seg::Line(p) => b.add(pen.apply(p)),
+                Seg::Curve(p, q, r) => [p, q, r].iter().for_each(|&p| b.add(pen.apply(p))),
+                Seg::Close => {}
             }
         }
-        pieces.clear();
-        Ok::<(), Error>(())
+        end(&mut b);
+    }
+    let mut lost = lost.into_iter();
+    let mut skip = lost.next().unwrap_or(false);
+
+    // Con guiones, los del subtrazado entero, porque la fase va por longitud. Sin ellos, los de un operador.
+    let dashed = dash.is_some() && !integrate;
+    let mut pieces: Vec<Piece> = Vec::new();
+    // Tramos que se han sacado, se guarden o no.
+    let mut made = 0;
+    let mut run = Run::new(nib);
+    // Lo sacado hasta ahora: sin guiones se dibuja ya; con ellos espera al final del subtrazado.
+    let flow = |pieces: &mut Vec<Piece>, run: &mut Run, o: &mut Outline| {
+        if !dashed {
+            pieces.drain(..).for_each(|p| run.push(&p, &mut o.solid));
+        }
+        run.trim(&rows, false);
+        // Un tramo guardado ocupa lo que cuatro operadores.
+        o.room((4 * pieces.len()).max(run.right.len() + run.left.len() + o.solid.len()))
     };
+    let finish =
+        |pieces: &mut Vec<Piece>, run: &mut Run, at: Option<Point>, drawn: bool, closed: bool, o: &mut Outline| {
+            flow(pieces, run, o)?;
+            run.trim(&rows, true);
+            if let (Some(at), true) = (at, drawn) {
+                match &dash {
+                    Some(d) if dashed => d.apply(pieces, at, closed, run, area, &rows, fine, o)?,
+                    _ => {
+                        if run.first.is_none() && style.cap == Cap::Round {
+                            run.dot(at, None, &mut o.solid);
+                        }
+                        run.end(closed, style.cap, &mut o.solid);
+                    }
+                }
+            }
+            pieces.clear();
+            Ok::<(), Error>(())
+        };
     let grow = |pieces: &mut Vec<Piece>, n: usize| pieces.try_reserve(n).map_err(|_| Error::Limit("memoria del trazo"));
     let (mut start, mut cur, mut drawn) = (None, Point::default(), false);
     for s in path.segs() {
         let (from, to) = match s {
             Seg::Move(p) | Seg::Line(p) | Seg::Curve(_, _, p) if !finite(p) => continue,
             Seg::Move(p) => {
-                finish(&mut pieces, start, drawn, false, &mut o)?;
+                finish(&mut pieces, &mut run, start, drawn, false, &mut o)?;
                 (start, cur, drawn) = (Some(p), p, false);
+                skip = lost.next().unwrap_or(false);
+                if skip {
+                    o.solid.move_to(pen.apply(p));
+                }
                 continue;
             }
+            _ if skip => continue,
             Seg::Close => {
                 let Some(p) = start else { continue };
+                made += 1;
                 pieces.extend(straight(cur, p));
-                finish(&mut pieces, start, true, true, &mut o)?;
+                finish(&mut pieces, &mut run, start, true, true, &mut o)?;
                 (cur, drawn) = (p, false);
                 continue;
             }
@@ -320,10 +433,10 @@ fn outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect, fine: bo
                     n = n.min(if out { 32.0 } else { 16384.0 });
                     // Con más radio la pluma ya gira al mínimo (`turn`): partir más la curva no afina nada.
                     let hw = hw.min(8.0 * tol / (LEAST * LEAST));
-                    // La fase de los guiones sale de la longitud: con ellos, todos los pasos.
-                    let skip = |c: &[Point; 4]| dash.is_none() && away(c);
                     let tol = if out { f64::INFINITY } else { tol };
-                    curve(&c, n as u32, tol, hw, skip, &mut pieces).map_err(|_| Error::Limit("memoria del trazo"))?;
+                    // La fase de los guiones sale de la longitud: con ellos se dan todos los pasos.
+                    let metric = dash.as_ref().filter(|_| dashed).map(|d| &d.metric);
+                    curve(&c, n as u32, tol, hw, away, metric, &mut pieces, &mut made)?;
                 } else {
                     pieces.extend(straight(from, to));
                 }
@@ -333,9 +446,13 @@ fn outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect, fine: bo
                 pieces.extend(straight(from, to));
             }
         }
+        made += 1;
+        flow(&mut pieces, &mut run, &mut o)?;
         (cur, drawn) = (to, true);
     }
-    finish(&mut pieces, start, drawn, false, &mut o)?;
+    finish(&mut pieces, &mut run, start, drawn, false, &mut o)?;
+    let spent = PIECE * made as u64 + EDGE * (o.solid.len() + o.faint.len()) as u64;
+    super::fill::spend(if o.turn.is_some() { WAIT * spent } else { spent });
     if run.arcs.get() > ARCS {
         return Err(Error::Limit("arcos del trazo"));
     }
@@ -351,7 +468,7 @@ fn outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect, fine: bo
 fn straight(a: Point, b: Point) -> Option<Piece> {
     let d = sub(b, a);
     let t = unit(d)?;
-    Some(Piece { a, b, ta: t, tb: t, len: d.x.hypot(d.y), smooth: false })
+    Some(Piece { a, b, ta: t, tb: t, len: d.x.hypot(d.y), smooth: false, zone: false })
 }
 
 fn tangent(c: &[Point; 4], t: f64) -> Option<Point> {
@@ -383,15 +500,19 @@ fn section(c: &[Point; 4], t0: f64, t1: f64) -> [Point; 4] {
 }
 
 /// Curva en tramos que guardan la tangente de sus extremos. Cada uno se parte hasta que también los bordes del trazo, a
-/// `hw` del eje, quedan dentro de la tolerancia. Si son muchos, las zonas que `skip` da por lejanas van en uno solo.
+/// `hw` del eje, quedan dentro de la tolerancia. Si son muchos, las zonas que `skip` da por lejanas van en uno solo; con
+/// `metric` (la de los guiones), midiendo lo que mide la zona. `made` cuenta los tramos sacados.
+#[allow(clippy::too_many_arguments)]
 fn curve(
     c: &[Point; 4],
     n: u32,
     tol: f64,
     hw: f64,
     skip: impl Fn(&[Point; 4]) -> bool,
+    metric: Option<&Matrix>,
     out: &mut Vec<Piece>,
-) -> std::result::Result<(), std::collections::TryReserveError> {
+    made: &mut usize,
+) -> Result<()> {
     fn part(c: &[Point; 4], (t0, a, ta): End, (t1, b, tb): End, k: (f64, f64), more: u32, out: &mut Vec<Piece>) {
         let d = sub(b, a);
         let Some(dir) = unit(d) else { return };
@@ -406,7 +527,7 @@ fn curve(
         let ok = dot(ta1, dir).min(dot(tb1, dir)).min(dot(ta1, tb1)) > 0.5;
         // Un giro tan brusco es una cúspide: tramo recto, y la pluma gira en los extremos.
         let (ta, tb) = if ok { (ta1, tb1) } else { (dir, dir) };
-        out.push(Piece { a, b, ta, tb, len, smooth: true });
+        out.push(Piece { a, b, ta, tb, len, smooth: true, zone: false });
     }
     type End = (f64, Point, Option<Point>);
     let first = out.len();
@@ -418,18 +539,31 @@ fn curve(
     let (mut a, mut i) = (at(0), 0);
     while i < n {
         let end = (i + ZONE).min(n);
-        if n > 16 * ZONE && skip(&section(c, a.0, end as f64 / n as f64)) {
-            let b = at(end);
-            part(c, a, b, (f64::INFINITY, hw), 0, out);
-            (a, i) = (b, end);
-            continue;
+        let (from, whole) = (out.len(), (a, at(end)));
+        let far = n > 16 * ZONE && skip(&section(c, a.0, end as f64 / n as f64));
+        if far && metric.is_none() {
+            (a, i) = (whole.1, end);
         }
-        out.try_reserve((end - i) as usize)?;
+        out.try_reserve((end - i) as usize).map_err(|_| Error::Limit("memoria del trazo"))?;
         while i < end {
             i += 1;
             let b = at(i);
             part(c, a, b, (tol, hw), more, out);
             a = b;
+        }
+        // Con guiones, además, se miden.
+        *made += (1 + out.len() - from) * if metric.is_some() { 2 } else { 1 };
+        if far {
+            let last = out.len();
+            part(c, whole.0, whole.1, (f64::INFINITY, hw), 0, out);
+            if let (Some(m), Some(p)) = (metric, out.get(last)) {
+                let p = Piece { len: out[from..last].iter().map(|p| p.measure(m)).sum(), zone: true, ..*p };
+                out.truncate(from);
+                out.push(p);
+            }
+        }
+        if *made > MOST {
+            return Err(Error::Limit("tamaño del trazo"));
         }
     }
     if let Some(p) = out.get_mut(first) {
@@ -456,6 +590,8 @@ struct Run {
     /// Los dos bordes del contorno abierto; el izquierdo se recorre de vuelta.
     right: Vec<Point>,
     left: Vec<Point>,
+    /// Los puntos que dejó en ellos el último [`Run::trim`].
+    kept: usize,
     whole: bool,
     /// Racha de tramos en que la pluma retrocede por el lado `back`: su borde interior y los centros de giro.
     fan: Vec<Point>,
@@ -473,6 +609,7 @@ impl Run {
             prev: None,
             right: Vec::new(),
             left: Vec::new(),
+            kept: 0,
             whole: true,
             fan: Vec::new(),
             hubs: Vec::new(),
@@ -505,8 +642,42 @@ impl Run {
     }
 
     fn shut(&mut self, out: &mut Path) {
-        self.right.extend(self.left.drain(..).rev());
-        self.polygon(&self.right, out);
+        let mut all = self.right.drain(..).chain(self.left.drain(..).rev()).map(|p| self.nib.pen.apply(p));
+        if let Some(p) = all.next() {
+            out.move_to(p);
+            all.for_each(|p| out.line_to(p));
+            out.close();
+        }
+    }
+
+    /// De cada racha de puntos encima de `rows`, o debajo, deja los extremos: ningún lado de los que quita llega a esas filas.
+    /// Los primeros y los últimos no se tocan: con ellos se cierran las uniones, y así tampoco queda un rectángulo suelto. Si no
+    /// ha acabado (`done`), solo cuando se han juntado muchos.
+    fn trim(&mut self, rows: &Option<Range<i32>>, done: bool) {
+        let Some(rows) = rows else { return };
+        if !done && self.right.len() + self.left.len() <= 2 * self.kept + (1 << 16) {
+            return;
+        }
+        let (top, bottom) = (rows.start as f64 - 1.0, rows.end as f64 + 1.0);
+        for v in [&mut self.right, &mut self.left] {
+            let side = |p: Point| {
+                let y = self.nib.pen.apply(p).y;
+                (y > bottom) as i8 - (y < top) as i8
+            };
+            let mut n = 8;
+            let mut last = (0, 0);
+            for i in 8..v.len() {
+                let now = if i + 8 < v.len() { side(v[i]) } else { 0 };
+                if now != 0 && last == (now, now) {
+                    n -= 1;
+                }
+                last = (last.1, now);
+                v[n] = v[i];
+                n += 1;
+            }
+            v.truncate(n);
+        }
+        self.kept = self.right.len() + self.left.len();
     }
 
     /// Borde de `p` en el lado `side`, si la pluma no retrocede al recorrerlo.
@@ -853,9 +1024,9 @@ impl Dash {
         closed: bool,
         run: &mut Run,
         area: IRect,
+        rows: &Option<Range<i32>>,
         fine: bool,
         o: &mut Outline,
-        count: &mut usize,
     ) -> Result<()> {
         if self.on.is_empty() {
             return Ok(());
@@ -889,8 +1060,7 @@ impl Dash {
         ends.try_reserve(pieces.len()).map_err(|_| Error::Limit("memoria del trazo"))?;
         let mut total = 0.0;
         for p in pieces {
-            let t = self.metric.apply_vec(sub(p.b, p.a));
-            total += t.x.hypot(t.y);
+            total += p.measure(&self.metric);
             ends.push(total);
         }
         if !f64::is_finite(total) {
@@ -898,9 +1068,8 @@ impl Dash {
         }
         let last = upto(self.phase + total) - self.phase;
         let start = |i: usize| if i == 0 { 0.0 } else { ends[i - 1] };
-        let mut emit = |a: f64, b: f64, run: &mut Run, o: &mut Outline| {
-            *count += 1;
-            if *count > DASHES || run.arcs.get() > ARCS {
+        let emit = |a: f64, b: f64, run: &mut Run, o: &mut Outline| {
+            if o.solid.len() > DASHES + 4 * pieces.len() || run.arcs.get() > ARCS {
                 return Err(Error::Limit("guiones"));
             }
             let mut i = ends.partition_point(|&e| e <= a).min(pieces.len() - 1);
@@ -919,8 +1088,10 @@ impl Dash {
                 if l > 0.0 {
                     run.push(&part(&pieces[i], (a - start(i)) / l, (b - start(i)) / l), &mut o.solid);
                 }
+                run.trim(rows, false);
                 i += 1;
             }
+            run.trim(rows, true);
             run.end(closed && a <= 0.0 && b >= total, self.cap, &mut o.solid);
             Ok(())
         };
@@ -931,7 +1102,7 @@ impl Dash {
         let is_faint = |i: usize| {
             let (p, l) = (&pieces[i], ends[i] - start(i));
             let v = run.nib.pen.apply_vec(sub(p.b, p.a));
-            fine && l >= PERIODS * self.period && self.period * v.x.hypot(v.y) < FINE * l
+            fine && !p.zone && l >= PERIODS * self.period && self.period * v.x.hypot(v.y) < FINE * l
         };
         let faint: Vec<bool> = (0..pieces.len()).map(is_faint).collect();
         for i in 0..pieces.len() {
@@ -1030,5 +1201,6 @@ fn part(p: &Piece, f0: f64, f1: f64) -> Piece {
         tb: dir(f1),
         len: p.len * (f1 - f0),
         smooth: p.smooth,
+        zone: p.zone,
     }
 }

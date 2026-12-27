@@ -15,8 +15,8 @@
 //! de lo que pueden desviarse dos bordes rectos en esta rejilla (1/16 cada uno), la figura tiene ahí detalle más
 //! fino que las muestras (una línea fina, un ovillo de aristas) y en ese píxel se reparte uniforme, como a escala 1.
 //! Lo mismo si aplanarla otra vez cuesta mucho más que lo que se va a componer con ella.
-use super::{Blend, CMYK, Group, How, MAX_CLIPS_CACHED, Mark, Prepared, Tape};
-use gr_base::{Coverage, Error, FULL, FillRule, IRect, Paint, Result, Rgba, Span, try_vec};
+use super::{Blend, CMYK, EDGE, Group, How, MAX_CLIPS_CACHED, Mark, Prepared, Tape};
+use gr_base::{Budget, Coverage, Error, FULL, FillRule, IRect, Paint, Result, Rgba, Span, try_vec};
 use gr_comp::{Conflicts, Layer, Mask};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -60,6 +60,7 @@ struct Pass<'a> {
     tape: &'a Tape,
     pre: &'a Prepared,
     masks: &'a HashMap<usize, Mask>,
+    budget: &'a Budget,
     work: u64,
     cap: u64,
     /// Capas de muestras: la de la banda y una por grupo abierto.
@@ -80,7 +81,13 @@ struct Pass<'a> {
 /// Sustituye en `layers[0]`, recién dibujada por `Tape::draw` con `Layer::track`, los píxeles en conflicto: lo
 /// que la cinta ha pintado en ellos se vuelve a componer, por muestras, sobre lo que había antes.
 /// Si son tantos que el repaso no cabe en su tope de trabajo contado, la banda se queda como está.
-pub(super) fn refine(tape: &Tape, pre: &Prepared, layers: &mut [Layer], masks: &HashMap<usize, Mask>) -> Result<()> {
+pub(super) fn refine(
+    tape: &Tape,
+    pre: &Prepared,
+    layers: &mut [Layer],
+    masks: &HashMap<usize, Mask>,
+    budget: &Budget,
+) -> Result<()> {
     let area = layers[0].area();
     let Some(found) = layers[0].conflicts() else { return Ok(()) };
     let Conflicts { marks, under, events, .. } = &found;
@@ -93,6 +100,7 @@ pub(super) fn refine(tape: &Tape, pre: &Prepared, layers: &mut [Layer], masks: &
         tape,
         pre,
         masks,
+        budget,
         work: 0,
         cap,
         layers: Vec::new(),
@@ -281,33 +289,30 @@ impl Pass<'_> {
             // con la parte pintada de su periodo.
             let (path, rule, _, how) = pre.shapes[i].as_ref().map_err(Clone::clone)?;
             // De una figura aplanada no se guardó el contorno colocado, ni de las que no cupieron.
-            let (placed, made);
-            let (path, how) = match how {
+            let placed;
+            let (path, n) = match how {
                 How::Flat(..) => {
                     placed = order.placed(&pre.m, edges)?;
-                    (&placed, how)
+                    (&placed, placed.len())
                 }
-                How::Later(_) => {
-                    made = tape.ready(&order.path, &order.shape, &order.ctm, &pre.m, pre.page)?;
-                    (&made.0, &made.3)
-                }
-                _ => (path, how),
+                How::Dashed(d) => (path, d.2),
+                How::Later(n) => (path, *n),
+                _ => (path, path.len()),
             };
-            self.work += pre.again(path.len());
             self.want.clear();
             self.want.extend(self.hits.iter().filter(|h| h.1 < 1.0).map(|h| at[h.0]));
             let partial = self.want.len() as u64;
-            let cost = 8 * (path.len() * gr_raster::groups(&self.want).count()) as u64;
+            let cost = 8 * (n * gr_raster::groups(&self.want).count()) as u64;
             // La tinta de un trazo finísimo no es un área: no tiene contorno que muestrear.
-            let sampled = partial > 0
-                && cost <= WORTH * partial
-                && matches!(how, How::Fill | How::Filled(_) | How::Split(_) | How::Dashed(_) | How::Flat(..));
+            let sampled =
+                partial > 0 && cost <= WORTH * partial && !matches!(how, How::Ink(_) | How::Cover(_) | How::Dabs(_));
             let mut tint = 0.0;
             self.faint.clear();
             if sampled {
                 self.work += cost + 8 * partial;
                 if let How::Dashed(d) = how {
                     let (solid, faint, alpha) = gr_raster::stroke_parts(&order.path, &d.0, &d.1, edges)?;
+                    self.budget.work(gr_raster::spent())?;
                     self.work += 8 * ((solid.len() + faint.len()) * gr_raster::groups(&self.want).count()) as u64;
                     if self.work > self.cap {
                         return Ok(false);
@@ -315,10 +320,15 @@ impl Pass<'_> {
                     self.raster.set(&solid, FillRule::NonZero, &self.want, &mut self.solid)?;
                     self.raster.set(&faint, FillRule::NonZero, &self.want, &mut self.faint)?;
                     tint = alpha as f32;
+                } else if let How::Later(n) = how {
+                    let made = tape.redo(pre, order, *n, edges)?;
+                    self.budget.work(gr_raster::spent() + EDGE * made.0.len() as u64)?;
+                    self.raster.set(&made.0, *rule, &self.want, &mut self.solid)?;
                 } else {
                     self.raster.set(path, *rule, &self.want, &mut self.solid)?;
                 }
             }
+            self.budget.work(gr_raster::spent())?;
             self.work += (N * self.hits.len()) as u64;
             if self.work > self.cap {
                 return Ok(false);

@@ -24,7 +24,9 @@ pub use flat::{Flat, Step};
 pub use hair::Ink;
 pub use masks::{Masks, groups, masks};
 pub use samples::{GRID, Samples};
-pub use stroke::{Cap, Join, StrokeStyle, stroke, stroke_outline, stroke_parts, wide_outline};
+pub use stroke::{
+    Cap, Join, StrokeStyle, Turn, alone, stroke, stroke_outline, stroke_parts, stroke_rows, wide_outline,
+};
 pub use tiny::{Cell, Dab, Stamp, line_outline};
 
 /// Error máximo del aplanado, en píxeles de dispositivo.

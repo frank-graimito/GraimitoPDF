@@ -677,7 +677,15 @@ fn broken_streams_are_paid_for() {
     let text = FontSpec { to_unicode: cmap(&b"a b ".repeat(n / 4)), ..FontSpec::default() };
     assert!(paid(text) >= 5 * n as u64);
     let codes = b"begincidchar".iter().copied().chain(b"<01>1 ".repeat(n)).collect::<Vec<_>>();
-    assert!(paid(FontSpec { subtype: "Type0".into(), cmap: cmap(&codes), ..FontSpec::default() }) >= 130 * n as u64);
+    let codes = paid(FontSpec { subtype: "Type0".into(), cmap: cmap(&codes), ..FontSpec::default() });
+    assert!(codes >= 130 * n as u64);
+    // Un código que parte en dos el rango en el que cae cambia cuatro veces la tabla.
+    let split = |top: &str| {
+        let list = (1..2000).map(|c| format!("<{:04x}>0 ", c * 21 % 65536)).collect::<String>();
+        let body = format!("begincidrange {top} endcidrange begincidchar {list}");
+        paid(FontSpec { subtype: "Type0".into(), cmap: cmap(body.as_bytes()), ..FontSpec::default() })
+    };
+    assert!(split("<0000><ffff>0") >= split("") + 2000 * 250);
 }
 
 /// Una línea de /Subrs y los nombres de un Type 3 ocupan un mega por fuente, y no salen en el tamaño de sus flujos.

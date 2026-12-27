@@ -3,8 +3,8 @@ use crate::sfnt::{long, word};
 use gr_base::{Error, Result};
 use std::collections::BTreeMap;
 
-/// Unidades de `Budget` por byte de un CMap, además de la que ya se cobra por su tamaño, y por rango que apunta: nueve
-/// nanosegundos el byte si es todo delimitadores, y unos doscientos el rango si van desordenados.
+/// Unidades de `Budget` por byte de un CMap, además de la que ya se cobra por su tamaño, y por cambio en la tabla de rangos:
+/// nueve nanosegundos el byte si es todo delimitadores, y unos doscientos el rango si van desordenados.
 const BYTE: u64 = 5;
 const RANGE: u64 = 100;
 /// Por `usecmap`: buscar un CMap predefinido son 11 µs, esté o no.
@@ -13,15 +13,18 @@ const NAMED: u64 = 7500;
 #[derive(Default)]
 pub(crate) struct Ranges(BTreeMap<u32, (u32, u32)>);
 impl Ranges {
-    fn insert(&mut self, lo: u32, hi: u32, value: u32) {
+    /// Devuelve cuántos rangos ha puesto y quitado: uno que cae dentro de otro lo parte en tres.
+    fn insert(&mut self, lo: u32, hi: u32, value: u32) -> u64 {
         if hi < lo || value.checked_add(hi - lo).is_none() {
-            return;
+            return 1;
         }
+        let mut changes = 1;
         while let Some((&a, &(b, v))) = self.0.range(..=hi).next_back() {
             if b < lo {
                 break;
             }
             self.0.remove(&a);
+            changes += 1 + u64::from(b > hi) + u64::from(a < lo);
             if b > hi {
                 self.0.insert(hi + 1, (b, v + (hi + 1 - a)));
             }
@@ -31,6 +34,7 @@ impl Ranges {
             }
         }
         self.0.insert(lo, (hi, value));
+        changes
     }
     fn get(&self, code: u32) -> Option<u32> {
         let (&start, &(end, base)) = self.0.range(..=code).next_back()?;
@@ -221,9 +225,8 @@ impl CMap {
                     if count > 262144 {
                         return Err(Error::Limit("rangos CMap"));
                     }
-                    *work += RANGE;
                     if mode == b"begincodespacerange" {
-                        self.spaces[n - 1].insert(lo, hi, 0);
+                        *work += RANGE * self.spaces[n - 1].insert(lo, hi, 0);
                         continue;
                     }
                     let Some(dst) = tokens.next() else { break };
@@ -236,13 +239,12 @@ impl CMap {
                             if count > 262144 {
                                 return Err(Error::Limit("entradas CMap"));
                             }
-                            *work += RANGE;
                             if let Some(v) = destination(value) {
-                                self.maps[n - 1].insert(code, code, v);
+                                *work += RANGE * self.maps[n - 1].insert(code, code, v);
                             }
                         }
                     } else if let Some(v) = destination(dst) {
-                        self.maps[n - 1].insert(lo, hi, v);
+                        *work += RANGE * self.maps[n - 1].insert(lo, hi, v);
                     }
                 }
                 _ => {}

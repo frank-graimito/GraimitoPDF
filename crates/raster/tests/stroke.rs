@@ -613,3 +613,15 @@ fn integrated_three_directions() {
     p.append(&line(pt(4., 4.), pt(28., 28.)));
     assert_eq!(integrated(&p, 1e-6)[15 * 32 + 15], 1. - 0.75_f32.powi(3));
 }
+
+/// Los tramos de una curva a guiones se cuentan enteros, vea lo que vea el área.
+#[test]
+fn pieces_count_what_dashes_repeat() {
+    let mut path = Path::new();
+    path.move_to(Point { x: 0.0, y: 0.0 });
+    path.line_to(Point { x: 1e9, y: 0.0 });
+    assert_eq!(gr_raster::pieces(&path, &Matrix::IDENTITY), 2);
+    let far = |x, y| Point { x, y };
+    path.curve_to(far(1e9, 1e9), far(-1e9, 1e9), far(5.0, 5.0));
+    assert_eq!(gr_raster::pieces(&path, &Matrix::IDENTITY), 2 + 16384);
+}

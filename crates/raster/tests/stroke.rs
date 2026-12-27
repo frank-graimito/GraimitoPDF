@@ -569,3 +569,15 @@ fn tangles_give_up_in_time() {
     let paid = spent();
     assert!(paid < 200_000_000, "{paid}");
 }
+
+/// Los tramos de una curva a guiones se cuentan enteros, vea lo que vea el área.
+#[test]
+fn pieces_count_what_dashes_repeat() {
+    let mut path = Path::new();
+    path.move_to(Point { x: 0.0, y: 0.0 });
+    path.line_to(Point { x: 1e9, y: 0.0 });
+    assert_eq!(gr_raster::pieces(&path, &Matrix::IDENTITY), 2);
+    let far = |x, y| Point { x, y };
+    path.curve_to(far(1e9, 1e9), far(-1e9, 1e9), far(5.0, 5.0));
+    assert_eq!(gr_raster::pieces(&path, &Matrix::IDENTITY), 2 + 16384);
+}

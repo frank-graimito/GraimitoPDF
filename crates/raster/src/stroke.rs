@@ -110,6 +110,23 @@ pub fn stroke_outline(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRec
     Ok(outline(path, style, ctm, area, None, false)?.solid)
 }
 
+/// Tramos en los que se parte el eje de `path`, más o menos. Con guiones se dan todos en cada área que se pida, aunque caigan
+/// lejos: la fase sale de la longitud.
+pub fn pieces(path: &Path, ctm: &Matrix) -> usize {
+    let mut cur = Point::default();
+    path.segs().fold(0, |n, s| match s {
+        Seg::Move(p) | Seg::Line(p) => {
+            cur = p;
+            n + 1
+        }
+        Seg::Curve(a, b, p) => {
+            let c = [std::mem::replace(&mut cur, p), a, b, p].map(|p| ctm.apply(p));
+            n + steps(&c, TOL).clamp(1.0, 16384.0) as usize
+        }
+        Seg::Close => n + 1,
+    })
+}
+
 /// Turno de un contorno enorme: mientras no se suelte no se hace otro.
 pub type Turn = Option<MutexGuard<'static, ()>>;
 

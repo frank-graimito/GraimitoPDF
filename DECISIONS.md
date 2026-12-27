@@ -462,6 +462,13 @@ Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
 - **Un JPX de muchas teselas también se reparte si va adelantado**: 1811795·14, 25,0 → 16,7; 1922368·87, 11,4 → 8,1.
 - **Un contorno pequeño que se cruza se parte antes de rellenarlo** (`cover`, hasta 128 aristas): el de un trazo se corta en cada esquina, y por eso
   acababa fila a fila en `Exact::strip`. 1359631·15 (3.300 triángulos rellenos y perfilados), 19,5 → 16,4; la 14, 10,7 → 9,9.
+- **Las figuras por adelantar se juntan hasta 1.024 operadores antes de mandarlas**: en encargos de unas pocas letras costaba más el reparto que
+  el trabajo. 6347492·3 a 4000 px, 9,2 → 8,5; en 284 medidas de los documentos lentos, ninguna peor.
+- **Con una banda perdida, las que siguen no se dibujan**: la página ya no sale. Un trazo a guiones que no cabe se descubría en cada banda, y con
+  bandas de 16 filas son cuatro veces más.
+- **Bandas de hasta 64 filas si hay trazos enormes que cada banda rehace** (a guiones, o contornos que no cupieron; desde 65.536 tramos en toda la
+  página): una curva a guiones de 60 tramos lejanísimos pasó de 1,4 a 5,1 s con las de 16.
+- **No gana**: bandas de 16 a 32 filas según el ancho de la página: a 4000 px sale igual.
 - **No gana**: aplanar por adelantado también los trazos de 3 a 5 operadores y los triángulos: quita 16 ms de procesador al relleno, pero el repaso
   vuelve a sacar sus contornos (11 ms más) y con lo anterior sale peor (1359631·15, 18,0; la 14, 10,9).
 - **No gana, y no está**: adelantar también las figuras altas que se repiten (0760413·23 a 4000 px, dentro del ruido) y aplanar los trazos desde tres

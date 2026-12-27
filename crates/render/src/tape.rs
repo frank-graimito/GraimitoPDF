@@ -14,7 +14,7 @@ use gr_comp::{Layer, Mode};
 use gr_raster::{Step, StrokeStyle};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 #[path = "samples.rs"]
@@ -395,7 +395,11 @@ fn shrink(k: usize) -> Matrix {
 /// Filas de salida por banda: hasta 2 MB de lienzo, que caben en la caché, y pocas, porque la página espera a la más
 /// cargada.
 pub(crate) fn band_rows(w: usize, k: usize) -> usize {
-    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 16)
+    tall_rows(w, k).min(16)
+}
+
+fn tall_rows(w: usize, k: usize) -> usize {
+    ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 64)
 }
 
 impl Prepared {
@@ -684,7 +688,15 @@ impl Tape {
         let page = IRect::new(0, 0, (w * k) as i32, (h * k) as i32);
         let mut pre = self.prepare(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0), page, budget)?;
         let back = shrink(k);
-        let rows = band_rows(w, k);
+        // Lo que cada banda que lo toca hace entero otra vez: si es mucho, pocas bandas.
+        let again: usize = (self.orders.iter().zip(&pre.shapes))
+            .map(|(o, r)| match r {
+                Ok((.., How::Dashed(d))) => gr_raster::pieces(&o.path, &d.1),
+                Ok((.., How::Later(n))) => *n,
+                _ => 0,
+            })
+            .sum();
+        let rows = if again > 1 << 16 { tall_rows(w, k) } else { band_rows(w, k) };
         pre.distribute((rows * k) as i32, page.y1);
         pre.index((rows * k) as i32, page.y1);
         // Cada banda es dueña de sus filas RGB. El cierre compartido del pool
@@ -692,7 +704,7 @@ impl Tape {
         let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or(Error::Limit("tamaño de salida"))?;
         out.try_reserve_exact(len).map_err(|_| Error::Limit("memoria"))?;
         let parts: Vec<_> = out.spare_capacity_mut()[..len].chunks_mut((rows * w * 3).max(1)).map(Mutex::new).collect();
-        budget.spread(parts.len(), |b, budget| {
+        let draw = |b: usize, budget: &Budget| {
             let (y0, y1) = (b * rows, ((b + 1) * rows).min(h));
             let area = IRect::new(0, (y0 * k) as i32, (w * k) as i32, (y1 * k) as i32);
             let mut layers = LAYERS.take();
@@ -720,6 +732,14 @@ impl Tape {
             layers.truncate(2);
             LAYERS.set(layers);
             Ok(())
+        };
+        // Con una banda perdida no hay página: las de después no se dibujan.
+        let lost = AtomicUsize::new(usize::MAX);
+        budget.spread(parts.len(), |b, budget| {
+            if lost.load(Relaxed) < b {
+                return Ok(());
+            }
+            draw(b, budget).inspect_err(|_| _ = lost.fetch_min(b, Relaxed))
         })?;
         // SAFETY: el pool terminó sin errores y cada banda inicializó con
         // fill su trozo disjunto. Entre todas cubren 0..len.

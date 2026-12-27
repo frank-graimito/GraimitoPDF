@@ -2,7 +2,7 @@
 use crate::dense::Dense;
 use crate::edges::{Edge, Edges, Ends};
 use crate::exact::{Exact, PAIRS, Rows, settle, untangle};
-use gr_base::{Coverage, Error, FillRule, IRect, Path, Point, Result, Seg, pool};
+use gr_base::{Coverage, Error, FillRule, IRect, Matrix, Path, Point, Result, Seg, pool};
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
@@ -22,11 +22,11 @@ const CROWD: f64 = 12.0;
 /// Recorrido de las aristas (filas más columnas) que hace grande a una banda.
 const HUGE: f64 = 4e6;
 /// Si además se concentran muchos cruces por píxel, la tinta puede quedar entre sublíneas
-/// en ambos ejes. Afinar solo ahí, sin aumentar la rejilla del compositor.
+/// en ambos ejes. Afinar solo ahí, sin aumentar la rejilla del compositor, y solo con [`fill_fine`]: cuesta ocho veces más.
 const CROSSES: f64 = 128.0;
 const FINE: usize = 64;
-/// Y hasta este recorrido: cuesta ocho veces más, y con todas las bandas de una página así aún cabe en su presupuesto.
-const MOST_FINE: f64 = 8e6;
+/// Aristas de una página entera que se admite tener para saber lo que cuesta: 160 MB.
+const MOST_EDGES: usize = 1 << 22;
 /// Trabajo (filas y columnas que recorren las aristas) por debajo del cual no se reparte.
 const SERIAL: f64 = 30_000.0;
 /// Aristas hasta las que se prueba si el contorno es simple (glifos, figuras sueltas).
@@ -107,12 +107,67 @@ impl Split {
     pub fn fill(&self, rule: FillRule, area: IRect) -> Result<Coverage> {
         // Lo que no se pueda comparar (NaN) entra.
         let out = |p: &&(Path, f64, f64)| !(p.2 <= area.y0 as f64 || p.1 >= area.y1 as f64);
-        outline(self.parts.iter().filter(out).map(|p| &p.0), rule, area)
+        outline(self.parts.iter().filter(out).map(|p| &p.0), rule, area, false)
     }
 }
 
+/// Como [`fill`], con más sublíneas en las bandas donde se amontonan los cruces. Antes hay que mirar lo que cuesta:
+/// [`fine_cost`].
+pub fn fill_fine(path: &Path, rule: FillRule, area: IRect) -> Result<Coverage> {
+    if area.is_empty() { blank(area) } else { outline(std::iter::once(path), rule, area, true) }
+}
+
+/// Trabajo que [`fill_fine`] añade al de [`fill`] en cada banda de `step` filas al dibujar lo que cae en `area`, más o menos.
+/// Vacío si no lo añade en ninguna.
+pub fn fine_cost(path: &Path, area: IRect, step: usize) -> Vec<u64> {
+    // Casi ningún trazado llega, ni sumando los lados que unen sus puntos.
+    let (mut all, mut from) = (0.0, Point::default());
+    let mut side = |p: Point| {
+        all += (p.x - from.x).abs() + (p.y - from.y).abs();
+        from = p;
+    };
+    path.segs().for_each(|s| match s {
+        Seg::Move(p) | Seg::Line(p) => side(p),
+        Seg::Curve(a, b, p) => [a, b, p].into_iter().for_each(&mut side),
+        Seg::Close => {}
+    });
+    // Ni cabe siempre entero: por bandas, sus curvas se parten mucho menos.
+    if area.is_empty() || 2.0 * all < HUGE || crate::pieces(path, &Matrix::IDENTITY) > MOST_EDGES {
+        return Vec::new();
+    }
+    let mut edges = Vec::new();
+    if Edges::add(path, area, &mut edges, &mut Vec::new()).is_err() {
+        return Vec::new();
+    }
+    let n = merge(&mut edges);
+    let (top, h) = (area.y0 as usize, area.height());
+    let mut load = vec![0.0; (top + h).div_ceil(step)];
+    let mut steps = 0;
+    for e in &edges[..n] {
+        let (y0, y1) = (e.y0 + top as f64, e.y1.min(h as f64) + top as f64);
+        let slope = (e.x1 - e.x0).abs() / (e.y1 - e.y0).max(1e-300);
+        for b in y0 as usize / step..(y1.ceil() as usize).div_ceil(step) {
+            let dy = y1.min(((b + 1) * step) as f64) - y0.max((b * step) as f64);
+            load[b] += dy * (1.0 + slope);
+            steps += 1;
+        }
+    }
+    spend(SORT * edges.len() as u64 + 4 * steps);
+    let cost = |(b, &load): (usize, &f64)| {
+        let pixels = area.width() * (((b + 1) * step).min(top + h) - (b * step).max(top));
+        if load < HUGE.max(CROSSES * pixels as f64) { 0 } else { (FINE / 8 - 1) as u64 * scan(pixels, load) }
+    };
+    // Las bandas de antes de `area` no tienen nada.
+    load.iter().enumerate().skip(top / step).map(cost).collect()
+}
+
+/// Barrer una banda densa.
+fn scan(pixels: usize, load: f64) -> u64 {
+    DENSE * pixels as u64 + EXACT * load as u64
+}
+
 /// Rellena los contornos de `paths`, que son uno detrás de otro el mismo trazado.
-fn outline<'a>(paths: impl Iterator<Item = &'a Path>, rule: FillRule, area: IRect) -> Result<Coverage> {
+fn outline<'a>(paths: impl Iterator<Item = &'a Path>, rule: FillRule, area: IRect, fine: bool) -> Result<Coverage> {
     let (mut edges, mut ends) = EDGES.take();
     edges.clear();
     ends.clear();
@@ -120,7 +175,7 @@ fn outline<'a>(paths: impl Iterator<Item = &'a Path>, rule: FillRule, area: IRec
     for p in paths {
         r = r.and_then(|()| Edges::add(p, area, &mut edges, &mut ends));
     }
-    let r = r.and_then(|()| cover(&mut edges, &ends, rule, area));
+    let r = r.and_then(|()| cover(&mut edges, &ends, rule, area, fine));
     if edges.capacity() <= 1 << 16 && ends.capacity() <= 1 << 16 {
         EDGES.set((edges, ends));
     }
@@ -278,7 +333,7 @@ pub fn fill(path: &Path, rule: FillRule, area: IRect) -> Result<Coverage> {
         return Ok(e.cov.clone());
     }
     let before = SPENT.get();
-    let r = outline(std::iter::once(path), rule, area);
+    let r = outline(std::iter::once(path), rule, area, false);
     if let (Some(slot), Ok(cov)) = (slot, &r)
         && path.len() * 49 + cov.rows.len() * 4 + cov.values.len() * 4 + cov.spans.len() * 12 <= 16 << 10
         && let Ok(mut entry) = slot.try_lock()
@@ -416,7 +471,7 @@ fn sort_edges(edges: &mut [Edge], s: &mut Scratch) {
     edges.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
 }
 
-fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IRect) -> Result<Coverage> {
+fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IRect, fine: bool) -> Result<Coverage> {
     let mut c = blank(area)?;
     let (w, h) = (area.width(), area.height());
     if edges.is_empty() {
@@ -537,11 +592,11 @@ fn cover(edges: &mut Vec<Edge>, ends: &[(usize, bool)], rule: FillRule, area: IR
             }
         }
         let pixels = w * (y1 - y0);
-        let scan = DENSE * pixels as u64 + EXACT * load as u64;
+        let scan = scan(pixels, load);
         work += scan + SHORT * count;
         let sorted = if load < HUGE {
             dense.band(edges, near, (y0, y1), w, rule, flat)?
-        } else if load < MOST_FINE && load >= CROSSES * pixels as f64 {
+        } else if fine && load >= CROSSES * pixels as f64 {
             // Frente a las ocho sublíneas de una banda grande, se repiten los cortes y el
             // barrido de casillas, pero el reparto de aristas se hace una sola vez.
             work = work.saturating_add(scan.saturating_mul((FINE / 8 - 1) as u64));

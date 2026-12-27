@@ -580,6 +580,10 @@ fn flattened_letters_are_counted() {
     it.run(content.as_bytes(), page.resources.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
     let drawn = it.text.stamps.drawn;
     assert!(drawn >= 20 * gr_raster::Flat::MOST, "{drawn}");
+    // Al cobrarlas se dan por soltadas: que no quede ninguna guardada.
+    assert!(!it.text.stamps.letters.is_empty());
+    it.text.stamps.hold(run::MOST_DRAWN, &budget).unwrap();
+    assert!(it.text.stamps.letters.is_empty() && it.text.stamps.drawn == 0);
 }
 
 /// Un programa Type 1 con una letra, la `a`, de 90 tramos que cruzan de lado a lado su caja: rellenarla cuesta cientos de

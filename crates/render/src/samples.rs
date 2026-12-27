@@ -154,7 +154,8 @@ pub(super) fn refine(
     let area = layers[0].area();
     let Some(found) = layers[0].conflicts() else { return Ok(()) };
     let Conflicts { marks, under, events, .. } = &found;
-    let cap = CAP * (area.width() * area.height()) as u64;
+    // En una banda baja, los bordes que se pisan pueden estar todos juntos.
+    let cap = CAP * (area.width() * area.height().max(64)) as u64;
     // Cada borde sobre el de otra figura es, como poco, una figura más que componer en ese píxel.
     if marks.is_empty() || events.saturating_mul(N as u64) > cap {
         return Ok(());

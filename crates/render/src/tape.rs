@@ -193,6 +193,8 @@ pub(crate) enum How {
     Fill,
     /// Relleno de una banda muy cargada, calculado por adelantado con el mismo corte.
     Filled(Box<[Coverage]>),
+    /// Relleno tan denso que gana con más sublíneas, si caben en la página ([`Prepared::deepen`]).
+    Fine,
     /// Lo mismo, con el contorno partido porque es largo.
     Split(gr_raster::Split),
     /// Trazo con guiones: cada banda lo rasteriza con `gr_raster::stroke`, que integra los guiones menores
@@ -320,6 +322,9 @@ fn separable(mode: Mode) -> bool {
 /// los demás hilos esperan cuesta por todos.
 const ORDER: u64 = 128;
 const EDGE: u64 = 16;
+/// Operadores desde los que un relleno puede ser tan denso como para afinarlo, y trabajo que se dedica a eso en la página.
+const CROWDED: usize = 4096;
+const EXTRA: u64 = crate::MAX_WORK / 2;
 /// Con más operadores que estos casi todo es leerlos para descartarlos: lo que cuestan los que quedan lo dice `gr_raster::spent`.
 const LONG: usize = 3072;
 const SKIM: u64 = 4;
@@ -398,6 +403,7 @@ pub(crate) fn band_rows(w: usize, k: usize) -> usize {
     tall_rows(w, k).min(16)
 }
 
+/// Y cuando cada banda rehace trazos enormes: cuatro veces menos bandas.
 fn tall_rows(w: usize, k: usize) -> usize {
     ((2 << 20) / (w * k * k * 16).max(1)).clamp(1, 64)
 }
@@ -431,6 +437,39 @@ impl Prepared {
         let (step, lists) = &self.bands;
         let one = *step > 0 && area.y0 % step == 0 && area.height() <= *step as usize;
         one.then(|| lists.get((area.y0 / step) as usize)).flatten().map(|l| &l[..])
+    }
+
+    /// Operadores de las figuras que no se guardan: cada banda que las toca las hace enteras otra vez.
+    fn redone(&self) -> usize {
+        let later = |s: &Ready| if let Ok((.., How::Later(n))) = s { *n } else { 0 };
+        self.shapes.iter().map(later).sum::<usize>() + self.masks.values().map(Prepared::redone).sum::<usize>()
+    }
+
+    /// Afina los rellenos más densos, por orden, mientras lo que cuesta de más no pase de [`EXTRA`] con los `spent` de épocas
+    /// anteriores. Devuelve lo que suma ya. Sin tope, una página que con las sublíneas de siempre cabe se perdería.
+    fn deepen(&mut self, step: usize, spent: u64, budget: &Budget) -> Result<u64> {
+        let (mut bands, mut total) = (vec![0u64; self.page.height().div_ceil(step)], spent);
+        for shape in &mut self.shapes {
+            let Ok((path, _, area, how @ (How::Fill | How::Split(_)))) = shape else { continue };
+            if path.len() < CROWDED {
+                continue;
+            }
+            gr_raster::spent(); // lo de otros no es de esta
+            let cost = gr_raster::fine_cost(path, *area, step);
+            budget.work(gr_raster::spent())?;
+            if cost.iter().all(|c| *c == 0) {
+                continue;
+            }
+            let mut next = bands.clone();
+            next.iter_mut().skip(area.y0.max(0) as usize / step).zip(&cost).for_each(|(a, b)| *a += b);
+            // Lo que cobra `Budget::spread`: la banda más cargada o la cuarta parte de todas.
+            let due = spent + next.iter().copied().max().unwrap_or(0).max(next.iter().sum::<u64>() / 4);
+            if due <= EXTRA {
+                *how = How::Fine;
+                (bands, total) = (next, due);
+            }
+        }
+        Ok(total)
     }
 
     /// Si una sola banda concentra una parte grande del trazado, repartir sus figuras
@@ -491,7 +530,10 @@ impl Prepared {
 pub(crate) struct Canvas {
     size: (usize, usize),
     k: usize,
+    rows: usize,
     bands: Vec<Mutex<Band>>,
+    /// Lo gastado en afinar rellenos ([`Prepared::deepen`]).
+    extra: u64,
 }
 
 struct Band {
@@ -520,14 +562,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Canvas {
-    pub(crate) fn new(w: usize, h: usize, k: usize) -> Result<Canvas> {
-        let rows = band_rows(w, k);
+    /// Las filas de cada banda se deciden con `tape`, la primera época.
+    pub(crate) fn new(w: usize, h: usize, k: usize, tape: &Tape) -> Result<Canvas> {
+        let rows = tape.rows(w, k, 0);
         let band = |b: usize| {
             let (y0, y1) = (b * rows * k, ((b + 1) * rows).min(h) * k);
             let layer = Layer::new(IRect::new(0, y0 as i32, (w * k) as i32, y1 as i32))?;
             Ok(Mutex::new(Band { layers: vec![layer], open: Vec::new(), held: Held::default() }))
         };
-        Ok(Canvas { size: (w, h), k, bands: (0..h.div_ceil(rows)).map(band).collect::<Result<_>>()? })
+        Ok(Canvas { size: (w, h), k, rows, bands: (0..h.div_ceil(rows)).map(band).collect::<Result<_>>()?, extra: 0 })
     }
 
     /// Dibuja una época encima de lo que haya.
@@ -544,6 +587,7 @@ impl Canvas {
                 }
             }
         }
+        self.extra = pre.deepen(self.rows * k, self.extra, budget)?;
         // Lo que quede abierto en cada banda hasta la época siguiente.
         let kept = Budget::part(1, 0);
         let done = budget.spread(self.bands.len(), |b, budget| {
@@ -579,7 +623,7 @@ impl Canvas {
     pub(crate) fn finish(self) -> Result<Vec<u8>> {
         let (w, h) = self.size;
         let mut out = gr_base::try_vec(w * h * 3, 0)?;
-        let parts: Vec<_> = out.chunks_mut(band_rows(w, self.k) * w * 3).map(Mutex::new).collect();
+        let parts: Vec<_> = out.chunks_mut(self.rows * w * 3).map(Mutex::new).collect();
         let done = pool::map(parts.len(), |b| {
             let Band { layers, open, held } = &mut *lock(&self.bands[b]);
             held.flush(&mut layers[open.len()])?;
@@ -683,21 +727,31 @@ impl Tape {
         self.replay_on(Vec::new(), w, h, k, budget)
     }
 
+    /// Filas por banda. Cada una que toca un trazo con guiones, también en una máscara, lo recorre entero, y lo mismo las
+    /// `redone` operaciones de lo que no se guarda: si es mucho, pocas bandas.
+    fn rows(&self, w: usize, k: usize, redone: usize) -> usize {
+        let again = redone + self.again(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0));
+        if again > 1 << 16 { tall_rows(w, k) } else { band_rows(w, k) }
+    }
+
+    fn again(&self, m: &Matrix) -> usize {
+        let dashed = |o: &Order| match &o.shape {
+            Shape::Stroke(s) if !s.dash.is_empty() => gr_raster::pieces(&o.path, &o.ctm.then(m)),
+            _ => 0,
+        };
+        let masks: HashMap<_, _> =
+            self.blends().filter_map(|b| b.smask.as_ref()).map(|sm| (Arc::as_ptr(sm), &sm.tape)).collect();
+        self.orders.iter().map(dashed).sum::<usize>() + masks.values().map(|t| t.again(m)).sum::<usize>()
+    }
+
     /// Como [`Tape::replay`], en la memoria de `out`, que llega vacío.
     pub(crate) fn replay_on(&self, mut out: Vec<u8>, w: usize, h: usize, k: usize, budget: &Budget) -> Result<Vec<u8>> {
         let page = IRect::new(0, 0, (w * k) as i32, (h * k) as i32);
         let mut pre = self.prepare(&Matrix::new(k as f64, 0.0, 0.0, k as f64, 0.0, 0.0), page, budget)?;
         let back = shrink(k);
-        // Lo que cada banda que lo toca hace entero otra vez: si es mucho, pocas bandas.
-        let again: usize = (self.orders.iter().zip(&pre.shapes))
-            .map(|(o, r)| match r {
-                Ok((.., How::Dashed(d))) => gr_raster::pieces(&o.path, &d.1),
-                Ok((.., How::Later(n))) => *n,
-                _ => 0,
-            })
-            .sum();
-        let rows = if again > 1 << 16 { tall_rows(w, k) } else { band_rows(w, k) };
+        let rows = self.rows(w, k, pre.redone());
         pre.distribute((rows * k) as i32, page.y1);
+        pre.deepen(rows * k, 0, budget)?;
         pre.index((rows * k) as i32, page.y1);
         // Cada banda es dueña de sus filas RGB. El cierre compartido del pool
         // toma cada trozo una sola vez, sin copiar al reunir los resultados.
@@ -1248,6 +1302,7 @@ impl Tape {
                     How::Dashed(d) => gr_raster::stroke(&order.path, &d.0, &d.1, part)?,
                     How::Ink(ink) => ink.coverage(part)?,
                     How::Split(s) => s.fill(*rule, part)?,
+                    How::Fine => gr_raster::fill_fine(path, *rule, part)?,
                     // El área la corta por un lado: como cualquier otra figura.
                     How::Flat(..) => gr_raster::fill(&order.placed(&pre.m, part)?, *rule, part)?,
                     How::Later(n) => {
@@ -1472,6 +1527,70 @@ mod tests {
             assert!(before != gr_comp::resolve(&layers[0], 1).unwrap());
         }
         assert_eq!(paint.0.lock().unwrap().len(), 1);
+    }
+
+    /// Un relleno muy denso se afina solo si cabe en lo que la página dedica a eso; si no, se queda como estaba.
+    #[test]
+    fn dense_fills_deepen_within_their_share() {
+        let mut path = Path::new();
+        for i in 0..60_000 {
+            let y = i as f64 * 0.619 % 16.0;
+            path.move_to(Point { x: 0.0, y });
+            path.line_to(Point { x: 100.0, y: (y + 5.3) % 16.0 });
+            path.line_to(Point { x: 100.0, y: (y + 5.4) % 16.0 });
+        }
+        let order = Order {
+            path: Arc::new(path),
+            shape: Shape::Fill(FillRule::EvenOdd),
+            ctm: Matrix::IDENTITY,
+            paint: Arc::new(Solid([1.0; 4])),
+            blend: Blend::NORMAL,
+            clip: None,
+        };
+        let tape = Tape { orders: vec![order; 2], ..Tape::default() };
+        let (page, budget) = (IRect::new(0, 0, 100, 16), Budget::new(1 << 30, 1 << 40));
+        let fine = |spent: u64| {
+            let mut pre = tape.prepare(&Matrix::IDENTITY, page, &budget).unwrap();
+            let total = pre.deepen(16, spent, &budget).unwrap();
+            (pre.shapes.iter().filter(|s| matches!(s, Ok((.., How::Fine)))).count(), total - spent)
+        };
+        let (n, both) = fine(0);
+        assert!(n == 2 && both > 0);
+        assert_eq!(fine(EXTRA - both), (2, both));
+        assert_eq!(fine(EXTRA - both + 1), (1, both / 2));
+        assert_eq!(fine(EXTRA), (0, 0));
+    }
+
+    /// Un trazo largo con guiones pide bandas altas, también si está en una máscara.
+    #[test]
+    fn dashes_ask_for_tall_bands() {
+        let mut path = Path::new();
+        (0..14_000).for_each(|i| path.rect(0.0, (i % 200) as f64, 1000.0, 0.5));
+        let order = |shape, blend| Order {
+            path: Arc::new(path.clone()),
+            shape,
+            ctm: Matrix::IDENTITY,
+            paint: Arc::new(Solid([1.0; 4])),
+            blend,
+            clip: None,
+        };
+        let dash = || StrokeStyle { dash: vec![1.0].into(), ..StrokeStyle::default() };
+        let dashed = || Tape { orders: vec![order(Shape::Stroke(dash()), Blend::NORMAL)], ..Tape::default() };
+        let mask = crate::state::SoftMask {
+            depth: 1,
+            orders: 1,
+            dict: Default::default(),
+            ctm: Matrix::IDENTITY,
+            tape: dashed(),
+            luminosity: true,
+            backdrop: [0.0; 3],
+            transfer: Vec::new(),
+        };
+        let blend = Blend { smask: Some(Arc::new(mask)), ..Blend::NORMAL };
+        let fill = |blend| Tape { orders: vec![order(Shape::Fill(FillRule::NonZero), blend)], ..Tape::default() };
+        let (tall, low) = (tall_rows(1000, 1), band_rows(1000, 1));
+        assert!(tall > low);
+        assert_eq!([dashed(), fill(blend), fill(Blend::NORMAL)].map(|t| t.rows(1000, 1, 0)), [tall, tall, low]);
     }
 
     /// Quitar el hueco deja lo demás igual, también dentro de un tramo con valores.

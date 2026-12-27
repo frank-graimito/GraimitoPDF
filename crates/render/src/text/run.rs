@@ -37,7 +37,7 @@ const ERRAND: u64 = 1 << 18;
 pub(super) const MOST_AHEAD: u64 = 1 << 28;
 
 /// Una letra a un cuerpo: aplanarla no depende de en qué parte del píxel caiga.
-struct Letter {
+pub(super) struct Letter {
     path: Arc<Path>,
     /// Lo que cuesta cada sello ([`price`]).
     price: u64,
@@ -166,7 +166,7 @@ pub(super) struct Stamps {
     tiny: bool,
     widths: HashMap<u32, (f64, f64)>,
     /// Las ya vistas.
-    letters: HashMap<u32, Arc<Letter>>,
+    pub(super) letters: HashMap<u32, Arc<Letter>>,
     pub(super) last: Option<(Line, f64, Strip)>,
     pixels: usize,
     pub(super) fonts: super::Fonts,
@@ -218,10 +218,14 @@ impl Stamps {
         Ok(drawn.path)
     }
 
-    /// Apunta `bytes` que retiene la cinta.
-    fn hold(&mut self, bytes: usize, budget: &Budget) -> Result<()> {
+    /// Apunta `bytes` de letras que retiene la cinta.
+    pub(super) fn hold(&mut self, bytes: usize, budget: &Budget) -> Result<()> {
         self.drawn = self.drawn.saturating_add(bytes);
         if self.drawn > MOST_DRAWN {
+            // Se da por soltado al cerrar la época: que no lo retenga nadie más.
+            self.letters.clear();
+            self.cache.clear();
+            (self.last, self.pixels) = (None, 0);
             budget.take(std::mem::take(&mut self.drawn) as u64)?;
         }
         Ok(())

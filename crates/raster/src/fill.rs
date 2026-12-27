@@ -293,7 +293,7 @@ pub fn recycle(c: Coverage) {
     }
 }
 
-fn blank(area: IRect) -> Result<Coverage> {
+pub(crate) fn blank(area: IRect) -> Result<Coverage> {
     if let Some(mut c) = SPARE.take() {
         c.area = area;
         c.spans.clear();

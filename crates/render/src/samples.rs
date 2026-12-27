@@ -205,7 +205,7 @@ impl Pass<'_> {
         }
         self.layers[0].reset(IRect::new(0, 0, N as i32, at.len() as i32))?;
         for (j, &rgba) in under.iter().enumerate().filter(|u| *u.1 != [0.0; 4]) {
-            (0..N as i32).for_each(|i| self.layers[0].set(i, j as i32, rgba));
+            self.layers[0].fill_samples(j, rgba);
         }
         let mut clips: HashMap<u32, Rc<Vec<u64>>> = HashMap::new();
         let mut masks: HashMap<usize, Mask> = HashMap::new();
@@ -389,16 +389,7 @@ impl Pass<'_> {
             let source = Flat { colors: &self.colors, first: a, paint: &*order.paint };
             gr_comp::paint(&mut self.layers[depth], &self.cover, None, &source, &blend)?;
         }
-        let samples = self.layers[0].pixels().ok_or(Error::Syntax("capa de muestras"))?;
-        for (j, row) in samples.as_chunks::<N>().0.iter().enumerate() {
-            let mut sum = [0.0f64; 4];
-            for p in row {
-                for (s, v) in sum.iter_mut().zip(p) {
-                    *s += *v as f64;
-                }
-            }
-            done.push((!self.keep[j]).then(|| sum.map(|s| (s / N as f64) as f32)));
-        }
+        done.extend(self.keep.iter().enumerate().map(|(j, k)| (!k).then(|| self.layers[0].mean_samples(j))));
         Ok(true)
     }
 

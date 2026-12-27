@@ -8,8 +8,8 @@ pub const GRID: i32 = 8;
 /// Aplanado, en píxeles: muy por debajo de lo que separa dos muestras.
 const TOL: f64 = 0.01;
 
-/// Cruces por fila que caben sin salir de su sitio.
-const NEAR: usize = 7;
+/// Cruces por fila que no se cobra ordenar.
+const NEAR: u32 = 7;
 /// Con más aristas que estas, los cruces se reparten de píxel en píxel: si van de arriba abajo, los de todas las filas juntas son
 /// cientos de megas en cada hilo.
 const MANY: usize = 1 << 12;
@@ -31,31 +31,19 @@ impl Edge {
     }
 }
 
-/// Primera muestra a la derecha de cada cruce, con el sentido en el bit bajo.
-#[derive(Clone, Copy, Default)]
-struct Row {
-    n: u32,
-    at: [i32; NEAR],
-}
-
-/// Un cruce de la fila `j`, de modo que ordenados quedan por filas.
-fn far(j: usize, at: i32) -> u64 {
-    (j as u64) << 32 | (at as u32 ^ 1 << 31) as u64
-}
-
 /// Cruces de un contorno con las filas de muestras de un área.
 #[derive(Default)]
 pub struct Samples {
     edges: Vec<Edge>,
-    rows: Vec<Row>,
-    /// Los que no caben en su fila, con ella delante ([`far`]).
-    more: Vec<u64>,
+    /// Primera muestra a la derecha de cada cruce, con el sentido en el bit bajo, por filas, y dónde acaban los de cada una
+    /// de las de `ready`.
+    at: Vec<i32>,
+    ends: Vec<u32>,
     /// Filas cuyos cruces están repartidos, y la última que hay que repartir.
     ready: std::ops::Range<usize>,
     last: usize,
     /// Unidades de [`crate::spent`] de recorrer las aristas de la última figura y de repartir y ordenar sus cruces.
     pub(crate) work: u64,
-    sorted: bool,
     /// Por fila: vueltas a la izquierda de lo vivo, cuántas aristas lo atraviesan y la última de ellas.
     turns: Vec<i32>,
     busy: Vec<u32>,
@@ -228,26 +216,33 @@ impl Samples {
     fn cross(&mut self, first: usize) {
         let last = if self.edges.len() > MANY { self.last.min(first + GRID as usize) } else { self.last };
         self.ready = first..last;
-        if self.rows.len() < last {
-            self.rows.resize(self.height, Row::default());
-        }
-        self.rows[first..last].iter_mut().for_each(|r| r.n = 0);
-        self.more.clear();
-        self.sorted = false;
+        // Cuántos hay en cada fila, y así cada uno va derecho a la suya: solo falta ordenarlos dentro.
+        self.ends.clear();
+        self.ends.resize(last - first, 0);
+        let busy = &self.busy[first..last];
+        let rows = |e: &Edge| {
+            let to = (e.rows.1 as usize).min(last).saturating_sub(first);
+            (e.rows.0 as usize).saturating_sub(first).min(to)..to
+        };
         for e in &self.edges {
-            for j in (e.rows.0 as usize).max(first)..(e.rows.1 as usize).min(last) {
-                if self.busy[j] <= 2 {
-                    continue;
-                }
-                let (at, row) = (e.at(j) << 1 | (e.turn > 0) as i32, &mut self.rows[j]);
-                match row.at.get_mut(row.n as usize) {
-                    Some(slot) => (*slot, row.n) = (at, row.n + 1),
-                    None => self.more.push(far(j, at)),
-                }
+            let r = rows(e);
+            self.ends[r.clone()].iter_mut().zip(&busy[r]).for_each(|(n, &b)| *n += (b > 2) as u32);
+        }
+        let (mut sum, mut far) = (0, 0);
+        for n in &mut self.ends {
+            far += n.saturating_sub(NEAR) as u64;
+            (*n, sum) = (sum, sum + *n);
+        }
+        self.at.clear();
+        self.at.resize(sum as usize, 0);
+        for e in &self.edges {
+            for j in rows(e).filter(|&j| busy[j] > 2) {
+                self.at[self.ends[j] as usize] = e.at(first + j) << 1 | (e.turn > 0) as i32;
+                self.ends[j] += 1;
             }
         }
         // En la fila casi no cuesta; los demás se ordenan.
-        self.work += (self.edges.len() + 8 * self.more.len()) as u64;
+        self.work += self.edges.len() as u64 + 8 * far;
     }
 
     /// Tramos `inicio..fin` de muestras de dentro en la fila `j`, en orden y sin tocarse; fuera de lo vivo pueden no
@@ -273,26 +268,10 @@ impl Samples {
         if !self.ready.contains(&j) {
             self.cross(j);
         }
-        let row = self.rows[j];
-        let mut at = row.at;
-        let near = &mut at[..row.n as usize];
-        let mut all;
-        let row = if near.len() < NEAR {
-            near.sort_unstable();
-            near
-        } else {
-            if !self.sorted {
-                self.more.sort_unstable();
-                self.sorted = true;
-            }
-            let at = |j: usize| self.more.partition_point(|&m| m < far(j, i32::MIN));
-            near.sort_unstable();
-            all = near.to_vec();
-            all.extend(self.more[at(j)..at(j + 1)].iter().map(|&m| (m as u32 ^ 1 << 31) as i32));
-            // Son dos trozos ordenados, y este orden los junta.
-            all.sort();
-            &mut all[..]
-        };
+        let j = j - self.ready.start;
+        let from = if j == 0 { 0 } else { self.ends[j - 1] };
+        let row = &mut self.at[from as usize..self.ends[j] as usize];
+        row.sort_unstable();
         let (mut turns, mut from) = (0, 0);
         for &at in row.iter() {
             let (x, was) = (at >> 1, inside(rule, turns));

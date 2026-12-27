@@ -45,8 +45,11 @@ impl Layer {
         debug_assert!(self.plain(Mode::Normal) && self.tracker.is_none() && self.area.width() == 64);
         let start = row * 64;
         let alpha = alpha.clamp(0., 1.);
-        if full == u64::MAX {
-            return self.wash(start..start + 64, Pixel { rgba: color.map(|v| v * alpha), k: 0. });
+        // Todas las muestras a la vez: si eran iguales, lo siguen siendo.
+        for (mask, a) in [(full, alpha), (tint, alpha * value)] {
+            if mask == u64::MAX {
+                return self.wash(start..start + 64, Pixel { rgba: color.map(|v| v * a), k: 0. });
+            }
         }
         self.touch(start..start + 64);
         let dst = &mut self.pixels[start..start + 64];
@@ -55,16 +58,32 @@ impl Layer {
                 continue;
             }
             let src = color.map(|v| v * a);
-            if mask == u64::MAX {
-                dst.iter_mut().for_each(|p| over(p, src));
-                return;
-            }
             while mask != 0 {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 over(&mut dst[i], src);
             }
         }
+    }
+
+    /// Pone de un color las 64 muestras de una fila de una capa como la de [`Layer::paint_samples`].
+    pub fn fill_samples(&mut self, row: usize, rgba: Rgba) {
+        debug_assert!(self.plain(Mode::Normal) && self.area.width() == 64);
+        self.flat[row] = Some(rgba);
+    }
+
+    /// La media de las 64 muestras de una fila de esa capa. Las que siguen iguales no hay que sumarlas: 64 veces un
+    /// `f32` es exacto en `f64`.
+    pub fn mean_samples(&self, row: usize) -> Rgba {
+        debug_assert!(self.plain(Mode::Normal) && self.area.width() == 64);
+        if let Some(rgba) = self.flat[row] {
+            return rgba;
+        }
+        let mut sum = [0.0f64; 4];
+        for p in &self.pixels[row * 64..][..64] {
+            sum.iter_mut().zip(p).for_each(|(s, v)| *s += *v as f64);
+        }
+        sum.map(|s| (s / 64.0) as f32)
     }
 
     pub(super) fn plain(&self, mode: Mode) -> bool {

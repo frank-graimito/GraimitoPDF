@@ -120,6 +120,8 @@ pub(super) struct Stamps {
     cache: HashMap<Key, Arc<Stamp>>,
     tiny: bool,
     widths: HashMap<u32, (f64, f64)>,
+    /// [`price`] de cada letra ya vista: no depende de en qué parte del píxel caiga.
+    prices: HashMap<u32, u64>,
     pub(super) last: Option<(Line, f64, Strip)>,
     pixels: usize,
     pub(super) fonts: super::Fonts,
@@ -187,6 +189,7 @@ impl Stamps {
         if self.linear != linear || self.face != Some(owner) {
             self.cache.clear();
             self.widths.clear();
+            self.prices.clear();
             self.last = None;
             self.tiny = m.a.abs() + m.c.abs() <= 1.;
             self.pixels = 0;
@@ -315,7 +318,8 @@ impl Run {
                 return Ok(true);
             }
             let Some(s) = Stamp::new(path, m) else { return Ok(false) };
-            stamps.pay(y, price(&s.path, &s.fine().1, 1.), budget)?;
+            let price = *stamps.prices.entry(gid).or_insert_with(|| price(&s.path, &s.fine().1, 1.));
+            stamps.pay(y, price, budget)?;
             if stamps.cache.len() >= 4096 || stamps.pixels >= 1 << 20 {
                 stamps.cache.clear();
                 stamps.pixels = 0;

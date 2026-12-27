@@ -730,6 +730,22 @@ pub(crate) mod tests {
         assert!(d.stream(&s("<</Filter[/DCTDecode 5]>>"), 9).unwrap().codec.is_some());
     }
 
+    /// Con una cadena de filtros que cuesta demasiado no se llega al final, y no hay quien la pague.
+    #[test]
+    fn chains_of_filters_have_a_limit() {
+        // Un bloque sin comprimir de 65.535 ceros, comprimido con RunLength. Su predictor va bit a bit.
+        let block = [&[4, 0, 255, 255, 0, 0], &[129, 0].repeat(511)[..], &[130, 0]].concat();
+        let d = Doc { data: Data::Owned(block.repeat(1300)), ..packed(&[], &[]) };
+        let run = |last: &str| {
+            let dict = format!("<</Filter[/RL/Fl{last}]/DecodeParms[null<</Predictor 2/BitsPerComponent 1>>]>>");
+            let dict = Lexer::new(dict.as_bytes(), 0).object(true).unwrap().as_dict().unwrap().clone();
+            let s = Stream { dict: dict.into(), id: Ref { num: 90, r#gen: 0 }, start: 0, len: d.len() };
+            let out = d.stream(&s, MAX_OBJSTM).unwrap();
+            (out.data.len(), out.inflated > MAX_LOADS)
+        };
+        assert_eq!((run(""), run("/RL")), ((1300 * 65535, false), (0, true)));
+    }
+
     /// Descifrar con AES cuesta mucho más que inflar lo mismo, y se cobra.
     #[test]
     fn decrypting_is_paid() {

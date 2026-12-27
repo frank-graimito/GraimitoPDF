@@ -3,7 +3,7 @@ use crate::obj::{Bytes, Dict, Obj, Ref, Stream};
 use crate::{Doc, MAX_DEPTH};
 use gr_base::{Error, Result};
 use gr_crypt::{Decryptor, EncryptParams, Method};
-use gr_filters::{Decoded, PredictorParams};
+use gr_filters::{Decoded, MAX_COST, PredictorParams, UNPAYABLE};
 use std::borrow::Cow;
 
 /// Filtros encadenados en un flujo. Con más, es un ataque.
@@ -121,11 +121,18 @@ impl Doc {
                 out.inflated += c.stream_cost(named) * s.len as u64;
             }
         }
+        let mut cost = 0;
         for step in steps {
-            let d = step.apply(&out.data, max_out, &mut out.inflated);
+            // El tope de cada filtro no basta: con treinta y dos sale treinta y dos veces, y nadie ha cobrado nada aún.
+            if cost > MAX_COST / 2 {
+                (out.data, out.complete, cost) = (Cow::default(), false, UNPAYABLE);
+                break;
+            }
+            let d = step.apply(&out.data, max_out, &mut cost);
             out.data = Cow::Owned(d.data);
             out.complete &= d.complete;
         }
+        out.inflated += cost;
         if deflated {
             // Quien lo infle solo ve lo que sale: por byte de entrada, un bloque fijo de una letra cuesta cuatro nanosegundos.
             out.inflated += 2 * out.data.len() as u64;

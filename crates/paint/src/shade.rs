@@ -68,24 +68,37 @@ impl Inverse {
 
 /// De píxeles al espacio del sombreado, pasando por el de la página.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ToShading {
-    base: Inverse,
-    ctm: Option<Inverse>,
+pub(crate) enum ToShading {
+    Affine { base: Inverse, ctm: Option<Inverse> },
+    Page { bbox: Rect, pixels: (f64, f64), rotate: u16 },
 }
 
 impl ToShading {
     pub fn new(ctm: &Matrix, base: &Matrix) -> Option<Self> {
         let ctm = if *ctm == Matrix::IDENTITY { None } else { Some(Inverse::new(ctm)?) };
-        Some(ToShading { base: Inverse::new(base)?, ctm })
+        Some(Self::Affine { base: Inverse::new(base)?, ctm })
     }
 
     /// Centro del píxel `(x, y)`.
     #[inline]
     pub fn center(&self, x: i32, y: i32) -> (f64, f64) {
-        let p = self.base.apply((x as f64 + 0.5, y as f64 + 0.5));
-        match &self.ctm {
-            Some(m) => m.apply(p),
-            None => p,
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        match *self {
+            Self::Affine { base, ctm } => {
+                let p = base.apply((x, y));
+                ctm.map_or(p, |m| m.apply(p))
+            }
+            Self::Page { bbox: b, pixels: (w, h), rotate } => {
+                // Deshacer el giro en píxeles y medir desde la esquina superior izquierda.
+                // Si el producto es exacto, la distancia al borde solo redondea al dividir.
+                let (u, v, nx, ny) = match rotate {
+                    90 => (y, w - x, h, w),
+                    180 => (w - x, h - y, w, h),
+                    270 => (h - y, x, h, w),
+                    _ => (x, y, w, h),
+                };
+                (b.x0 + u * (b.x1 - b.x0) / nx, b.y1 - v * (b.y1 - b.y0) / ny)
+            }
         }
     }
 }
@@ -335,6 +348,16 @@ impl Shading {
         Ok(Shading { kind, ramp, shades, frame, to })
     }
 
+    /// Si el espacio del sombreado es el de la página, usar los lados originales antes de
+    /// redondear la escala. En una función iterada importa hasta el último bit del argumento.
+    pub fn on_page(&mut self, bbox: Rect, pixels: (f64, f64), rotate: u16) {
+        // Reservar margen para multiplicar por una coordenada de dispositivo (i32).
+        let span = (bbox.x1 - bbox.x0).max(bbox.y1 - bbox.y0);
+        if matches!(self.kind, Kind::Plane { .. }) && self.to.is_some() && span < f64::MAX / (1u64 << 32) as f64 {
+            self.to = Some(ToShading::Page { bbox, pixels, rotate });
+        }
+    }
+
     /// Parámetros de la función en un punto, o `None` si ahí no se pinta.
     #[inline]
     fn params(&self, (x, y): (f64, f64)) -> Option<[f64; 2]> {
@@ -434,6 +457,22 @@ impl Paint for Shading {
 
     /// La geometría, de 7 a 10 ns; lo demás son las funciones.
     fn cost(&self) -> u64 {
-        6 + self.ramp.cost() / 2
+        6 + self.ramp.cost() / 2 + 2 * u64::from(matches!(self.to, Some(ToShading::Page { .. })))
+    }
+}
+
+/// Mismo centro aunque la página esté girada. El recíproco redondeado y la división directa
+/// no coinciden en todos los píxeles de esta rejilla.
+#[test]
+fn page_centers_round_once() {
+    let bbox = Rect { x0: 0.0, y0: -3.0, x1: 73.0, y1: 38.0 };
+    for x in 0..31 {
+        for y in 0..17 {
+            let expected = ((2 * x + 1) as f64 * 73.0 / 62.0, 38.0 - (33 - 2 * y) as f64 * 41.0 / 34.0);
+            for (rotate, i, j) in [(0, x, 16 - y), (90, y, x), (180, 30 - x, y), (270, 16 - y, 30 - x)] {
+                let pixels = if rotate % 180 == 0 { (31.0, 17.0) } else { (17.0, 31.0) };
+                assert_eq!(ToShading::Page { bbox, pixels, rotate }.center(i, j), expected);
+            }
+        }
     }
 }

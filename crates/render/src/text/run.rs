@@ -2,7 +2,7 @@
 //! trasladar por píxeles enteros o dentro de una misma columna: sin hinting.
 use super::super::SEGMENT;
 use super::{Blend, Font, Order, Shape};
-use gr_base::{Budget, FillRule, IRect, Matrix, Paint, Path, Rect, Result, Rgba, try_vec};
+use gr_base::{Budget, FillRule, IRect, Matrix, Paint, Path, Point, Rect, Result, Rgba, Seg, try_vec};
 use gr_doc::{Bytes, Obj};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -22,9 +22,12 @@ impl Lazy {
     }
 }
 
-/// Trabajo de sacar la cobertura de una letra en un solo hilo, por segmento. La de un sello se saca al pintar la primera
-/// banda que lo usa, y en una línea le tocan todos a la misma.
-pub(super) const OUTLINE: u64 = 10;
+/// Unidades de `Budget` por arista de una letra: con las demás se cruza, así que va a más con ellas, hasta `HEAVY`.
+const EDGE: f64 = 20.;
+const HEAVY: f64 = 130.;
+/// Y por píxel que recorren, cuando son más de `CROWD` por cada uno de su caja: ninguna letra legible llega.
+const LOAD: f64 = 32.;
+const CROWD: f64 = 12.;
 
 struct Stamp {
     bounds: Rect,
@@ -48,15 +51,21 @@ impl Stamp {
         self.values.get(|| self.draw())
     }
 
-    fn draw(&self) -> Result<Vec<f32>> {
-        let (bounds, area) = (&self.bounds, self.area);
-        let mut values = try_vec(area.width() * area.height(), 0.)?;
+    /// Cuánto se amplía para dibujarlo, y la matriz con la que se hace.
+    fn fine(&self) -> (i32, Matrix) {
         // En cuerpos diminutos la tolerancia de aplanado de la curva no debe
         // comerse la tinta. Integrar áreas, no decidir por muestras puntuales.
+        let bounds = &self.bounds;
         let extent = (bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0);
         let k = if extent <= 1. { (16. / extent).min(65536.) as i32 } else { 1 };
-        let scale = Matrix::new(k as f64, 0., 0., k as f64, 0., 0.);
-        let p = self.path.transform(&self.m.then(&scale));
+        (k, self.m.then(&Matrix::new(k as f64, 0., 0., k as f64, 0., 0.)))
+    }
+
+    fn draw(&self) -> Result<Vec<f32>> {
+        let area = self.area;
+        let mut values = try_vec(area.width() * area.height(), 0.)?;
+        let (k, m) = self.fine();
+        let p = self.path.transform(&m);
         let r = p.bounds().pixels(IRect::new(area.x0 * k, area.y0 * k, area.x1 * k, area.y1 * k));
         let cov = gr_raster::fill(&p, FillRule::NonZero, r)?;
         let factor = 1. / (k as f32 * k as f32);
@@ -75,6 +84,33 @@ impl Stamp {
     }
 }
 
+/// Trabajo de sacar la cobertura de `path` con la matriz `m` en un solo hilo, además de lo que cuenta `gr_raster::spent`:
+/// la de un trazo, con `sides` veces más aristas que su eje.
+pub(super) fn price(path: &Path, m: &Matrix, sides: f64) -> u64 {
+    let size = |x: f64, y: f64| (x * m.a + y * m.c).abs() + (x * m.b + y * m.d).abs();
+    let tol = 1.5 * gr_raster::TOL / size(1., 0.).max(size(0., 1.));
+    // Aristas, y píxeles que recorren.
+    let (mut edges, mut load, mut at) = (0., 0., Point::default());
+    for s in path.segs() {
+        let (through, n) = match s {
+            Seg::Move(p) | Seg::Line(p) => ([p; 3], 1.),
+            Seg::Curve(a, b, p) => ([a, b, p], gr_raster::steps(&[at, a, b, p], tol).min(64.)),
+            Seg::Close => continue,
+        };
+        edges += sides * n;
+        for p in through {
+            load += size(p.x - at.x, p.y - at.y);
+            at = p;
+        }
+    }
+    let b = path.bounds().transform(m);
+    let crowd = load - CROWD * (b.x1 - b.x0) * (b.y1 - b.y0);
+    (edges * (EDGE + edges / 10.).min(HEAVY) + LOAD * crowd.max(0.)) as u64
+}
+
+/// Bytes de contornos que retiene la cinta sin contarlos.
+pub(super) const MOST_DRAWN: usize = 512 << 20;
+
 type Key = (u32, u64, u64);
 
 #[derive(Default)]
@@ -87,11 +123,16 @@ pub(super) struct Stamps {
     pub(super) last: Option<(Line, f64, Strip)>,
     pixels: usize,
     pub(super) fonts: super::Fonts,
-    /// Contornos ya cobrados, por fuente y letra, y cuántos segmentos suman.
+    /// Contornos ya cobrados, por fuente y letra, y cuántos segmentos suman. Hasta 80 MB: el que se olvida y vuelve a salir
+    /// está dos veces en la cinta.
     outlines: HashMap<(usize, u32), Option<Arc<Path>>>,
     segments: usize,
-    /// Bytes de todos los que ha sacado la página.
-    drawn: u64,
+    /// Bytes de los que se han sacado desde la última vez que se contaron.
+    drawn: usize,
+    /// Trabajo de los sellos: el de cada franja de la página, el de todas y lo que ya se ha cobrado.
+    rows: HashMap<i32, u64>,
+    work: u64,
+    paid: u64,
 }
 
 impl Stamps {
@@ -113,22 +154,32 @@ impl Stamps {
             self.fonts.decide(owner, drawn.font, budget)?;
         }
         let n = drawn.path.as_ref().map_or(0, |p| p.len());
-        if self.outlines.len() >= 8192 || self.segments + n > 100_000 {
+        if self.outlines.len() >= 1 << 16 || self.segments + n > 1 << 21 {
             self.outlines.clear();
             self.segments = 0;
         }
         self.segments += n;
-        // Se lo quedan la fuente y las órdenes o los sellos que lo usan, que no cuentan lo que ocupa. Cobrarlo desde el
-        // principio movería el corte de las épocas, y con él el dibujo: solo cuenta lo que ninguna página corriente llega
-        // a sacar.
-        let bytes = SEGMENT * n as u64;
-        self.fonts.size += bytes as usize;
+        // Se lo quedan la fuente y las órdenes o los sellos que lo usan, que no cuentan lo que ocupa. Contarlo según sale
+        // movería el corte de las épocas, y con él los bordes que comparten dos órdenes: se cuenta de golpe, cuando ya es
+        // mucho, y cierra una sola época. Hacen falta trece millones de segmentos, y sin repetir letra.
+        let bytes = SEGMENT as usize * n;
+        self.fonts.size += bytes;
         self.drawn += bytes;
-        if self.drawn > super::MAX_USED as u64 {
-            budget.take(bytes)?;
+        if self.drawn > MOST_DRAWN {
+            budget.take(std::mem::take(&mut self.drawn) as u64)?;
         }
         self.outlines.insert((owner, gid), drawn.path.clone());
         Ok(drawn.path)
+    }
+
+    /// Cobra un sello de la fila `y`, que da `work`: como `Budget::spread`, lo de la franja más cargada o la cuarta parte de
+    /// todas.
+    fn pay(&mut self, y: i32, work: u64, budget: &Budget) -> Result<()> {
+        let row = self.rows.entry(y >> 6).or_default();
+        *row += work;
+        self.work += work;
+        let due = (*row).max(self.work / 4).max(self.paid);
+        budget.work(due - std::mem::replace(&mut self.paid, due))
     }
 
     pub(super) fn select(&mut self, owner: usize, m: Matrix) {
@@ -263,9 +314,8 @@ impl Run {
             if path.is_empty() {
                 return Ok(true);
             }
-            let segments = path.len() as u64;
             let Some(s) = Stamp::new(path, m) else { return Ok(false) };
-            budget.work(OUTLINE * segments)?;
+            stamps.pay(y, price(&s.path, &s.fine().1, 1.), budget)?;
             if stamps.cache.len() >= 4096 || stamps.pixels >= 1 << 20 {
                 stamps.cache.clear();
                 stamps.pixels = 0;
@@ -364,6 +414,36 @@ impl Strip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lo que cuesta una letra depende de cuántas aristas salen de sus curvas y de cuánto se cruzan, no de sus operadores.
+    #[test]
+    fn price_follows_edges_and_crossings() {
+        // Curvas que van de un lado a otro de una caja de 27 píxeles, con los puntos de control a `wild`.
+        let draw = |n: usize, wild: f64| {
+            let mut p = Path::new();
+            p.move_to(Point::default());
+            for i in 0..n {
+                let (x, y) = ((i % 30) as f64 * 30., (i % 2) as f64 * wild);
+                p.curve_to(Point { x, y: y + wild }, Point { x: x + 30., y: -wild }, Point { x: x + 30., y });
+            }
+            price(&p, &Matrix::new(0.03, 0., 0., 0.03, 5., 5.), 1.)
+        };
+        assert!(draw(30, 0.1) < 30 * 300);
+        assert!(draw(30, 500.) > 20 * draw(30, 0.1));
+        assert!(draw(1000, 0.1) > 2 * 30 * draw(30, 0.1));
+        assert!(draw(1000, 500.) > 1000 * 45 * HEAVY as u64);
+    }
+
+    /// Los sellos de una línea los saca un solo hilo; los de toda la página se reparten.
+    #[test]
+    fn stamps_pay_for_the_busiest_rows() {
+        let paid = |y: fn(i32) -> i32| {
+            let (mut s, budget) = (Stamps::default(), Budget::new(0, 1 << 20));
+            (0..100).for_each(|i| s.pay(y(i), 100, &budget).unwrap());
+            budget.used().1
+        };
+        assert_eq!((paid(|_| 70), paid(|i| 64 * i)), (10_000, 2500));
+    }
 
     #[test]
     fn exact_subpixel_ink_and_translation() {

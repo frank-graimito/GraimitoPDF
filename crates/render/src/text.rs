@@ -1,6 +1,6 @@
 //! Texto PDF (§9). `Tf` guarda el objeto, no su nombre: se puede heredar en un formulario
 //! con otros recursos. La fuente sólo se abre al mostrar la primera cadena.
-use super::{Blend, Interp, Order, Shape, StrokeStyle, matrix, nums};
+use super::{Blend, Interp, Order, SEGMENT, Shape, StrokeStyle, matrix, nums};
 use crate::color::reading;
 use crate::specks::{Kind, SPECK, Specks};
 use crate::tape::FLAT;
@@ -27,6 +27,8 @@ pub(super) use type3::CharProc;
 const MANY: usize = 1 << 14;
 /// Una fuente de `Fonts`, su espaciado (ver `Tiny`) y lo medido de ella, si sirve.
 type Measured = (usize, [f64; 4], Option<Arc<Tiny>>);
+/// Cómo se pone un texto ilegible: su fuente, su color y el ancho de su trazo.
+type Unreadable = (Arc<Tiny>, gr_base::Rgba, Option<f64>);
 
 /// Letras con trazo que se recuerdan a la vez, de `FLAT` operadores como mucho: al pasarse se olvidan todas.
 const MAX_TURNED: usize = 1 << 10;
@@ -185,7 +187,7 @@ impl Interp<'_> {
         if procs.is_none()
             && size <= if ts.mode == 0 { tiny::TINY } else { 2. * tiny::TINY }
             && em.invert().is_some()
-            && let Some((font, ink, pen)) = self.tiny(owner, &face)
+            && let Some((font, ink, pen)) = self.tiny(owner, &face)?
         {
             for item in items {
                 if let Some(n) = number(item) {
@@ -355,7 +357,7 @@ impl Interp<'_> {
             && !self.layers_hidden()
             && let (owner, face) = self.text.stamps.fonts.open(self.doc, d, self.budget)?
             && face.glyph_name(0).is_none()
-            && let Some((font, ink, pen)) = self.tiny(owner, &face)
+            && let Some((font, ink, pen)) = self.tiny(owner, &face)?
         {
             let (count, cost) = (t.count, t.cost);
             let specks = match t.early {
@@ -391,10 +393,10 @@ impl Interp<'_> {
     }
 
     /// La fuente para texto ilegible, su color y el ancho de su trazo, si el estado gráfico deja ponerlo por lotes.
-    fn tiny(&mut self, owner: usize, face: &Arc<Font>) -> Option<(Arc<Tiny>, gr_base::Rgba, Option<f64>)> {
+    fn tiny(&mut self, owner: usize, face: &Arc<Font>) -> Result<Option<Unreadable>> {
         let gs = &self.gs;
         let ts = &gs.text;
-        let ink = self.speck_ink(&gs.fill, gs.alpha_fill)?;
+        let Some(ink) = self.speck_ink(&gs.fill, gs.alpha_fill) else { return Ok(None) };
         let pen = match ts.mode {
             0 => None,
             2 if self.text.strokes >= MANY
@@ -403,18 +405,19 @@ impl Interp<'_> {
             {
                 Some(gs.line_width).filter(|w| tiny::pen(*w, &gs.ctm) <= tiny::TINY)
             }
-            _ => return None,
+            _ => return Ok(None),
         };
         if ts.mode == 2 && pen.is_none() {
-            return None;
+            return Ok(None);
         }
         let spacing = [ts.scale, ts.rise, ts.char_space, ts.word_space];
         if !self.text.tiny.as_ref().is_some_and(|(f, s, _)| *f == owner && *s == spacing) {
+            self.budget.work(SPACING)?;
             let letters = self.text.stamps.fonts.letters(owner);
             let tiny = letters.map(|l| Arc::new(Tiny::new(face, spacing, l)));
             self.text.tiny = Some((owner, spacing, tiny));
         }
-        Some((self.text.tiny.as_ref()?.2.clone()?, ink, pen))
+        Ok(self.text.tiny.as_ref().and_then(|t| t.2.clone()).map(|font| (font, ink, pen)))
     }
 
     fn glyph(&mut self, path: Arc<Path>, m: Matrix) -> Result<()> {
@@ -431,6 +434,7 @@ impl Interp<'_> {
             let freed = if *epoch == now { 0 } else { 64 * clip.len() as u64 - held };
             self.keep(freed)?;
             self.budget.take(64 * path.len() as u64)?;
+            self.budget.work(COPY * path.len() as u64)?;
             if let Some((clip, held, epoch)) = &mut self.text.clip {
                 clip.append(&path.transform(&ctm));
                 (*held, *epoch) = (*held + freed, now);
@@ -498,10 +502,13 @@ struct Fonts {
     /// Número de la primera de `open`: no se repiten, para que nadie confunda dos fuentes al vaciar esto.
     first: usize,
     size: usize,
+    /// De eso, lo de las que se han usado en texto ilegible: la cinta las retiene hasta que se dibuja.
+    held: usize,
 }
 
 struct Opened {
     font: Arc<Font>,
+    size: usize,
     /// Ya se ha cobrado decidir si se instruye.
     decided: bool,
     /// Lo que se mide para texto ilegible, si se ha pedido y sirve, y las letras ya cobradas.
@@ -526,10 +533,13 @@ impl Fonts {
             let (kept, ((size, lost), font)) = (kept(&loaded) + 4 * key.len() + EXTRA, loaded);
             budget.work(price(size + 4 * key.len() + EXTRA) + lost)?;
             if self.size + kept > MAX_USED {
+                // Que las cuente la cinta: así cierra la época, y se sueltan.
+                budget.take(self.held as u64)?;
                 *self = Self { first: self.first + self.open.len(), ..Self::default() };
             }
             self.size += kept;
-            self.open.push(Opened { font: font?, decided: false, letters: None, paid: [false; 256], procs: None });
+            let (font, paid) = (font?, [false; 256]);
+            self.open.push(Opened { font, size: kept, decided: false, letters: None, paid, procs: None });
             let i = self.first + self.open.len() - 1;
             self.same.insert(key, i);
             i
@@ -547,8 +557,16 @@ impl Fonts {
     }
 
     fn letters(&mut self, i: usize) -> Option<Arc<tiny::Letters>> {
-        let f = self.at(i);
-        f.letters.get_or_insert_with(|| tiny::Letters::new(&f.font)).clone()
+        let f = &mut self.open[i - self.first];
+        if f.letters.is_none() {
+            let new = tiny::Letters::new(&f.font);
+            if new.is_some() {
+                self.size += tiny::Letters::SIZE;
+                self.held += tiny::Letters::SIZE + f.size;
+            }
+            f.letters = Some(new);
+        }
+        f.letters.clone().flatten()
     }
 
     fn procedures(&mut self, doc: &Doc, dict: &Dict, i: usize) -> Option<Arc<type3::Procedures>> {
@@ -559,11 +577,14 @@ impl Fonts {
     /// Cobra las letras ilegibles que salen por primera vez.
     fn measure(&mut self, i: usize, used: impl Iterator<Item = u8>, budget: &Budget) -> Result<()> {
         let Some(letters) = self.letters(i) else { return Ok(()) };
-        let f = self.at(i);
+        let f = &mut self.open[i - self.first];
         for b in used {
             if !std::mem::replace(&mut f.paid[b as usize], true) {
-                let (letter, font) = letters.work(&f.font, b);
+                let (letter, font, segments) = letters.work(&f.font, b);
                 budget.work(letter)?;
+                let bytes = SEGMENT as usize * segments; // `Font` se queda el contorno
+                self.size += bytes;
+                self.held += bytes;
                 if font > 0 && !std::mem::replace(&mut f.decided, true) {
                     budget.work(font)?;
                 }
@@ -578,6 +599,10 @@ const MOST_LETTERS: usize = 1 << 20;
 
 /// Trabajo de poner una letra, aparte de sacar su contorno y de pintarla.
 const LETTER: u64 = 24;
+/// Por tramo de una letra que recorta: colocarlo y copiarlo.
+const COPY: u64 = 1;
+/// Por texto ilegible con otro espaciado que el anterior: su `Tiny` y su lote.
+const SPACING: u64 = 400;
 /// Lo que ocupan, además de sus flujos, las tablas de una fuente abierta.
 const EXTRA: usize = 1 << 14;
 
@@ -653,14 +678,20 @@ fn number(o: &Obj) -> Option<f64> {
     o.as_f64().filter(|n| n.is_finite())
 }
 
-/// Unidades de `Budget` por elemento de una lista de una fuente, y además si es una cita: detrás puede haber otras sesenta.
+/// Unidades de `Budget` por elemento de una lista de una fuente, y por cada cita que hay que seguir para dar con él.
 const ITEM: u64 = 8;
-const CHAIN: u64 = 1000;
+const HOP: u64 = 40;
 
-/// `o`, resuelto. Suma a `lost` lo que cuesta: la misma lista puede servir a miles de fuentes, y cada una la recorre.
+/// `Doc::resolve`, sumando a `lost` lo que cuesta: la misma lista puede servir a miles de fuentes, y cada una la recorre.
 fn look(doc: &Doc, o: &Obj, lost: &mut u64) -> Obj {
-    *lost += ITEM + if matches!(o, Obj::Ref(_)) { CHAIN } else { 0 };
-    doc.resolve(o).unwrap_or_default()
+    let mut o = o.clone();
+    *lost += ITEM;
+    for _ in 0..64 {
+        let Obj::Ref(r) = o else { return o };
+        *lost += HOP;
+        o = doc.get(r).unwrap_or_default();
+    }
+    Obj::Null
 }
 
 fn array<const N: usize>(doc: &Doc, items: &[Obj], lost: &mut u64) -> Option<[f64; N]> {

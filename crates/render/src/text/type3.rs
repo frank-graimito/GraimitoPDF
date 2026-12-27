@@ -21,7 +21,7 @@ pub(super) struct Procedures {
     procs: Obj,
     widths: bool,
     /// El flujo de cada código, si lo tiene, de los que ya han salido.
-    streams: [OnceLock<Option<Ref>>; 256],
+    pub(super) streams: [OnceLock<Option<Ref>>; 256],
 }
 
 /// `o` sin las citas de en medio: la última de ellas. Sigue tantas como `Doc::resolve`.

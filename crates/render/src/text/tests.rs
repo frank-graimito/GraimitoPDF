@@ -405,6 +405,18 @@ fn shared_lists_are_paid_for_by_each_font() {
     let wide = "/Subtype /Type0 /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType2 /W 5 0 R >>]";
     let widths = page(wide, &format!("[{}]", "0 0 9 ".repeat(5000))) - page(wide, "[0 0 9]");
     assert!(widths > 20 * 14_000 * ITEM, "{widths}");
+    // Una lista de citas paga cada salto: detrás de una puede haber sesenta.
+    let chain = |hops: usize| {
+        let mut objects = vec![format!("[0 [{}]]", "6 0 R ".repeat(1000))];
+        objects.extend((1..hops).map(|i| format!("{} 0 R", i + 6)));
+        objects.push("500".into());
+        let shows = (0..20).map(|i| format!("/F{i} 9 Tf (a) Tj ")).collect::<String>();
+        let fonts = (0..20).map(|i| format!("/F{i} << {wide} /X {i} >> ")).collect::<String>();
+        let objects: Vec<_> = objects.iter().map(String::as_str).collect();
+        charged(&document(&format!("/Font << {fonts} >>"), &format!("BT {shows} ET"), &objects))
+    };
+    let hops = chain(51) - chain(1);
+    assert_eq!(hops, 20 * 1000 * 50 * HOP);
 }
 
 /// Sesenta citas hasta cada cosa de una Type 3 se siguen una vez, no en cada letra.
@@ -420,8 +432,16 @@ fn type3_letters_look_up_their_procedure_once() {
     let (mut fonts, d) = (Fonts::default(), dictionary(&doc));
     let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
     let (owner, _) = fonts.open(&doc, &d, &budget).unwrap();
-    let [a, b] = [0; 2].map(|_| fonts.procedures(&doc, &d, owner).unwrap());
-    assert!(Arc::ptr_eq(&a, &b));
+    let procs = fonts.procedures(&doc, &d, owner).unwrap();
+    assert!(Arc::ptr_eq(&procs, &fonts.procedures(&doc, &d, owner).unwrap()));
+    // Los flujos se buscan al dibujar cada código, y se quedan.
+    let page = doc.page(0).unwrap();
+    let res = doc.resolve(&page.resources).unwrap();
+    let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+    it.text.stamps.fonts = fonts;
+    it.run(b"BT /F 9 Tf (aab) Tj ET", res.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
+    let found: Vec<_> = (0..256).filter(|&c| procs.streams[c].get().is_some()).collect();
+    assert_eq!(found, [97, 98]);
 }
 
 /// Una letra ilegible se reparte por las partes de su caja que tienen tinta, y eso cuesta más que leerla.
@@ -431,6 +451,43 @@ fn unreadable_letters_pay_for_their_parts() {
     let page = |size: f64, n| charged(&document(SIMPLE, &format!("BT /F {size} Tf ({}) Tj ET", "B".repeat(n)), &[]));
     let [whole, parts] = [0.3, 0.45].map(|size| (page(size, n) - page(size, 1)) / (n as u64 - 1));
     assert!(whole >= 7 && parts > 5 * whole, "{whole} {parts}");
+    // Un espacio no tiene tinta, pero se recorre igual.
+    let blanks = |n| charged(&document(SIMPLE, &format!("BT /F .45 Tf ({}) Tj ET", " ".repeat(n)), &[]));
+    assert!(blanks(n) - blanks(1) >= 7 * (n as u64 - 1));
+}
+
+/// Texto ilegible con otro espaciado en cada cadena: cada una son otro `Tiny` y otro lote.
+#[test]
+fn unreadable_strings_pay_for_changing_the_spacing() {
+    let page = |step: usize| {
+        let shows = (0..200).map(|i| format!("{:04} Tc (a) Tj ", i * step)).collect::<String>();
+        charged(&document(SIMPLE, &format!("BT /F .45 Tf {shows} ET"), &[]))
+    };
+    assert!(page(1) >= page(0) + 199 * SPACING);
+}
+
+/// La cinta retiene las fuentes del texto ilegible: cuando `Fonts` las suelta, cuentan en la época, con lo medido de ellas.
+#[test]
+fn fonts_of_unreadable_text_are_paid_when_dropped() {
+    let _alone = lock(&FLOOD);
+    let doc = document(SIMPLE, "", &[&stream("", &" ".repeat(4 << 20))]);
+    let charged = |unreadable: bool| {
+        let (mut fonts, budget) = (Fonts::default(), gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK));
+        for i in 0..70 {
+            let text = format!("<</Subtype/TrueType/BaseFont/Q/X {i}/FontDescriptor<</FontFile2 5 0 R>>>>");
+            let Obj::Dict(d) = gr_doc::Lexer::new(text.as_bytes(), 0).object(true).unwrap() else { panic!() };
+            let (owner, _) = fonts.open(&doc, &d, &budget).unwrap();
+            let before = fonts.size;
+            if unreadable {
+                fonts.measure(owner, "a".bytes(), &budget).unwrap();
+                assert!(fonts.size > before + 256 * 200);
+            }
+        }
+        assert!(fonts.first > 0);
+        budget.used().0
+    };
+    assert_eq!(charged(false), 0);
+    assert!(charged(true) > 200 << 20);
 }
 
 /// Las letras que recortan esperan a `ET` fuera de la cinta: cerrar una época no las libera.
@@ -474,6 +531,11 @@ fn letters_drawn_by_one_thread_pay_for_their_outline() {
     assert!(stamps > one + 60 * 480_000, "{one} {stamps}");
     let group = page("/G gs BT /F 20 Tf (aaaaaaaa) Tj ET");
     assert!(group > one + 7 * 480_000, "{one} {group}");
+    let stroked = page("/G gs BT /F 20 Tf 1 Tr (aaaaaaaa) Tj ET");
+    assert!(stroked > one + 7 * 2 * 480_000, "{one} {stroked}");
+    // La que recorta se coloca y se copia, aunque nadie cierre el recorte.
+    let [clip, clips] = ["a", "aaaaaaaa"].map(|s| page(&format!("BT /F 20 Tf 7 Tr ({s}) Tj BT ET")));
+    assert!(clips > clip + 7 * 48_000 * COPY, "{clip} {clips}");
 }
 
 /// Cada fuente abierta guarda los contornos que ha sacado: miles de letras de cien mil tramos son gigas.
@@ -483,7 +545,8 @@ fn outlines_count_as_open_fonts() {
     let doc = document(SIMPLE, "", &[&heavy()]);
     let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
     let mut stamps = run::Stamps::default();
-    for i in 0..200 {
+    let mut opened = Vec::new();
+    for i in 0..300 {
         let text = format!("<</Subtype/Type1/FirstChar 97/Widths[9]/X {i}/FontDescriptor<</Flags 4/FontFile 5 0 R>>>>");
         let Obj::Dict(d) = gr_doc::Lexer::new(text.as_bytes(), 0).object(true).unwrap() else { panic!() };
         let (owner, face) = stamps.fonts.open(&doc, &d, &budget).unwrap();
@@ -492,6 +555,14 @@ fn outlines_count_as_open_fonts() {
         assert!(path.len() > 48_000);
         assert!(40 * path.len() * stamps.fonts.open.len() <= MAX_USED + 40 * path.len(), "{i}");
         // Y los retiene la cinta hasta que se dibujen: a partir de ahí, también se cobran.
-        assert!(budget.used().0 as usize + MAX_USED >= 40 * (i + 1) * path.len(), "{i}");
+        assert!(budget.used().0 as usize + run::MOST_DRAWN >= 40 * (i + 1) * path.len(), "{i}");
+        // Mientras quepan, no se vuelven a sacar.
+        opened.push((owner, face, gid));
+        let before = budget.used();
+        if i == 40 {
+            opened.iter().for_each(|(o, f, g)| assert!(stamps.outline(f, *o, *g, &budget).unwrap().is_some()));
+        }
+        assert_eq!(budget.used(), before);
     }
+    assert!(budget.used().0 > 0);
 }

@@ -39,11 +39,11 @@ struct Glyph {
     edge: f64,
     /// Lo que de `area` cae en cada parte de la caja, por filas.
     parts: [[f64; PARTS]; PARTS],
-    /// Cuántas tienen tinta.
+    /// Cuántas tienen tinta, o una: recorrer un espacio también cuesta.
     inked: u64,
     bounds: Rect,
-    /// Ver `Letters::work`; en unidades de `Budget`.
-    work: (u64, u64),
+    /// Ver `Letters::work`.
+    work: (u64, u64, usize),
 }
 
 /// Área de un contorno en cada parte de su caja, y esta, en unidades del cuerpo.
@@ -109,8 +109,12 @@ impl Letters {
         bytes.then(|| Arc::new(Letters((0..256).map(|_| OnceLock::new()).collect())))
     }
 
-    /// Lo que cuesta medir `b` y, si ha hecho falta, decidir si la fuente se instruye. La mide si no lo está.
-    pub(super) fn work(&self, face: &Font, b: u8) -> (u64, u64) {
+    /// Lo que ocupan.
+    pub(super) const SIZE: usize = 256 * size_of::<OnceLock<Glyph>>();
+
+    /// Lo que cuesta medir `b` y, si ha hecho falta, decidir si la fuente se instruye, en unidades de `Budget`; y los
+    /// operadores de su contorno. La mide si no lo está.
+    pub(super) fn work(&self, face: &Font, b: u8) -> (u64, u64, usize) {
         self.glyph(face, b).work
     }
 
@@ -120,7 +124,7 @@ impl Letters {
             let drawn = g.map(|g| face.drawn(g.gid));
             let (glyph, font) = drawn.as_ref().map_or((0, 0), |d| (d.glyph, d.font));
             let path = drawn.and_then(|d| d.path).unwrap_or_default();
-            let work = (glyph + MEASURE + EDGE * path.len() as u64, font);
+            let work = (glyph + MEASURE + EDGE * path.len() as u64, font, path.len());
             let (parts, bounds) = ink(&path);
             let space = g.is_some_and(|g| face.is_space(g.code));
             Glyph {
@@ -128,7 +132,7 @@ impl Letters {
                 space,
                 area: parts.as_flattened().iter().sum(),
                 edge: length(&path) / 1e3,
-                inked: parts.as_flattened().iter().filter(|&&a| a > 0.0).count() as u64,
+                inked: parts.as_flattened().iter().filter(|&&a| a > 0.0).count().max(1) as u64,
                 parts,
                 bounds,
                 work,

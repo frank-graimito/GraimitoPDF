@@ -1,6 +1,6 @@
 //! Grupo de texto con TK: cada forma sustituye a la anterior en el solape,
 //! pero la cadena entera se funde una sola vez con el fondo de la página.
-use super::{Interp, Shape, run::OUTLINE};
+use super::{Interp, Shape, run};
 use gr_base::{FillRule, IRect, Matrix, Paint, Path, Result, Rgba};
 use gr_comp::{Blend, Group, Layer};
 use std::sync::Arc;
@@ -29,6 +29,8 @@ impl Interp<'_> {
             let bounds = match &mut o.shape {
                 Shape::Fill(_) => o.path.bounds().transform(&o.ctm),
                 Shape::Stroke(style) => {
+                    // El contorno del trazo se saca aquí y al pintarlo: dos lados, las uniones y otra vez.
+                    self.budget.work(run::price(&o.path, &o.ctm, 6.))?;
                     if style.width == 0. {
                         style.width = self.tape.pixel.unwrap_or(1.) / o.ctm.det().abs().sqrt();
                     }
@@ -60,10 +62,10 @@ impl Interp<'_> {
         let alpha = orders[0].blend.alpha;
         let common = orders.iter().all(|o| o.blend.alpha == alpha);
         for o in &*orders {
-            self.budget.work(OUTLINE * o.path.len() as u64)?;
             gr_raster::spent(); // lo de otros no es de esta letra
             let cov = match &o.shape {
                 Shape::Fill(rule) => {
+                    self.budget.work(run::price(&o.path, &o.ctm, 1.))?;
                     let p = o.path.transform(&o.ctm);
                     gr_raster::fill(&p, *rule, p.bounds().pixels(area))?
                 }

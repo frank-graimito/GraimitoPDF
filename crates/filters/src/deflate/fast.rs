@@ -125,61 +125,122 @@ impl Fast {
     }
     #[inline(always)]
     pub(super) fn run<T: From<u8> + Copy>(&self, b: &mut Bits, out: &mut [T], pos: &mut usize, stop: usize) {
-        let Some(end) = b.data.len().checked_sub(16) else { return };
+        let Some(mut lane) = self.lane(b, out, *pos, stop) else { return };
+        while lane.more() && lane.step() {}
+        (b.pos, *pos) = lane.close();
+    }
+
+    /// Dos flujos a la vez: cada símbolo espera al anterior del suyo, y mientras tanto el núcleo adelanta el otro. Se para
+    /// en cuanto uno llega a su tope de `stop` o no puede seguir por aquí, y dice cuáles.
+    #[inline(never)]
+    pub(super) fn both<T: From<u8> + Copy, U: From<u8> + Copy>(
+        [f, g]: [&Fast; 2],
+        [b, c]: &mut [Bits; 2],
+        out: &mut [T],
+        other: &mut [U],
+        [p, q]: [&mut usize; 2],
+        stop: [usize; 2],
+    ) -> [bool; 2] {
+        let (Some(mut x), Some(mut y)) = (f.lane(b, out, *p, stop[0]), g.lane(c, other, *q, stop[1])) else {
+            return [f.lane(b, out, *p, stop[0]).is_none(), g.lane(c, other, *q, stop[1]).is_none()];
+        };
+        let mut stuck = [false; 2];
+        while x.more() & y.more() && stuck == [false; 2] {
+            stuck = [!x.step(), !y.step()];
+        }
+        stuck = [stuck[0] | !x.more(), stuck[1] | !y.more()];
+        (b.pos, *p) = x.close();
+        (c.pos, *q) = y.close();
+        stuck
+    }
+
+    #[inline(always)]
+    fn lane<'a, T>(&'a self, b: &Bits<'a>, out: &'a mut [T], pos: usize, stop: usize) -> Option<Lane<'a, T>> {
+        let end = b.data.len().checked_sub(16)?;
         // Tras `stop` cabe el par más largo, redondeado, y el bloque que se escribe de más.
-        if b.pos / 8 > end || *pos >= stop || out.len().saturating_sub(stop) < 258 + 48 {
-            return;
+        if b.pos / 8 > end || pos >= stop || out.len().saturating_sub(stop) < 258 + 48 {
+            return None;
         }
-        let (Ok(lit), dist) = (<&[u64; 1 << WIDE]>::try_from(&self.lit[..]), &self.dist[..]) else { return };
-        let dm = dist.len() - 1;
-        let mut word = b.peek();
-        let mut left = 64 - (b.pos & 7);
-        let mut cursor = b.pos / 8 + 8;
-        let mut p = *pos;
-        while p < stop && cursor <= end + 8 {
-            // SAFETY: cursor deja ocho bytes de lectura.
-            let next = u64::from_le(unsafe { b.data.as_ptr().add(cursor).cast::<u64>().read_unaligned() });
-            let e = lit[word as usize & ((1 << WIDE) - 1)];
-            let mut used = e as u8 as usize;
-            if e & LITERAL != 0 {
-                // SAFETY: p < stop, y detrás de stop hay sitio de sobra.
-                unsafe {
-                    *out.get_unchecked_mut(p) = T::from((e >> 32) as u8);
-                    *out.get_unchecked_mut(p + 1) = T::from((e >> 40) as u8);
-                }
-                p += (e >> 16) as usize & 3;
-            } else {
-                let mut n = (e >> 48) as usize;
-                let mut d =
-                    (e >> 32) as u16 as usize + (word.wrapping_shr((e >> 8) as u32) & (e >> 16)) as u16 as usize;
-                if n == 0 {
-                    let w = word.wrapping_shr(e as u32);
-                    let far = dist[w as usize & dm];
-                    if e == 0 || far == 0 {
-                        break;
-                    }
-                    n = d - 256;
-                    d = (far >> 32) as usize + (w.wrapping_shr((far >> 8) as u32) & (far >> 16)) as u16 as usize;
-                    used += far as u8 as usize;
-                }
-                if d > p {
-                    break;
-                }
-                if n <= 16 {
-                    // SAFETY: 1 <= d <= p < stop, y detrás de stop hay sitio de sobra.
-                    unsafe { copy_short(out.as_mut_ptr().add(p), d) };
-                } else {
-                    copy_match(out, p, d, n);
-                }
-                p += n;
+        let lit = <&[u64; 1 << WIDE]>::try_from(&self.lit[..]).ok()?;
+        let (word, left, cursor) = (b.peek(), 64 - (b.pos & 7), b.pos / 8 + 8);
+        Some(Lane { lit, dist: &self.dist, data: b.data, end, word, left, cursor, out, pos, stop })
+    }
+}
+
+/// Un flujo en el bucle rápido. Antes de cada [`Lane::step`] hay que mirar [`Lane::more`].
+struct Lane<'a, T> {
+    lit: &'a [u64; 1 << WIDE],
+    dist: &'a [u64],
+    data: &'a [u8],
+    end: usize,
+    word: u64,
+    left: usize,
+    cursor: usize,
+    out: &'a mut [T],
+    pos: usize,
+    stop: usize,
+}
+
+impl<T: From<u8> + Copy> Lane<'_, T> {
+    #[inline(always)]
+    fn more(&self) -> bool {
+        (self.pos < self.stop) & (self.cursor <= self.end + 8)
+    }
+    #[inline(always)]
+    fn close(self) -> (usize, usize) {
+        (self.cursor * 8 - self.left, self.pos)
+    }
+    /// Un símbolo, un par o dos literales. `false`, sin tocar nada, si no está en las tablas.
+    #[inline(always)]
+    fn step(&mut self) -> bool {
+        let (word, p) = (self.word, self.pos);
+        // SAFETY: cursor deja ocho bytes de lectura: `more`.
+        let next = u64::from_le(unsafe { self.data.as_ptr().add(self.cursor).cast::<u64>().read_unaligned() });
+        let e = self.lit[word as usize & ((1 << WIDE) - 1)];
+        let mut used = e as u8 as usize;
+        if e & LITERAL != 0 {
+            // SAFETY: p < stop, y detrás de stop hay sitio de sobra: `more` y `lane`.
+            unsafe {
+                *self.out.get_unchecked_mut(p) = T::from((e >> 32) as u8);
+                *self.out.get_unchecked_mut(p + 1) = T::from((e >> 40) as u8);
             }
-            // Quedan siempre 57..64 bits al entrar y se gastan a lo sumo 48.
-            left -= used;
-            word = (word >> used) | (next << left);
-            cursor += (64 - left) / 8;
-            left = 64 - ((64 - left) & 7);
+            self.pos = p + ((e >> 16) as usize & 3);
+        } else {
+            let mut n = (e >> 48) as usize;
+            let mut d = (e >> 32) as u16 as usize + (word.wrapping_shr((e >> 8) as u32) & (e >> 16)) as u16 as usize;
+            if n == 0 {
+                let w = word.wrapping_shr(e as u32);
+                let far = self.dist[w as usize & (self.dist.len() - 1)];
+                if e == 0 || far == 0 {
+                    return false;
+                }
+                n = d - 256;
+                d = (far >> 32) as usize + (w.wrapping_shr((far >> 8) as u32) & (far >> 16)) as u16 as usize;
+                used += far as u8 as usize;
+            }
+            if d > p {
+                return false;
+            }
+            if n <= 32 && d >= 32 {
+                // Lo normal en un texto. Preguntar además si caben en 16 es una moneda al aire: se copian los 32.
+                // SAFETY: d <= p < stop, detrás de stop hay sitio de sobra y no se pisan.
+                unsafe {
+                    let to = self.out.as_mut_ptr().add(p);
+                    std::ptr::copy_nonoverlapping(to.sub(d), to, 32);
+                }
+            } else if n <= 16 {
+                // SAFETY: 1 <= d <= p < stop, y detrás de stop hay sitio de sobra.
+                unsafe { copy_short(self.out.as_mut_ptr().add(p), d) };
+            } else {
+                copy_match(self.out, p, d, n);
+            }
+            self.pos = p + n;
         }
-        b.pos = cursor * 8 - left;
-        *pos = p;
+        // Quedan siempre 57..64 bits al entrar y se gastan a lo sumo 48.
+        let left = self.left - used;
+        self.word = (word >> used) | (next << left);
+        self.cursor += (64 - left) / 8;
+        self.left = 64 - ((64 - left) & 7);
+        true
     }
 }

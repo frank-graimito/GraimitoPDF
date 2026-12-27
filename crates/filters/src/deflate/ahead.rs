@@ -11,6 +11,7 @@
 //!
 //! Un trozo que no cabe en su memoria se para a medias, pasa por todos los pasos y sigue: así un bloque de
 //! cualquier tamaño, o un flujo sin un solo inicio reconocible, acaba igual aunque vaya en serie.
+use super::fast::Fast;
 use super::parallel::find;
 use super::*;
 use gr_base::{Error, Result, pool, try_vec};
@@ -18,7 +19,7 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// Lo que se espera sacar de cada trozo, y lo que cabe.
-const TARGET: usize = 3 << 20;
+const TARGET: usize = 3 << 19;
 const LIMIT: usize = 2 * TARGET;
 /// Sitio de más tras el límite: un bloque sin comprimir y lo que escribe por delante el bucle rápido.
 const SPARE: usize = 65535 + 1024;
@@ -30,6 +31,10 @@ const MARGIN: usize = 64 << 10;
 const ENOUGH: usize = 6 * STEP + (128 << 10);
 /// Bytes comprimidos por trozo.
 const PIECE: std::ops::RangeInclusive<usize> = (4 << 10)..=(2 << 20);
+/// Al acercarse el final los trozos encogen, para no quedarse esperando a que un núcleo lento acabe uno entero: cada uno
+/// lleva como mucho esta parte de lo que queda, o estos bits.
+const TAIL: usize = 16;
+const LEAST: usize = 1 << 19;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -77,6 +82,22 @@ struct Piece {
     more: bool,
     /// Los datos están mal desde `end`.
     bad: bool,
+}
+
+/// Un trozo a medio inflar.
+struct Flow {
+    piece: Piece,
+    target: usize,
+    /// Por dónde va: la entrada, y la salida contando la ventana.
+    bit: usize,
+    pos: usize,
+    /// Dónde toca mirar si ya está.
+    goal: usize,
+    /// Aún puede haber marcas.
+    marked: bool,
+    over: bool,
+    /// Donde se empezó no había un bloque.
+    lost: bool,
 }
 
 struct Input<'a> {
@@ -149,38 +170,88 @@ impl Buffers {
         }
     }
 
-    /// Infla desde el primer bloque a partir de `from` hasta el primero que acabe en `target` o después.
-    fn guess(&mut self, input: &Input, from: usize, target: usize) -> Result<Option<Piece>> {
+    /// Empieza por el primer bloque a partir de `from`, para acabar en el primero que termine en `target` o después.
+    fn begin(&mut self, input: &Input, from: usize, target: usize) -> Result<Option<Flow>> {
         self.load(input, from / 8, target / 8 + MARGIN)?;
         let Some(start) = find(Bits { data: &self.input, pos: from - self.at * 8 }) else { return Ok(None) };
-        let mut p = Piece { start: start + self.at * 8, ..Piece::default() };
         self.decoder.active = false;
         self.blocks.clear();
         if self.marked.is_empty() {
             room(&mut self.marked, WINDOW)?;
         }
         self.marked[..WINDOW].iter_mut().zip(256..).for_each(|(v, i)| *v = i);
-        let (mut bit, mut pos) = (p.start, WINDOW);
-        loop {
-            if !self.step::<true>(input, &mut bit, &mut pos, usize::MAX)? {
-                return Ok(None);
-            }
-            self.marks = pos - WINDOW;
-            self.size = self.marks;
-            room(&mut self.bytes, pos)?;
-            p.last = self.decoder.last && !self.decoder.active;
-            p.more = !p.last && self.size >= LIMIT;
-            p.end = bit;
-            if p.last || p.more || (!self.decoder.active && bit >= target) {
-                return Ok(Some(p));
-            }
+        let start = start + self.at * 8;
+        let piece = Piece { start, ..Piece::default() };
+        Ok(Some(Flow { piece, target, bit: start, pos: WINDOW, goal: WINDOW, marked: true, over: false, lost: false }))
+    }
+
+    /// Sigue con `f` hasta el siguiente sitio donde mirar si ya está, o un solo símbolo.
+    fn advance(&mut self, input: &Input, f: &mut Flow, one: bool) -> Result<()> {
+        let cap = if one { f.pos + 1 } else { usize::MAX };
+        let ok = if f.marked {
+            self.step::<true>(input, &mut f.bit, &mut f.pos, cap)
+        } else {
+            self.step::<false>(input, &mut f.bit, &mut f.pos, cap.min(WINDOW + LIMIT))
+        }?;
+        if !ok {
+            // Lo que se empezó a ciegas quizá no era un bloque; una vez se sabe todo, son los datos.
+            (f.over, f.lost, f.piece.bad) = (true, f.marked, true);
+        }
+        if one && ok && self.decoder.active && f.pos < f.goal { Ok(()) } else { self.look(f) }
+    }
+
+    /// Lo que hay que mirar cada `STEP` y al acabar un bloque.
+    fn look(&mut self, f: &mut Flow) -> Result<()> {
+        let p = &mut f.piece;
+        self.size = f.pos - WINDOW;
+        p.end = f.bit;
+        p.last = !p.bad && self.decoder.last && !self.decoder.active;
+        p.more = !p.last && self.size >= LIMIT;
+        f.over |= p.last || p.more || (!self.decoder.active && f.bit >= f.target);
+        f.goal = f.pos + STEP;
+        if f.marked {
+            self.marks = self.size;
+            room(&mut self.bytes, f.pos)?;
             // Una ventana sin marcas ya no depende de lo anterior.
-            let tail = &self.marked[pos - WINDOW..pos];
-            if self.marks >= WINDOW && tail.iter().all(|&v| v < 256) {
-                self.bytes[pos - WINDOW..pos].iter_mut().zip(tail).for_each(|(b, &v)| *b = v as u8);
-                return self.plain(input, p, pos, target).map(Some);
+            let tail = &self.marked[f.pos - WINDOW..f.pos];
+            if !f.over && self.marks >= WINDOW && tail.iter().all(|&v| v < 256) {
+                self.bytes[f.pos - WINDOW..f.pos].iter_mut().zip(tail).for_each(|(b, &v)| *b = v as u8);
+                f.marked = false;
             }
         }
+        if f.over {
+            return Ok(());
+        }
+        if f.marked { room(&mut self.marked, f.goal + SPARE) } else { room(&mut self.bytes, f.goal + SPARE) }
+    }
+
+    /// Sigue con los dos hasta que acabe alguno.
+    fn both(two: [&mut Buffers; 2], input: &Input, flows: [&mut Flow; 2]) -> Result<()> {
+        let ([a, b], [f, g]) = (two, flows);
+        while !f.over && !g.over {
+            let mut stuck = [true; 2];
+            if a.decoder.active && b.decoder.active {
+                let fast = [&a.decoder, &b.decoder].map(|d| &d.codes[d.dynamic as usize].0);
+                let mut bits = [(&a.input, a.at, f.bit), (&b.input, b.at, g.bit)]
+                    .map(|(data, at, bit)| Bits { data, pos: bit - at * 8 });
+                let (pos, goal) = ([&mut f.pos, &mut g.pos], [f.goal, g.goal]);
+                stuck = match (f.marked, g.marked) {
+                    (true, true) => Fast::both(fast, &mut bits, &mut a.marked, &mut b.marked, pos, goal),
+                    (true, false) => Fast::both(fast, &mut bits, &mut a.marked, &mut b.bytes, pos, goal),
+                    (false, true) => Fast::both(fast, &mut bits, &mut a.bytes, &mut b.marked, pos, goal),
+                    (false, false) => Fast::both(fast, &mut bits, &mut a.bytes, &mut b.bytes, pos, goal),
+                };
+                (f.bit, g.bit) = (bits[0].pos + a.at * 8, bits[1].pos + b.at * 8);
+            }
+            for (b, f, stuck) in [(&mut *a, &mut *f, stuck[0]), (&mut *b, &mut *g, stuck[1])] {
+                if f.pos >= f.goal {
+                    b.look(f)?;
+                } else if stuck {
+                    b.advance(input, f, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Infla desde `start`, con lo anterior conocido; `resume` si es a mitad de un bloque.
@@ -251,7 +322,13 @@ impl Buffers {
     fn resolve(&mut self) -> &mut [u8] {
         if let Some(table) = self.table.first_chunk::<65536>() {
             let marked = &self.marked[WINDOW.min(self.marked.len())..];
-            self.bytes[WINDOW..WINDOW + self.marks].iter_mut().zip(marked).for_each(|(b, &v)| *b = table[v as usize]);
+            let (bytes, tail) = self.bytes[WINDOW..WINDOW + self.marks].as_chunks_mut::<8>();
+            let (words, rest) = marked[..self.marks].as_chunks::<8>();
+            // De ocho en ocho se escribe una vez y no ocho.
+            for (b, w) in bytes.iter_mut().zip(words) {
+                *b = (0..8).fold(0, |all, k| all | (table[w[k] as usize] as u64) << (8 * k)).to_le_bytes();
+            }
+            tail.iter_mut().zip(rest).for_each(|(b, &v)| *b = table[v as usize]);
         }
         &mut self.bytes[WINDOW..WINDOW + self.size]
     }
@@ -447,7 +524,12 @@ impl<T> State<T> {
             c.stage = Stage::Busy;
             return Some((c.id, task, b));
         }
-        if self.ended || self.next >= bits || role == Role::Consumer {
+        if role == Role::Consumer { None } else { self.start(bits) }
+    }
+
+    /// Empieza otro trozo.
+    fn start(&mut self, bits: usize) -> Option<(usize, Task<T>, Buffers)> {
+        if self.ended || self.next >= bits {
             return None;
         }
         // En un hilo, adelantarse solo es trabajo doble.
@@ -461,7 +543,8 @@ impl<T> State<T> {
         }
         let mut b = self.buffers()?;
         let from = if first { self.bit } else { self.next };
-        self.next = from.saturating_add(self.step).min(bits);
+        let step = self.step.min((bits.saturating_sub(from) / TAIL).max(LEAST));
+        self.next = from.saturating_add(step).min(bits);
         let chunk = self.chunk(self.next);
         let id = chunk.id;
         if !first {
@@ -559,8 +642,8 @@ impl<'a, T: Send> Engine<'a, T> {
             created: 0,
             chained: 0,
             free: Vec::new(),
-            marks: vec![Vec::new(); pool::threads() + 2],
-            spare: 2 * pool::threads().min(16),
+            marks: vec![Vec::new(); 2 * pool::threads() + 2],
+            spare: 3 * pool::threads().min(16),
             next: start,
             step: 2 << 20, // 256 KB; luego, según lo que se infle
             bit: start,
@@ -596,11 +679,18 @@ impl<'a, T: Send> Engine<'a, T> {
                 s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
+            if let Task::Guess(..) = task {
+                let other = s.start(self.bits);
+                drop(s);
+                self.guess([Some((id, task, b)), other]);
+                s = lock(&self.state);
+                continue;
+            }
             drop(s);
             let mut keep = true;
             let joined = matches!(task, Task::Join(..));
             let stage = match task {
-                Task::Guess(from, target) => b.guess(&self.input, from, target).map(Stage::Guessed),
+                Task::Guess(..) => Ok(Stage::Guessed(None)), // ya se ha hecho
                 Task::Known(window, from, target, resume) => {
                     b.known(&self.input, &window, from, target, resume).map(Stage::Known)
                 }
@@ -612,7 +702,7 @@ impl<'a, T: Send> Engine<'a, T> {
             };
             s = lock(&self.state);
             let Some(i) = s.chunks.iter().position(|c| c.id == id) else { return };
-            if let Ok(Stage::Guessed(Some(p)) | Stage::Known(p)) = &stage {
+            if let Ok(Stage::Known(p)) = &stage {
                 s.measure(p, b.size);
             }
             if b.lent && matches!(stage, Ok(Stage::Worked(_))) {
@@ -639,6 +729,43 @@ impl<'a, T: Send> Engine<'a, T> {
             }
             s.chain(self.max_out);
             self.wake.notify_all();
+        }
+    }
+
+    /// Infla a ciegas uno o dos trozos, a la vez (ver [`Fast::both`]).
+    fn guess(&self, tasks: [Option<(usize, Task<T>, Buffers)>; 2]) {
+        let settle = |id: usize, b: Buffers, done: Result<Option<Piece>>| {
+            let mut s = lock(&self.state);
+            if let Ok(Some(p)) = &done {
+                s.measure(p, b.size);
+            }
+            match (done, s.chunks.iter_mut().find(|c| c.id == id)) {
+                (Ok(piece), Some(c)) => (c.stage, c.buffers) = (Stage::Guessed(piece), Some(b)),
+                (Err(e), _) => s.failed = Some(e),
+                _ => {}
+            }
+            s.chain(self.max_out);
+            self.wake.notify_all();
+        };
+        let mut flows = Vec::new();
+        for (id, task, mut b) in tasks.into_iter().flatten() {
+            let Task::Guess(from, target) = task else { continue };
+            match b.begin(&self.input, from, target) {
+                Ok(Some(f)) => flows.push((id, b, f)),
+                none => settle(id, b, none.map(|_| None)),
+            }
+        }
+        while !flows.is_empty() {
+            let done = match &mut flows[..] {
+                [(_, a, f), (_, b, g)] => Buffers::both([a, b], &self.input, [f, g]),
+                [(_, b, f), ..] => b.advance(&self.input, f, false),
+                [] => Ok(()),
+            };
+            // El primero que acaba no espera al otro.
+            while let Some(i) = flows.iter().position(|(_, _, f)| f.over || done.is_err()) {
+                let (id, b, f) = flows.swap_remove(i);
+                settle(id, b, done.clone().map(|()| (!f.lost).then_some(f.piece)));
+            }
         }
     }
 }

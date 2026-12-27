@@ -475,3 +475,31 @@ Sumar esa estimación a partir de todos los cortes, también los oblicuos, empeo
 área a 0,0234 y la diferencia de Ovillo a 0,1442 con 48 sublíneas. Además, con 32 dientes por píxel y un cuarto de tinta
 aún salía 0,216 por truncar todos los bordes en las mismas casillas. Integrando los cortes repetidos sale 0,251 en RGB8
 y los dientes tienen el mismo tono en ambas fases y orientaciones.
+
+## Abismo, tercera vuelta (27-12-2026)
+
+Medianas de vueltas alternadas, en tres tandas con la máquina más o menos ocupada (12 vueltas las dos primeras juntas, 9 la última):
+
+| | 0.1.4 | 0.1.5 + pasar4 + exactos | ahora |
+|---|---|---|---|
+| página 1 a 1008 | 577 / 533 / – ms | 574 / 533 / 486 ms | 539 / 498 / 458 ms |
+| procesador | 3,93 / 3,54 / – s | 3,96 / 3,53 / 3,34 s | 3,84 / 3,52 / 3,28 s |
+| memoria | 493 MB | 499 MB | 480 MB |
+
+Es un 6-7 % menos, con los mismos píxeles. **La meta era 360 ms y no se ha llegado**: son 3,3 s de procesador entre ocho núcleos, cuatro de
+ellos lentos, y ya hay 7,2 trabajando de media. Repartir mejor da como mucho otros 40 ms; lo demás es gastar menos. El 70 % es inflar 550 MB y analizarlos.
+
+- **Análisis**: el precio de un trozo sale de la misma pasada que sus marcas, y el signo más se lee por la vía rápida.
+- **Motas**: la clave y la geometría de cada figura salen de un solo recorrido, y los lotes heredan sus vectores. Los lotes que hace el
+  intérprete son de 4.096 figuras, no de 32.768: al cortar la época se quedaba uno de 15 ms en un solo hilo.
+- **Texto ilegible**: un lote que no se adelantó se hace de 512 en 512 cadenas. Eran 4.095 de letras que van por partes, 12-16 ms en un hilo.
+- **Tinta**: cada hilo suma en su rejilla, sin atómicos, y las filas se piden al tocarlas; al acabar se juntan entre todos. Sin juntarlas quedaban hasta
+  ocho por trazo y eran 30-40 MB más. El tramo corto y recto, que es casi todos, no pregunta cuántos píxeles cruza.
+- **Repaso por muestras**: los cruces se cuentan por fila y van derechos a su sitio, en vez de ordenarse todos juntos; una fila de muestras de un
+  solo color se promedia sin leerla.
+- **Inflar**: las marcas se resuelven de ocho en ocho, los trozos son de 2 MB y encogen al acercarse el final. Si la cadena necesita una memoria y las tienen
+  todas los trozos adelantados, se la quita al último: sin eso, donde el flujo cambia de compresión iba en serie 55-65 ms.
+- **Sin ganancia y retirado**: dos flujos intercalados en cada hilo (14-18 % menos ciclos al inflar solo, nada en el programa entero, y 250 líneas); inflar
+  sin saltos, tabla de 12 bits, tres literales por vuelta; resolver las marcas de 16 en 16; atajo de «la misma figura que antes»; trozos uniformes más
+  pequeños; atómicos compartidos o 256 tareas en la tinta. Las bandas de 32 filas cambian el dibujo con el repaso por franjas.
+- **Sin probar**: inflar el segundo flujo de la página mientras se ejecuta el primero, que es pequeño (unos 5 ms).

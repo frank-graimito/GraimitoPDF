@@ -14,6 +14,8 @@ const SPREAD: usize = 16;
 /// Segmentos por tarea, y cuántas como mucho: cada una cuenta los puntos que tiene delante.
 const TASK: usize = 1 << 15;
 const TASKS: usize = 32;
+/// Filas que se juntan a la vez.
+const TALL: usize = 32;
 /// Un píxel entero en las unidades de un contador, y desde dónde ya no hace falta sumar más.
 const ONE: f64 = 16777216.0;
 const PLENTY: u32 = 1 << 30;
@@ -130,6 +132,33 @@ impl Ink {
         crate::fill::spend(std::mem::take(&mut drops.work));
         lock().push(drops);
         Ok(())
+    }
+
+    /// Junta lo de todas las tareas: hasta que se dibuje, una rejilla y no una por hilo.
+    pub fn finish(&mut self) {
+        let drops = self.drops.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if drops.len() < 2 {
+            return;
+        }
+        let height = self.area.height();
+        let mut rows: Vec<Vec<Vec<u32>>> = vec![Vec::new(); height];
+        for d in drops.drain(1..) {
+            rows.iter_mut().zip(d.cells).filter(|r| !r.1.is_empty()).for_each(|(all, r)| all.push(r));
+        }
+        let cells = &mut drops[0].cells;
+        let jobs: Vec<_> = cells.chunks_mut(TALL).zip(rows.chunks_mut(TALL)).map(Mutex::new).collect();
+        gr_base::pool::run(jobs.len(), |i| {
+            let (cells, rows) = &mut *jobs[i].lock().unwrap_or_else(PoisonError::into_inner);
+            for (sum, rows) in cells.iter_mut().zip(rows.iter_mut()) {
+                for row in rows.drain(..) {
+                    if sum.is_empty() {
+                        *sum = row;
+                    } else {
+                        sum.iter_mut().zip(&row).for_each(|(a, b)| *a = a.saturating_add(*b));
+                    }
+                }
+            }
+        });
     }
 
     /// La cobertura que resulta en `part`, que tiene que estar dentro del área.

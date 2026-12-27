@@ -6,7 +6,7 @@
 //! unión. Esa tinta espera en la banda (`Pending`) hasta que se pinta otra cosa, así que el resultado no
 //! depende de cómo se repartan en lotes, en trozos de contenido o en épocas.
 use crate::interp::Tiny;
-use gr_base::{Coverage, FillRule, IRect, Matrix, Path, Point, Rgba, Seg};
+use gr_base::{Coverage, FillRule, IRect, Matrix, Path, Point, Rgba, Seg, pool};
 use gr_comp::Layer;
 use gr_raster::{Cap, Cell};
 use std::collections::HashMap;
@@ -19,7 +19,9 @@ const MAX_POINTS: usize = 64;
 /// Memoria que se cobra por cada punto y por cada figura o cadena.
 pub(crate) const SPECK: (u64, u64) = (size_of::<Point>() as u64, 24);
 /// Figuras por lote: la unidad de trabajo que se reparte entre los hilos.
-pub(crate) const BATCH: usize = 1 << 15;
+pub(crate) const BATCH: usize = 1 << 12;
+/// Cadenas por tarea al repartir un lote de texto: las letras que se dibujan por partes cuestan mucho más que un punto.
+const STRINGS: usize = 1 << 9;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -124,6 +126,8 @@ type Loose = (i32, i32, Cell);
 /// seguir en los lotes vecinos; las de en medio ya son cobertura.
 pub(crate) struct Dabs {
     head: Vec<Loose>,
+    /// La primera racha de los trozos que siguen, si el lote se hizo a trozos (ver [`Specks::spread`]).
+    more: Vec<Vec<Loose>>,
     /// (x, y, color en `inks`, cobertura).
     body: Vec<(i32, i32, u32, f32)>,
     tail: Vec<Loose>,
@@ -227,24 +231,46 @@ impl Specks {
         sum
     }
 
+    /// Como [`Specks::dabs`], entre varios hilos si son muchas cadenas de un color. Cada trozo es como un lote seguido del
+    /// anterior: [`Pending`] los une igual.
+    pub(crate) fn spread(&self, m: &Matrix, page: IRect) -> Dabs {
+        let n = self.ends.len();
+        if n <= STRINGS || self.inks.len() != 1 || !matches!(self.kind, Kind::Text { .. }) {
+            return self.dabs(m, page);
+        }
+        let parts = pool::map_open(n.div_ceil(STRINGS), |i| self.part(i * STRINGS..n.min((i + 1) * STRINGS), m, page));
+        let whole = parts.into_iter().reduce(|mut all, part| {
+            all.bounds = crate::tape::union(all.bounds, part.bounds);
+            all.more.push(part.head);
+            all
+        });
+        Dabs { work: self.work(), ..whole.unwrap_or_else(|| self.dabs(m, page)) }
+    }
+
     /// Lo que aporta a cada píxel de `page` con la matriz `m`.
     pub(crate) fn dabs(&self, m: &Matrix, page: IRect) -> Dabs {
+        Dabs { work: self.work(), ..self.part(0..self.ends.len(), m, page) }
+    }
+
+    /// Lo que aportan las figuras `figs`; si no son todas, tienen que ser de un solo color.
+    fn part(&self, figs: std::ops::Range<usize>, m: &Matrix, page: IRect) -> Dabs {
         let mut out = Dabs {
             head: Vec::new(),
+            more: Vec::new(),
             body: Vec::new(),
             tail: Vec::new(),
             bounds: IRect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN),
-            work: self.work(),
+            work: 0,
         };
         let mut merger = Merger::default();
         if let Kind::Text { .. } = self.kind {
             // Una cadena ilegible suele caer en un píxel que no ha tocado ninguna.
-            merger.at.reserve(self.ends.len());
+            merger.at.reserve(figs.len());
         }
         let mut stamp = gr_raster::Stamp::default();
         let (mut shape, mut delta, mut small) = (Vec::new(), None, false);
         let b = &mut out.bounds;
-        let mut form = 0;
+        let mut form = self.forms.partition_point(|f| f.0 as usize <= figs.start).saturating_sub(1);
         for (r, &(from, _)) in self.inks.iter().enumerate() {
             let to = self.inks.get(r + 1).map_or(self.ends.len(), |n| n.0 as usize);
             let edge = r == 0 || r + 1 == self.inks.len();
@@ -257,7 +283,7 @@ impl Specks {
                 *b = IRect::new(b.x0.min(x), b.y0.min(y), b.x1.max(x + 1), b.y1.max(y + 1));
                 if union { merger.add(x, y, c) } else { out.body.push((x, y, r as u32, c.coverage())) }
             };
-            for f in from as usize..to {
+            for f in figs.start.max(from as usize)..figs.end.min(to) {
                 let start = if f == 0 { 0 } else { self.ends[f - 1] as usize };
                 let end = self.ends[f] as usize;
                 if let (Some(font), Kind::Text { pen }) = (&self.font, self.kind) {
@@ -394,7 +420,9 @@ impl Pending {
             y1 = y0;
         }
         let (Some(first), Some(last)) = (inks.first(), inks.last()) else { return };
-        self.wait(layer, rows(&d.head, |c| c.1, y0, y1), first.1, &clip);
+        for head in std::iter::once(&d.head).chain(&d.more) {
+            self.wait(layer, rows(head, |c| c.1, y0, y1), first.1, &clip);
+        }
         if inks.len() > 1 {
             self.flush(layer);
             for &(x, y, r, v) in rows(&d.body, |c| c.1, y0, y1) {

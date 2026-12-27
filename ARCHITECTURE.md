@@ -53,6 +53,7 @@ fichero ─ doc ──────────────► render (intérpret
 - **Lectura** (`filters/deflate/ahead.rs`, `render/pieces.rs`): el flujo se infla a trozos en hilos propios, sin barreras, y
   cada trozo se analiza en el hilo que lo acaba, suponiendo dónde empieza el primer operador. El análisis solo vale si ahí
   acababa el trozo anterior; si no, se lee en serie. Mientras, el hilo que llama ejecuta en orden lo ya analizado.
+  Las memorias son contadas: si a la cadena le falta una, se la quita al último trozo inflado a ciegas, que se repetirá.
 - **Análisis** (`render/marks.rs`): un bit por byte y clase (blanco, fin de palabra, punto, letra), de 64 en 64; primero se
   busca el operador y después se leen sus números, de dos en dos.
 - **Suposición** (`Guess` en `pieces.rs`): el que analiza conoce la última matriz, grosor y fuente que dejó el intérprete y
@@ -61,7 +62,8 @@ fichero ─ doc ──────────────► render (intérpret
 - **Épocas** (`render/epochs.rs`, `Canvas` en `tape.rs`): al pasar de 96 MB la cinta se dibuja sobre capas que persisten y se
   vacía. Grupos, máscaras y recortes abiertos siguen en la época siguiente.
 - **Lotes** (`render/specks.rs`, `render/text/tiny.rs`): las figuras, trazos y letras que caben en un píxel se suman con su área exacta y una máscara
-  de 16 × 16 para unir las seguidas del mismo color. Un trazo de miles de tramos finísimos es tinta por píxel (`raster/hair.rs`).
+  de 16 × 16 para unir las seguidas del mismo color. Un trazo de miles de tramos finísimos es tinta por píxel (`raster/hair.rs`):
+  cada hilo suma en su rejilla y al acabar se juntan. `Pending` une los lotes seguidos, así que uno largo de texto se hace a trozos.
 - **Recortes encadenados** (`render/onion.rs`): desde ocho rellenos opacos que tapan enteros su recorte, el recorte pasa a ser
   muestras de 8 × 8 que solo menguan, y cada una recibe el color que tenía al morir.
 - El reparto en trozos e hilos conserva el dibujo (`GRAIMITO_THREADS`): un lote cobra lo mismo que sus figuras una a una, para que la

@@ -771,3 +771,33 @@ fn cached_masks_count_as_nested() {
     assert!(matches!(mask_tower(1000, 1), Err(gr_base::Error::Limit(_))));
     assert!(matches!(mask_tower(28, 2), Err(gr_base::Error::Limit(_))));
 }
+
+#[test]
+fn integrated_crossing_on_a_seam() {
+    // La costura de las dos mitades rojas obliga al repaso de la fila y = 50.
+    let doc = pdf(
+        "",
+        "1 0 0 rg 0 0 100 50.5 re f 0 50.5 100 49.5 re f
+        0 G 8 w [.000001 .000009] 0 d 10 50 m 90 50 l 50 10 m 50 90 l S",
+        &[],
+    );
+    let budget = Budget::new(1 << 30, 1 << 30);
+    let mut tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+    tape.fine = true;
+    let img = Image(tape.replay(100, 100, 1, &budget).unwrap());
+    for y in [49, 50] {
+        assert_eq!(img.at(50, y), [207, 0, 0]);
+    }
+}
+
+#[test]
+fn integrated_parallel_seam_uses_one_tint() {
+    // La costura cae a menos de media muestra del borde del píxel. Todas las muestras
+    // caen en el mismo brazo, pero su área es algo menor que la de una pasada.
+    let doc = pdf("", "0 G 8 w [.000001 .000001] 0 d 10 46.04 m 90 46.04 l S 10 54.04 m 90 54.04 l S", &[]);
+    let budget = Budget::new(1 << 30, 1 << 30);
+    let mut tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+    tape.fine = true;
+    let img = Image(tape.replay(100, 100, 1, &budget).unwrap());
+    assert_eq!(img.at(50, 50), img.at(50, 51));
+}

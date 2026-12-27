@@ -8,8 +8,9 @@ const MAX_MARKED: usize = 4096;
 /// Grupos dentro de grupos, por referencias y por expresiones: lo que pase de aquí se da por visible.
 const MAX_NESTED: usize = 32;
 const MAX_OCGS: usize = 1 << 16;
-/// Trabajo de mirar un grupo o un paso de una expresión.
+/// Trabajo de mirar un grupo o un paso de una expresión, y de leer una pertenencia: escrita en línea, no se recuerda.
 const LOOK: u64 = 16;
+const READ: u64 = 48;
 
 /// Lo que no se puede leer se ve; quedarse sin presupuesto es de la página.
 fn or_seen(visible: Result<bool>) -> Result<bool> {
@@ -187,6 +188,7 @@ impl Interp<'_> {
     }
 
     fn ocmd_visible(&mut self, dict: &Dict) -> Result<bool> {
+        self.budget.work(READ)?;
         if let Some(ve) = dict.get(b"VE") {
             return self.ve_visible(ve);
         }

@@ -278,6 +278,17 @@ mod tests {
         }
     }
 
+    /// Una pertenencia escrita en línea se vuelve a leer cada vez: no tiene número por el que recordarla.
+    #[test]
+    fn inline_memberships_are_paid() {
+        let spans = |tag: &str| {
+            let one = format!("/{tag} <</Type/OCMD/OCGs 5 0 R>> BDC EMC ");
+            work(&["<</Type/OCG>>".into()], "", &one.repeat(500))
+        };
+        let (seen, other) = (spans("OC"), spans("XX"));
+        assert!(seen >= other + 500 * 48, "{seen} {other}");
+    }
+
     #[test]
     fn graphics_states_pay_for_their_lists() {
         for list in [format!("/D[[{}]0]", "1 ".repeat(5000)), format!("/BM[{}]", "/Nada ".repeat(5000))] {

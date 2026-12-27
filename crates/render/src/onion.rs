@@ -287,7 +287,7 @@ impl Onion {
         for (_, color, cov, order) in std::mem::take(&mut self.few) {
             self.id = None;
             if let Some(order) = order {
-                layer.label(order as usize, None);
+                layer.label(order as usize, false);
             }
             gr_comp::paint(layer, &Coverage::full(cov.area), Some(&cov), &Solid(color), &gr_comp::Blend::default())?;
         }

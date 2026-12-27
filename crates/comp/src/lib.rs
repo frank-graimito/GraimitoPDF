@@ -149,7 +149,7 @@ pub struct Layer {
     back_black: Vec<f32>,
     knockout: bool,
     tracker: Option<track::Shared>,
-    label: Option<(u32, Option<f32>)>,
+    label: Option<(u32, bool)>,
     /// Mientras se apunta, un bit por píxel: los que ha pintado `dab` o un `paint` sin etiqueta. De esa
     /// pintura no se sabe a qué figura pertenece.
     dabs: Vec<u64>,

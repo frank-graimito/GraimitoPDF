@@ -25,8 +25,7 @@ pub use hair::Ink;
 pub use masks::{Masks, groups, masks};
 pub use samples::{GRID, Samples};
 pub use stroke::{
-    Cap, Join, StrokeStyle, Turn, alone, pieces, stroke, stroke_outline, stroke_parts, stroke_rows, stroke_with_tint,
-    wide_outline,
+    Cap, Join, StrokeStyle, Turn, alone, pieces, stroke, stroke_outline, stroke_parts, stroke_rows, wide_outline,
 };
 pub use tiny::{Cell, Dab, Stamp, line_outline};
 

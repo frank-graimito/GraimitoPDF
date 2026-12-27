@@ -75,43 +75,25 @@ const LEAST: f64 = 1e-3;
 /// Los guiones de periodo muy inferior al píxel se integran: la cobertura del trazo continuo por la parte pintada del
 /// periodo, remates incluidos. Lo decide cada segmento comparando su periodo en dispositivo con el píxel.
 pub fn stroke(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Result<Coverage> {
-    stroke_with_tint(path, style, ctm, area).map(|(c, _)| c)
-}
-
-/// Como [`stroke`], con la cobertura de una pasada integrada en el interior del trazo, si la hay.
-pub fn stroke_with_tint(
-    path: &Path,
-    style: &StrokeStyle,
-    ctm: &Matrix,
-    area: IRect,
-) -> Result<(Coverage, Option<f32>)> {
     let o = outline(path, style, ctm, area, Some(area.y0..area.y1), true)?;
     let before = super::spent();
     let c = cover(&o, area);
     let wait = if o.turn.is_some() { WAIT } else { 1 };
     super::fill::spend(before + wait * (DASH * o.solid.len() as u64 + super::spent()));
-    Ok((c?, (!o.faint.is_empty()).then_some(o.alpha as f32)))
+    c
 }
 
 /// La cobertura de los guiones sueltos más la de los integrados.
 fn cover(o: &Outline, area: IRect) -> Result<Coverage> {
-    let mut passes = o.faint.iter();
-    let Some((_, first)) = passes.next() else {
+    if o.faint.is_empty() {
         return fill(&o.solid, FillRule::NonZero, area);
-    };
-    let mut c = fill(first, FillRule::NonZero, area)?;
-    scale(&mut c, o.alpha as f32)?;
-    // Las paralelas en fase y el interior de los giros ya están unidos por la regla no nula.
-    // En otra dirección se cubre en promedio la misma fracción de lo que quedó libre.
-    for (_, pass) in passes {
-        let next = fill(pass, FillRule::NonZero, area)?;
-        c = join(&c, &next, |a, b| a + (1.0 - a) * o.alpha * b)?;
     }
+    let mut c = fill(&o.faint, FillRule::NonZero, area)?;
+    scale(&mut c, o.alpha as f32)?;
     if o.solid.is_empty() {
         return Ok(c);
     }
-    // Sin pasar de 1: las dos partes del trazo son contiguas, no se pisan salvo en cruces.
-    join(&c, &fill(&o.solid, FillRule::NonZero, area)?, |p, q| (p + q).min(1.0))
+    sum(&c, &fill(&o.solid, FillRule::NonZero, area)?)
 }
 
 /// Contorno del trazo en espacio de dispositivo, para rellenar con la regla no nula. `area` solo sirve para no
@@ -172,17 +154,11 @@ pub fn wide_outline(path: &Path, style: &StrokeStyle, ctm: &Matrix) -> u64 {
 }
 
 /// Las piezas de [`stroke`], para quien necesite saber dónde cae cada una: el contorno de lo que se pinta entero, el
-/// de los tramos cuyos guiones se integran y la parte pintada de su periodo. Este factor corresponde a una pasada.
-/// Donde se cruzan varias, la cobertura de [`stroke`] ya tiene en cuenta lo que tapa cada una.
+/// de los tramos cuyos guiones se integran y la parte pintada de su periodo. La cobertura de `stroke` es la primera
+/// más la segunda por ese factor.
 pub fn stroke_parts(path: &Path, style: &StrokeStyle, ctm: &Matrix, area: IRect) -> Result<(Path, Path, f64)> {
     let o = outline(path, style, ctm, area, None, true)?;
-    let mut passes = o.faint.into_iter().map(|(_, p)| p);
-    let mut faint = passes.next().unwrap_or_default();
-    for pass in passes {
-        super::fill::spend(EDGE * pass.len() as u64);
-        faint.append(&pass);
-    }
-    Ok((o.solid, faint, o.alpha))
+    Ok((o.solid, o.faint, o.alpha))
 }
 
 fn scale(c: &mut Coverage, k: f32) -> Result<()> {
@@ -202,8 +178,8 @@ fn scale(c: &mut Coverage, k: f32) -> Result<()> {
     Ok(())
 }
 
-/// `f` de lo que cubren las dos en cada píxel.
-fn join(a: &Coverage, b: &Coverage, f: impl Fn(f64, f64) -> f64) -> Result<Coverage> {
+/// Suma sin pasar de 1: las dos partes del trazo son contiguas, no se pisan salvo en cruces.
+fn sum(a: &Coverage, b: &Coverage) -> Result<Coverage> {
     let w = a.area.width();
     let (mut p, mut q) = (gr_base::try_vec(w, 0.0f32)?, gr_base::try_vec(w, 0.0f32)?);
     let mut rows = crate::exact::Rows::default();
@@ -215,11 +191,10 @@ fn join(a: &Coverage, b: &Coverage, f: impl Fn(f64, f64) -> f64) -> Result<Cover
     };
     for y in a.area.y0..a.area.y1 {
         if !(a.row(y).is_empty() && b.row(y).is_empty()) {
-            super::fill::spend(8 * w as u64);
             a.dense_row(y, a.area.x0, &mut p);
             b.dense_row(y, a.area.x0, &mut q);
             for (x, (p, q)) in p.iter().zip(&q).enumerate() {
-                rows.run(x, 1, f(*p as f64, *q as f64));
+                rows.run(x, 1, (*p as f64 + *q as f64).min(1.0));
             }
         }
         rows.end()?;
@@ -285,40 +260,14 @@ impl Piece {
 
 struct Outline {
     solid: Path,
-    faint: Vec<(Point, Path)>,
+    faint: Path,
     alpha: f64,
     turn: Turn,
 }
 
 impl Outline {
-    /// Una pasada por dirección, manteniendo juntos los dos lados de cada giro. La tangente
-    /// inicial identifica al subtrazado completo, incluso si se repite con curvas o cerrado.
-    /// Para acotar los barridos, a partir de ocho direcciones se usa la más cercana.
-    fn pass(&mut self, t: Point) -> &mut Path {
-        let mut best = (f64::INFINITY, 0);
-        for (i, (other, _)) in self.faint.iter().enumerate() {
-            let sin = cross(t, *other).abs();
-            if sin < best.0 {
-                best = (sin, i);
-            }
-        }
-        super::fill::spend(8 * self.faint.len() as u64);
-        let i = if best.0 > 1e-10 && self.faint.len() < 8 {
-            self.faint.push((t, Path::new()));
-            self.faint.len() - 1
-        } else {
-            best.1
-        };
-        &mut self.faint[i].1
-    }
-
-    fn faint_len(&self) -> usize {
-        self.faint.iter().map(|(_, p)| p.len()).sum()
-    }
-
     /// Con `n` tramos y operadores, ¿sigue cabiendo? Desde [`ALONE`] espera su turno.
     fn room(&mut self, n: usize) -> Result<()> {
-        let n = n + self.faint_len();
         if n > MOST {
             return Err(Error::Limit("tamaño del trazo"));
         }
@@ -338,13 +287,13 @@ fn outline(
     rows: Option<Range<i32>>,
     fine: bool,
 ) -> Result<Outline> {
+    let mut o = Outline { solid: Path::new(), faint: Path::new(), alpha: 0.0, turn: None };
     if !style.width.is_finite() || ![ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f].iter().all(|v| v.is_finite()) {
         return Err(Error::Syntax("trazo no finito"));
     }
     // La línea más fina es una pluma de 1 px en dispositivo; los guiones siguen midiéndose en usuario.
     let thin = style.width == 0.0;
     let (pen, hw) = if thin { (Matrix::IDENTITY, 0.5) } else { (*ctm, 0.5 * style.width.abs()) };
-    let mut o = Outline { solid: Path::new(), faint: Vec::new(), alpha: 0.0, turn: None };
     let Some(_) = pen.invert() else { return Ok(o) }; // CTM singular: el trazo no tiene área
     let moved;
     let path = if thin {
@@ -357,7 +306,6 @@ fn outline(
     let big = stretch(&pen);
     let tol = TOL / big;
     let dash = unit_of.and_then(|m| Dash::new(style, m, hw, if thin { stretch(ctm) } else { 1.0 }, big));
-    o.alpha = dash.as_ref().map_or(0.0, |d| d.alpha);
     let turn = 2.0 * (1.0 - (tol / hw).min(1.0)).acos();
     let nib = Nib {
         hw,
@@ -428,9 +376,7 @@ fn outline(
     let mut run = Run::new(nib);
     // Lo sacado hasta ahora: sin guiones se dibuja ya; con ellos espera al final del subtrazado.
     let flow = |pieces: &mut Vec<Piece>, run: &mut Run, o: &mut Outline| {
-        if integrate && !pieces.is_empty() {
-            pieces.drain(..).for_each(|p| run.lay(&p, o));
-        } else if !dashed {
+        if !dashed {
             pieces.drain(..).for_each(|p| run.push(&p, &mut o.solid));
         }
         run.trim(&rows, false);
@@ -445,15 +391,10 @@ fn outline(
                 match &dash {
                     Some(d) if dashed => d.apply(pieces, at, closed, run, area, &rows, fine, o)?,
                     _ => {
-                        let out = if integrate {
-                            o.pass(run.first.map_or(Point { x: 1., y: 0. }, |p| p.ta))
-                        } else {
-                            &mut o.solid
-                        };
                         if run.first.is_none() && style.cap == Cap::Round {
-                            run.dot(at, None, out);
+                            run.dot(at, None, &mut o.solid);
                         }
-                        run.end(closed, style.cap, out);
+                        run.end(closed, style.cap, &mut o.solid);
                     }
                 }
             }
@@ -527,10 +468,16 @@ fn outline(
         (cur, drawn) = (to, true);
     }
     finish(&mut pieces, &mut run, start, drawn, false, &mut o)?;
-    let spent = PIECE * made as u64 + EDGE * (o.solid.len() + o.faint_len()) as u64;
+    let spent = PIECE * made as u64 + EDGE * (o.solid.len() + o.faint.len()) as u64;
     super::fill::spend(if o.turn.is_some() { WAIT * spent } else { spent });
     if run.arcs.get() > ARCS {
         return Err(Error::Limit("arcos del trazo"));
+    }
+    if integrate {
+        std::mem::swap(&mut o.solid, &mut o.faint);
+    }
+    if let Some(d) = &dash {
+        o.alpha = d.alpha;
     }
     Ok(o)
 }
@@ -669,8 +616,6 @@ struct Run {
     back: f64,
     /// Puntos de arco gastados.
     arcs: Cell<usize>,
-    /// Primer tramo de la línea, si [`Run::lay`] la ha cortado.
-    start: Option<Piece>,
 }
 
 impl Run {
@@ -687,7 +632,6 @@ impl Run {
             hubs: Vec::new(),
             back: 0.0,
             arcs: Cell::new(0),
-            start: None,
         }
     }
 
@@ -783,25 +727,6 @@ impl Run {
         self.fan.clear();
         self.hubs.clear();
         self.back = 0.0;
-    }
-
-    /// Un tramo de guiones integrados, en la pasada de la dirección en que empezó. Donde la línea gira de golpe más de 60° empieza
-    /// otra: los guiones de los dos lados caen en sitios distintos, y se tapan como los de cualquier cruce.
-    fn lay(&mut self, p: &Piece, o: &mut Outline) {
-        if let (Some(first), Some(q)) = (self.first, self.prev)
-            && !p.smooth
-            && o.alpha < 1.0
-            && dot(first.ta, p.ta) < 0.5
-        {
-            let pass = o.pass(first.ta);
-            self.flush(pass);
-            self.whole = false;
-            self.joint(&q, p, true, pass);
-            self.start.get_or_insert(first);
-            (self.first, self.prev) = (None, None);
-        }
-        let t = self.first.map_or(p.ta, |f| f.ta);
-        self.push(p, o.pass(t));
     }
 
     fn push(&mut self, p: &Piece, out: &mut Path) {
@@ -971,11 +896,9 @@ impl Run {
 
     fn end(&mut self, closed: bool, cap: Cap, out: &mut Path) {
         self.flush(out);
-        let start = self.start.take();
         let (Some(first), Some(last)) = (self.first.take(), self.prev.take()) else { return };
         if closed {
-            self.whole &= start.is_none();
-            self.joint(&last, &start.unwrap_or(first), true, out);
+            self.joint(&last, &first, true, out);
             return;
         }
         // Un remate redondo es el disco entero: con segmentos más cortos que su radio asoma también por detrás.
@@ -1201,11 +1124,10 @@ impl Dash {
         let faint: Vec<bool> = (0..pieces.len()).map(is_faint).collect();
         for i in 0..pieces.len() {
             if faint[i] {
-                run.lay(&pieces[i], o);
+                run.push(&pieces[i], &mut o.faint);
                 if i + 1 == pieces.len() || !faint[i + 1] {
                     let ring = closed && i + 1 == pieces.len() && faint.iter().all(|f| *f);
-                    let pass = o.pass(run.first.map_or(pieces[i].ta, |p| p.ta));
-                    run.end(ring, Cap::Butt, pass);
+                    run.end(ring, Cap::Butt, &mut o.faint);
                 }
             }
         }

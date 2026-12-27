@@ -193,17 +193,16 @@ struct Drops {
 }
 
 impl Drops {
+    #[inline(always)]
     fn put(&mut self, x: i64, y: i64, ink: f64) {
-        let (x, y) = (x.saturating_sub(self.area.x0 as i64), y.saturating_sub(self.area.y0 as i64));
-        if x >= 0 && y >= 0 && (x as usize) < self.area.width() && (y as usize) < self.area.height() {
-            let row = &mut self.cells[y as usize];
-            if row.is_empty() {
-                row.resize(self.area.width(), 0);
-            }
-            let c = &mut row[x as usize];
-            if *c < PLENTY {
-                *c += (ink.min(1.0) * ONE + 0.5) as u32;
-            }
+        // Lo de antes del área da un número enorme: tampoco está.
+        let (x, y) = (x.wrapping_sub(self.area.x0 as i64) as usize, y.wrapping_sub(self.area.y0 as i64) as usize);
+        let Some(row) = self.cells.get_mut(y) else { return };
+        if row.is_empty() {
+            row.resize(self.area.width(), 0);
+        }
+        if let Some(c) = row.get_mut(x) {
+            *c += if *c < PLENTY { (ink.min(1.0) * ONE + 0.5) as u32 } else { 0 };
         }
     }
 

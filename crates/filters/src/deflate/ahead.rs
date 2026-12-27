@@ -559,7 +559,10 @@ pub(super) fn inflate_beside<T: Send>(
 ) -> Result<Option<(Option<usize>, u64)>> {
     let Some(engine) = Engine::new(len, &read, max_out)? else { return Ok(None) };
     std::thread::scope(|scope| {
-        let worker = || engine.run(Role::Worker, &work, |_, _, _| true);
+        let worker = || {
+            pool::awaited();
+            engine.run(Role::Worker, &work, |_, _, _| true)
+        };
         let started = (0..pool::threads())
             .filter(|_| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, worker).is_ok())
             .count();

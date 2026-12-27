@@ -180,6 +180,7 @@ fn paper(len: usize) -> Option<std::thread::JoinHandle<Vec<u8>>> {
         return None;
     }
     let make = move || {
+        gr_base::pool::awaited();
         let mut out = Vec::<u8>::new();
         if out.try_reserve_exact(len).is_ok() {
             warm(out.spare_capacity_mut());

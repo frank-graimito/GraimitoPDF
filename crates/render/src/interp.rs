@@ -753,6 +753,7 @@ impl<'a> Interp<'a> {
         let outer = self.stack_at;
         let r = std::thread::scope(|scope| {
             let thread = std::thread::Builder::new().stack_size(STACK.1).spawn_scoped(scope, || {
+                pool::awaited();
                 self.stack_at = (here(), STACK.1 - STACK_SPARE);
                 f(self)
             });

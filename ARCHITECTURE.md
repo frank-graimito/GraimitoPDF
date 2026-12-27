@@ -31,6 +31,7 @@ fichero ─ doc ──────────────► render (intérpret
 - **`pool::run/map`**: hilos persistentes; anidado se ejecuta en serie. `map_open` sí reparte dentro de otro reparto, para pocas tareas de tamaños
   muy distintos. `beside` va haciendo en los hilos libres lo que apunte el que interpreta: es solo un adelanto, y **no puede cambiar ni el
   dibujo, ni el error, ni lo que se cobra**. Quien espera ayuda solo en lo que cuelga de su propio reparto.
+  `awaited` le dice a macOS que alguien espera a ese hilo; no se hereda, así que la llama cada hilo que lee o dibuja al empezar.
 - **`Budget`**: memoria y trabajo contados por página. Una unidad es nanosegundo y medio. Los códecs (`*_counted`) dicen los
   nanosegundos que han costado, salga o no la imagen, y `Loader::pay` los cobra una vez por imagen, sin mirar qué hilo la leyó.
   Una función cuesta lo que ejecuta en 256 puntos fijos (`Function::weigh`), y una pintura, lo que diga `Paint::cost`.

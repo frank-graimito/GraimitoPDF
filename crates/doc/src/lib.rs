@@ -39,8 +39,6 @@ const MAX_XREF: u64 = 512 << 20;
 const MAX_LOADS: u64 = 4 << 30;
 /// Lo que cuesta en ese trabajo un valor leído: interpretarlo y, sobre todo, la memoria que retiene.
 const VALUE: u64 = 64;
-/// Lo que cuesta mirar si un objeto está en una sección de la xref: hay que preguntarles una a una.
-const SEEK: u64 = 128;
 /// Parte de lo que cuesta un objeto que se paga si solo se mira y se suelta (`peek`): lo que se tarda.
 const GLANCE: u64 = 4;
 /// Y además, por valor, si el documento va cifrado: cada cadena lleva su propia clave.
@@ -124,6 +122,8 @@ impl Drop for Turn<'_> {
 pub struct Doc {
     data: Data,
     sections: Vec<Section>,
+    /// Lo que cuesta buscar un objeto en `sections`, en nanosegundos: hay que preguntarles una a una.
+    seek: u64,
     /// Si existe, sustituye a `sections`.
     scan: OnceLock<Scan>,
     /// Objetos que viven dentro de object streams, cuando hubo que reconstruir.
@@ -162,6 +162,7 @@ impl Doc {
         let mut doc = Doc {
             data,
             sections: Vec::new(),
+            seek: 0,
             scan: OnceLock::new(),
             inner: OnceLock::new(),
             trailer: Arc::default(),
@@ -196,6 +197,7 @@ impl Doc {
         let trailer = self.scan().trailer.clone();
         self.trailer = trailer.ok_or(Error::Syntax("no es un PDF: ni xref ni catálogo"))?;
         self.sections.clear();
+        self.seek = 0;
         *lock(&self.cache) = Default::default();
         Ok(())
     }
@@ -227,6 +229,7 @@ impl Doc {
             if self.sections.is_empty() {
                 self.trailer = dict.clone();
             }
+            self.seek += section.seek();
             self.sections.push(section);
             next = dict.int(b"Prev");
         }
@@ -354,8 +357,7 @@ impl Doc {
 
     /// Lo que se paga por mirar un objeto que costó `work`. Buscarlo cuesta lo mismo que si se guarda.
     fn glance(&self, work: u64) -> u64 {
-        let seek = SEEK * self.sections.len() as u64;
-        seek + work.saturating_sub(seek) / GLANCE
+        self.seek + work.saturating_sub(self.seek) / GLANCE
     }
 
     /// El objeto, si está en caché, pagado: entero si esta página se lo queda (`keep`). Con `follow`, el final de su
@@ -469,7 +471,7 @@ impl Doc {
     /// Lee el objeto, sumando a `work` lo que cuesta. Su object stream se cobra aparte.
     fn load(&self, num: u32, work: &mut u64) -> Result<Cached> {
         self.check()?;
-        *work += VALUE + SEEK * self.sections.len() as u64;
+        *work += VALUE + self.seek;
         let mut stm = 0;
         let (obj, weight) = self.read(num, &mut stm, work)?;
         Ok(Cached { obj, weight, work: 0, stm, page: self.payer(), end: None })
@@ -561,6 +563,7 @@ impl Doc {
 
     /// Valor de `N G obj ENTERO`, sin pasar por `get`: una /Length indirecta no puede arrastrar más cargas.
     fn direct_int(&self, r: Ref, work: &mut u64) -> Option<usize> {
+        *work += self.seek;
         let Some(Entry::At(pos)) = self.lookup(r.num) else { return None };
         let mut lx = Lexer::new(&self.data, pos);
         let id = lx.header();
@@ -605,6 +608,7 @@ impl Doc {
     }
 
     fn read_objstm(&self, num: u32, max_out: usize, work: &mut u64) -> Result<Option<ObjStm>> {
+        *work += self.seek;
         // Un object stream no puede estar dentro de otro: así no hay cadena que seguir.
         if !matches!(self.lookup(num), Some(Entry::At(_))) {
             return Ok(None);
@@ -804,14 +808,35 @@ pub(crate) mod tests {
         assert_eq!(build(64).resolve(&first), Ok(Obj::Null));
     }
 
-    /// Mirar un objeto cuesta preguntar a todas las secciones, se guarde o no.
+    /// Mirar un objeto cuesta preguntar a todas las secciones, se guarde o no, y su /Length otro tanto. Una sección
+    /// corriente cuesta seis nanosegundos; con miles de tramos no cabe en la caché del procesador.
     #[test]
     fn every_section_is_paid() {
-        let mut d = packed(&[], &[]);
-        d.sections.extend((0..500).map(|_| Section::Table { subs: Vec::new(), stream: None }));
-        d.spent.store(0, Relaxed);
-        assert_eq!(d.peek(Ref { num: 77, r#gen: 0 }), Ok(Obj::Null));
-        assert!(d.spent.load(Relaxed) > 500 * SEEK);
+        let build = |subs: &str| {
+            let mut pdf = b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 1>>endobj \
+                3 0 obj<</Length 4 0 R>>stream\n\nendstream endobj 4 0 obj 0 endobj "
+                .to_vec();
+            let at = |n: usize| pdf.windows(7).position(|w| w == format!("{n} 0 obj").as_bytes()).unwrap();
+            let all: String = (1..5).map(|n| format!("{:010} 00000 n \n", at(n))).collect();
+            let mut prev = pdf.len();
+            pdf.extend(format!("xref\n1 4\n{all}trailer<</Root 1 0 R>>\n").bytes());
+            for _ in 0..500 {
+                let next = pdf.len();
+                pdf.extend(format!("xref\n{subs}trailer<</Root 1 0 R/Prev {prev}>>\n").bytes());
+                prev = next;
+            }
+            pdf.extend(format!("startxref\n{prev}\n%%EOF").bytes());
+            Doc::from_bytes(pdf).unwrap()
+        };
+        let cost = |d: &Doc, num: u32| {
+            d.spent.store(0, Relaxed);
+            assert!(d.peek(Ref { num, r#gen: 0 }).is_ok());
+            d.spent.load(Relaxed)
+        };
+        let (few, many) = (build("9 0\n"), build(&"9 0\n".repeat(2600)));
+        assert!((500 * 6..500 * 7).contains(&cost(&few, 77)));
+        assert!(cost(&many, 77) > 500 * 128);
+        assert!(cost(&many, 3) - cost(&few, 3) > 500 * 128);
     }
 
     /// Un árbol sin /Count cuyos nodos comparten una lista enorme de lo que no son hijos.

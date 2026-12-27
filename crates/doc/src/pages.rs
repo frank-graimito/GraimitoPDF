@@ -2,7 +2,7 @@
 use crate::lex::{is_delim, is_space};
 use crate::obj::{Dict, Obj, Ref};
 use crate::xref::Entry;
-use crate::{Doc, Lexer, MAX_OBJSTM, SEEK, Token, lock};
+use crate::{Doc, Lexer, MAX_OBJSTM, Token, lock};
 use gr_base::{Error, Rect, Result, pool, try_vec};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -408,7 +408,7 @@ impl Doc {
             let os = self.read_objstm(streams[i], MAX_DIGESTED, &mut work);
             total.fetch_add(work, Relaxed);
             let Ok(Some(os)) = os else { return };
-            let seek = SEEK * (self.sections.len() * os.index.len()) as u64;
+            let seek = self.seek * os.index.len() as u64;
             if os.data.len() >= MAX_DIGESTED || total.fetch_add(seek, Relaxed) + seek > MAX_DIGEST.1 {
                 return;
             }

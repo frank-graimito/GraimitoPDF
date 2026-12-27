@@ -79,6 +79,13 @@ impl Section {
 }
 
 impl Section {
+    /// Lo que cuesta un `lookup`, en nanosegundos: seis, y lo que se va en traer de la memoria los tramos si son miles.
+    pub(crate) fn seek(&self) -> u64 {
+        let (Section::Table { subs, .. } | Section::Stream { subs, .. }) = self;
+        let stream = if let Section::Table { stream: Some(s), .. } = self { s.seek() } else { 0 };
+        6 + (subs.len() as u64 / 20).min(128) + stream
+    }
+
     /// Uno más que el mayor número de objeto.
     pub(crate) fn end(&self) -> usize {
         let (Section::Table { subs, .. } | Section::Stream { subs, .. }) = self;

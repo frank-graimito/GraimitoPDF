@@ -496,6 +496,10 @@ fn index_and_slivers_are_paid() {
     let mesh = new(patches(), &budget).unwrap();
     assert!(mesh.held() > 100_000 && budget.used().0 == mesh.held() && budget.used().1 > 20_000 * 80);
     assert!(new(patches(), &Budget::new(mesh.held() / 2, u64::MAX)).is_err());
+    // Y el de los triángulos sueltos: son 152.500 vértices.
+    let budget = Budget::new(u64::MAX, u64::MAX);
+    new(spec(MeshKind::Free { flag_bits: 8 }, w.bits.bytes()), &budget).unwrap();
+    assert!(budget.used().1 > 152_500 * 4, "{}", budget.used().1);
 
     let mut w = Writer::new(0, 16, 8);
     for i in 0..2000 {
@@ -507,6 +511,7 @@ fn index_and_slivers_are_paid() {
     let budget = Budget::new(u64::MAX, u64::MAX);
     let mesh = new(spec(MeshKind::Lattice { columns: 2 }, w.bits.bytes()), &budget).unwrap();
     let before = budget.used().1;
+    assert!(before >= 1999 * 2, "{before}");
     mesh.raster(AREA, &budget).unwrap();
     assert!(budget.used().1 - before > 2 * 1999 * 100, "{}", budget.used().1 - before);
 }

@@ -250,3 +250,39 @@ fn same_bits_however_rows_are_cut() {
         &mut r,
     );
 }
+
+/// Los tramos de un degradado se calculan varios a la vez, los que falten en la fila y sus vecinos: sale lo mismo que
+/// pidiéndolos uno a uno y en otro orden. Los que repiten función usan los mismos, y solo los paga el primero.
+#[test]
+fn tracts_are_shared_and_do_not_depend_on_the_order() {
+    use gr_psfn::FnSpec;
+    let code = b"{ dup 40 mul sin abs exch dup 0.5 gt { pop 1 } { 2 mul } ifelse 1 index }".to_vec();
+    let spec = FnSpec::PostScript { domain: vec![[0.0, 1.0]], range: vec![[0.0, 1.0]; 3], code };
+    let new = || look(vec![Function::parse(&spec).unwrap()]);
+    let (one, other) = (new(), new());
+    assert!(one.functions[0].compile().is_vector());
+    for coords in [[0.0, 0.0, 0.0, 64.0], [0.0, 0.0, 64.0, 0.0], [3.0, 9.0, 50.0, 60.0]] {
+        let axial = |domain| Geometry::Axial { coords, domain, extend: [true; 2] };
+        let g = axial([0.0, 1.0]);
+        let (whole, single) = (make(&one, g, &Matrix::IDENTITY), make(&other, g, &Matrix::IDENTITY));
+        for y in (0..64).rev() {
+            for x in (0..64).rev() {
+                single.row(x, y, &mut [CLEAR]);
+            }
+        }
+        let again = make(&other, g, &Matrix::IDENTITY);
+        for y in 0..64 {
+            let all = row(&whole, 0, y, 64);
+            for paint in [&single, &again] {
+                let loose = (0..64).map(|x| row(paint, x, y, 1)[0]);
+                assert!(
+                    all.iter().zip(loose).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{coords:?} {y}"
+                );
+            }
+        }
+        let half = make(&other, axial([0.0, 0.5]), &Matrix::IDENTITY);
+        assert!(again.bytes() < 1024 && single.bytes() > 1024 * 28 && half.bytes() == single.bytes());
+        assert_ne!(row(&half, 0, 60, 64), row(&whole, 0, 60, 64));
+    }
+}

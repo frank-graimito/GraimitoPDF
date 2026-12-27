@@ -287,7 +287,8 @@ impl Interp<'_> {
                     Mesh::new(&look, spec, &Matrix::IDENTITY, m, self.budget).inspect_err(|_| self.budget.give(len))?;
                 let area = mesh.bounds().intersect(area);
                 let pixels = (area.width() as u64).saturating_mul(area.height() as u64);
-                self.budget.work(mesh.cost().saturating_mul(pixels).div_ceil(8).saturating_add(pixels))?;
+                // Un solo punto de la función cuesta como 32 repartidos entre los hilos.
+                self.budget.work(mesh.cost().saturating_mul(pixels.max(32)).div_ceil(8).saturating_add(pixels))?;
                 let size = pixels.saturating_mul(8);
                 self.budget.take(size)?;
                 let paint = mesh.raster(area, self.budget);
@@ -297,7 +298,56 @@ impl Interp<'_> {
             _ => return Err(BAD),
         };
         let shading = Shading::new(&look, &geometry, &Matrix::IDENTITY, m)?;
-        self.budget.take(shading.compiled_bytes())?;
+        self.budget.take(shading.bytes())?;
+        // Un solo punto de la función cuesta como 32 repartidos entre los hilos.
+        self.budget.work(shading.cost().saturating_mul(8))?;
         Ok(Arc::new(shading))
     }
+}
+
+/// Un sombreado de un píxel cuesta lo que un lote entero de su función, y retiene sus tramos; el de una malla cuesta además
+/// la caja que ocupa.
+#[test]
+fn tiny_shadings_pay_for_their_function() {
+    let mesh = |to: &str, function: &str| {
+        let data = format!("00 0000 0000 00 00 {to} 0000 80 00 {to} {to} FF>");
+        format!(
+            "<</ShadingType 4/ColorSpace/DeviceGray/BitsPerCoordinate 16/BitsPerComponent 8/BitsPerFlag 8\
+             /Decode[0 100 0 100 0 1]{function}/Filter/AHx/Length {}>>stream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let code = format!("{{ {} }}", "0.5 add 2 mul sin abs ".repeat(300));
+    let objs = [
+        format!("<</FunctionType 4/Domain[0 1]/Range[0 1]/Length {}>>stream\n{code}\nendstream", code.len()),
+        "<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 9 9]/BBox[0 0 .5 .5]/Function 3 0 R>>".into(),
+        mesh("0200", "/Function 3 0 R"),
+        mesh("0200", ""),
+        mesh("FFFF", ""),
+        "<</Shading<</A 4 0 R/B 5 0 R/C 6 0 R/D 7 0 R/E 9 0 R>>>>".into(),
+        "<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 9 9]/Domain[0 .5]/BBox[0 0 .5 .5]/Function 3 0 R>>".into(),
+    ];
+    let mut pdf = String::from(
+        "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj ",
+    );
+    for (i, o) in objs.iter().enumerate() {
+        pdf += &format!("{} 0 obj{o} endobj ", i + 3);
+    }
+    let doc = gr_doc::Doc::from_bytes((pdf + "trailer<</Root 1 0 R>>").into_bytes()).unwrap();
+    let res = doc.resolve(&Obj::Ref(gr_doc::Ref { num: 8, r#gen: 0 })).unwrap();
+    let cost = |name: &str| {
+        let budget = gr_base::Budget::new(1 << 30, 1 << 40);
+        let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+        it.fx.page = Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 });
+        it.raw(format!("/{name} sh /A sh").as_bytes(), res.as_dict().unwrap()).unwrap();
+        let first = budget.used();
+        it.raw(format!("/{name} sh").as_bytes(), res.as_dict().unwrap()).unwrap();
+        (budget.used().0 - first.0, budget.used().1 - first.1)
+    };
+    let [axial, mesh, plain, wide, other] = ["A", "B", "C", "D", "E"].map(cost);
+    // 1.800 instrucciones, y las de `sin` valen por diez: unas 1.800 unidades por punto, y entre ocho hilos.
+    assert!(axial.1 > 4 * 1500 && mesh.1 - plain.1 > 4 * 1500, "{axial:?} {mesh:?} {plain:?}");
+    assert!(wide.1 - plain.1 > 10_000 * 3 / 2, "{plain:?} {wide:?}");
+    // Los tramos se pagan si no son los del anterior.
+    assert!(axial.0 < 4096 && other.0 > 1024 * 28, "{axial:?} {other:?}");
 }

@@ -12,7 +12,8 @@ mod modp;
 mod ps;
 
 use gr_base::{Budget, Error, Result};
-use std::sync::{Arc, OnceLock};
+use std::any::Any;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub type Interval = [f64; 2];
 
@@ -67,6 +68,9 @@ struct Inner {
     kind: Kind,
     /// Lo que cuesta un punto por lotes, si se ha medido: ver [`Function::weigh`].
     load: OnceLock<u64>,
+    /// El código por lotes, desde que se pide: con miles de instrucciones, compilarlo es un milisegundo.
+    prog: OnceLock<Option<code::Compiled>>,
+    shared: Mutex<Weak<dyn Any + Send + Sync>>,
 }
 
 /// Función lista para evaluar. Clonarla es barato.
@@ -154,7 +158,8 @@ impl Function {
             return Err(Error::Syntax("intervalo de una función"));
         }
         let (domain, range) = (domain.clone(), range.clone());
-        Ok(Function(Arc::new(Inner { domain, range, outputs, kind, load: OnceLock::new() })))
+        let (load, prog, shared) = (OnceLock::new(), OnceLock::new(), Mutex::new(Weak::<()>::new() as _));
+        Ok(Function(Arc::new(Inner { domain, range, outputs, kind, load, prog, shared })))
     }
 
     /// Lo que cuesta un punto con el intérprete, a nanosegundo y medio la unidad. En una cosida contamos la búsqueda y la
@@ -283,13 +288,19 @@ impl Function {
         Ok(())
     }
 
-    /// Prepara la evaluación por lotes. Nunca falla: lo que el compilador no sabe demostrar se interpreta.
+    /// Donde deja quien la usa lo que ha calculado con ella, por si otro pide lo mismo mientras lo tenga.
+    pub fn shared(&self) -> &Mutex<Weak<dyn Any + Send + Sync>> {
+        &self.0.shared
+    }
+
+    /// Prepara la evaluación por lotes, solo la primera vez. Nunca falla: lo que el compilador no sabe demostrar se
+    /// interpreta.
     pub fn compile(&self) -> Compiled {
-        let prog = match &self.0.kind {
+        self.0.prog.get_or_init(|| match &self.0.kind {
             Kind::PostScript(p) => code::compile(p, &self.0.domain, self.0.outputs),
             _ => None,
-        };
-        Compiled { f: self.clone(), prog }
+        });
+        Compiled { f: self.clone() }
     }
 
     /// Mide en puntos repartidos por el dominio lo que cuesta evaluarla por lotes, y se lo cobra a `budget`. Contar las
@@ -298,9 +309,12 @@ impl Function {
     pub fn weigh(&self, budget: &Budget) -> Result<()> {
         const POINTS: usize = 256;
         const PART: usize = 32;
+        // El código se queda con la función.
+        let new = self.0.prog.get().is_none();
         let c = self.compile();
+        budget.take(if new { c.bytes() } else { 0 })?;
         let full = c.cost();
-        let Some(p) = c.prog.as_ref().filter(|_| full > CHEAP && self.0.load.get().is_none()) else { return Ok(()) };
+        let Some(p) = c.prog().filter(|_| full > CHEAP && self.0.load.get().is_none()) else { return Ok(()) };
         budget.work(full)?;
         let mut spent = 0;
         for part in 0..POINTS / PART {
@@ -325,24 +339,27 @@ impl Function {
 #[derive(Debug)]
 pub struct Compiled {
     f: Function,
-    prog: Option<code::Compiled>,
 }
 
 impl Compiled {
+    fn prog(&self) -> Option<&code::Compiled> {
+        self.f.0.prog.get()?.as_ref()
+    }
+
     /// Trabajo por muestra del camino que realmente se usará, medido si se ha llamado a [`Function::weigh`].
     pub fn cost(&self) -> u64 {
-        let full = || self.prog.as_ref().map_or_else(|| 4 * self.f.cost(), code::Compiled::cost);
+        let full = || self.prog().map_or_else(|| 4 * self.f.cost(), code::Compiled::cost);
         self.f.0.load.get().copied().unwrap_or_else(full)
     }
 
     /// Memoria adicional del código por lotes, aparte de la función.
     pub fn bytes(&self) -> u64 {
-        self.prog.as_ref().map_or(0, code::Compiled::bytes)
+        self.prog().map_or(0, code::Compiled::bytes)
     }
 
     /// `false` si se acabará llamando al intérprete punto por punto.
     pub fn is_vector(&self) -> bool {
-        self.prog.is_some()
+        self.prog().is_some()
     }
 
     /// Una columna por variable; el punto `i` es `inputs[..][i]`. Da los mismos bits que [`Function::eval`] sea cual
@@ -357,7 +374,7 @@ impl Compiled {
         {
             return Err(Error::Syntax("columnas de una función"));
         }
-        if let Some(p) = &self.prog {
+        if let Some(p) = self.prog() {
             return p.eval(inputs, outs, &f.domain, &f.range).map(|_| ());
         }
         let (mut x, mut y) = ([0.0; MAX_ARGS], [0.0; MAX_ARGS]);

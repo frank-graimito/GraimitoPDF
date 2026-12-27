@@ -483,9 +483,7 @@ impl ColorSpace {
             return Err(BAD);
         }
         budget.work(tint.cost())?;
-        let compiled = tint.compile();
-        budget.take(compiled.bytes())?;
-        Ok(Self::of(Kind::Tint(tint.clone(), compiled, alt), vec![[0.0, 1.0]; n]))
+        Ok(Self::of(Kind::Tint(tint.clone(), tint.compile(), alt), vec![[0.0, 1.0]; n]))
     }
 
     fn profile(p: Profile, n: usize, range: Option<&[f64]>) -> Result<Self> {

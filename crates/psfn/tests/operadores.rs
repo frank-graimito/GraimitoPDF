@@ -481,13 +481,19 @@ fn loops_weigh_what_they_run() {
         let code = format!("{{ {} }}", turn.repeat(1000)).into_bytes();
         let (domain, range) = (vec![[0.0, 1.0]], vec![[0.0, 1.0]]);
         let f = Function::parse(&FnSpec::PostScript { domain, range, code }).unwrap();
-        let (full, budget) = (f.compile().cost(), Budget::new(0, 1 << 40));
+        let (full, budget) = (f.compile().cost(), Budget::new(1 << 40, 1 << 40));
         f.weigh(&budget).unwrap();
         assert!(budget.used().1 >= full && f.weigh(&Budget::new(0, 0)).is_ok());
         (full, f.compile().cost())
     };
     let (full, still) = cost("dup 0.5 gt { pop 1 } { pop 0 } ifelse ");
     assert_eq!(still, full / 16);
+    // El código compilado se queda con la función: se paga su memoria, y una vez.
+    let (domain, range) = (vec![[0.0, 1.0]], vec![[0.0, 1.0]]);
+    let f = Function::parse(&FnSpec::PostScript { domain, range, code: b"{ sin 2 mul cos }".to_vec() }).unwrap();
+    let budget = Budget::new(1 << 40, 1 << 40);
+    (0..3).for_each(|_| f.weigh(&budget).unwrap());
+    assert!(budget.used().0 > 0 && budget.used().0 == f.compile().bytes());
     let (full, moving) = cost("1.37 mul dup truncate sub 7.3 mul 7.3 div 0.1 add ");
     assert!(moving > full / 2, "{moving} de {full}");
 }

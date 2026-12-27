@@ -6,7 +6,7 @@
 use crate::color::{ColorSpace, batch};
 use gr_base::{Error, Matrix, Paint, Rect, Result, Rgba};
 use gr_psfn::{Compiled, Function};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, PoisonError};
 
 /// Píxeles que se evalúan de una vez.
 const BATCH: usize = 256;
@@ -175,6 +175,7 @@ const FLAT: f32 = 1.0 / 65536.0;
 /// Colores de una rampa de un parámetro. Cada tramo se calcula la primera vez que se pide y sale igual lo pida quien lo
 /// pida: los colores de sus extremos si entre ellos es recto, o nada, y entonces cada punto se evalúa.
 struct Shades {
+    space: ColorSpace,
     start: f64,
     scale: f64,
     tracts: OnceLock<Vec<Tract>>,
@@ -183,24 +184,54 @@ struct Shades {
 type Tract = OnceLock<Option<[[f32; 3]; 2]>>;
 
 impl Shades {
-    fn new([t0, t1]: [f64; 2]) -> Option<Self> {
+    /// Los de esa rampa, y si son nuevos: los sombreados que repiten función comparten los del último mientras los haya.
+    fn new(look: &Look, [t0, t1]: [f64; 2]) -> Option<(Arc<Self>, bool)> {
         let scale = TRACTS as f64 / (t1 - t0);
-        scale.is_finite().then_some(Shades { start: t0, scale, tracts: OnceLock::new() })
+        if !scale.is_finite() {
+            return None;
+        }
+        let new = Arc::new(Shades { space: look.space.clone(), start: t0, scale, tracts: OnceLock::new() });
+        // Con una función por componente, cada uno los suyos.
+        let [f] = &look.functions[..] else { return Some((new, true)) };
+        let mut last = f.shared().lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |s: &Arc<Self>| (s.start, s.scale) == (t0, scale) && s.space.same(&look.space);
+        if let Some(old) = last.upgrade().and_then(|s| s.downcast().ok()).filter(same) {
+            return Some((old, false));
+        }
+        *last = Arc::downgrade(&new) as _;
+        Some((new, true))
     }
 
     fn colors(&self, ramp: &Ramp, args: &[f64], out: &mut [[f32; 3]], scratch: &mut Vec<f64>) {
         let tracts = self.tracts.get_or_init(|| vec![OnceLock::new(); TRACTS]);
+        let tract = |t: f64| {
+            let s = (t - self.start) * self.scale;
+            (s, (s as usize).min(TRACTS - 1))
+        };
+        // Los que faltan, juntos. A una función compilada quince puntos le cuestan como tres: los que sobren, para los tramos
+        // vecinos, que en un degradado vertical son los de las filas siguientes.
+        let mut new: Vec<usize> = args.iter().map(|&t| tract(t).1).filter(|&k| tracts[k].get().is_none()).collect();
+        new.dedup();
+        let group = 5 / new.len().clamp(1, 5);
+        if group > 1 && ramp.functions.iter().any(|(_, c)| c.is_vector()) {
+            new.iter_mut().for_each(|k| *k /= group);
+            new.dedup();
+            new = new.iter().flat_map(|g| g * group..((g + 1) * group).min(TRACTS)).collect();
+        }
+        if !new.is_empty() {
+            let point = |k: usize| [0.0, 0.5, 1.0].map(|f| self.start + (k as f64 + f) / self.scale);
+            let points: Vec<f64> = new.iter().flat_map(|&k| point(k)).collect();
+            let mut colors = vec![[0.0; 3]; points.len()];
+            ramp.colors(&[&points], &mut colors, scratch);
+            for (&k, [a, m, b]) in new.iter().zip(colors.as_chunks().0) {
+                let flat = (0..3).all(|c| ((a[c] + b[c]) * 0.5 - m[c]).abs() <= FLAT);
+                _ = tracts[k].set(flat.then_some([*a, *b]));
+            }
+        }
         let (mut left, mut at, mut n) = ([0.0; BATCH], [0; BATCH], 0);
         for (i, (&t, o)) in args.iter().zip(out.iter_mut()).enumerate() {
-            let s = (t - self.start) * self.scale;
-            let k = (s as usize).min(TRACTS - 1);
-            let ends = tracts[k].get_or_init(|| {
-                let mut c = [[0.0; 3]; 3];
-                ramp.colors(&[&[0.0, 0.5, 1.0].map(|f| self.start + (k as f64 + f) / self.scale)], &mut c, scratch);
-                let [a, m, b] = c;
-                (0..3).all(|c| ((a[c] + b[c]) * 0.5 - m[c]).abs() <= FLAT).then_some([a, b])
-            });
-            if let Some([a, b]) = ends {
+            let (s, k) = tract(t);
+            if let Some([a, b]) = tracts[k].get().and_then(Option::as_ref) {
                 let f = (s - k as f64) as f32;
                 *o = std::array::from_fn(|c| a[c] + (b[c] - a[c]) * f);
             } else {
@@ -218,7 +249,7 @@ impl Shades {
 pub struct Shading {
     kind: Kind,
     ramp: Ramp,
-    shades: Option<Shades>,
+    shades: Option<(Arc<Shades>, bool)>,
     frame: Frame,
     to: Option<ToShading>,
 }
@@ -253,9 +284,10 @@ enum Kind {
 }
 
 impl Shading {
-    /// Código retenido por los evaluadores de la rampa.
-    pub fn compiled_bytes(&self) -> u64 {
-        self.ramp.functions.iter().map(|(_, c)| c.bytes()).sum()
+    /// Lo que puede llegar a retener, sin los tramos que ya tuviera otro.
+    pub fn bytes(&self) -> u64 {
+        let new = self.shades.as_ref().is_some_and(|s| s.1);
+        (size_of::<Self>() + if new { TRACTS * size_of::<Tract>() } else { 0 }) as u64
     }
 
     /// `ctm` lleva del espacio del sombreado al de la página y `base`, de la página a píxeles. Van aparte
@@ -296,7 +328,7 @@ impl Shading {
             }
         };
         let shades = match kind {
-            Kind::Line { domain, .. } | Kind::Circles { domain, .. } => Shades::new(domain),
+            Kind::Line { domain, .. } | Kind::Circles { domain, .. } => Shades::new(look, domain),
             _ => None,
         };
         let (ramp, frame, to) = (Ramp::new(look, inputs)?, Frame::new(look), ToShading::new(ctm, base));
@@ -379,7 +411,7 @@ impl Paint for Shading {
                 }
             }
             let args: [&[f64]; 2] = [&args[0][..n], &args[1][..n]];
-            if let Some(shades) = &self.shades {
+            if let Some((shades, _)) = &self.shades {
                 shades.colors(&self.ramp, args[0], &mut colors[..n], &mut scratch);
             } else {
                 let inputs = if matches!(self.kind, Kind::Plane { .. }) { 2 } else { 1 };

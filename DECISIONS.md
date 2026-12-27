@@ -421,3 +421,24 @@ aplicar su inversa. Una transformación de usuario que siga activa conserva el c
 Oráculo de la semilla 344430630 en las cuatro escrituras, diferencia 0,466484 → 0,025718; con la 714203 no cambia (0,337 y 0,338).
 Medir desde abajo da 0,332382: cambia el último bit de la altura aunque se quite el redondeo del recíproco. Se mantiene el orden
 del PDF en la función. En una página que no es cuadrada, el lado menor sale de una cuenta ya redondeada y puede fallar en el último bit.
+
+## Páginas corrientes: los hilos libres ayudan al que interpreta (26-12-2026)
+En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el intérprete, una imagen grande o la banda más cargada. Los demás esperaban.
+- **Repartos dentro de repartos** (`pool::map_open`) y **trabajo al lado** (`pool::beside`): las imágenes se descodifican, la tinta del texto menudo se
+  hace y las figuras pequeñas se aplanan mientras se sigue leyendo la página. Es un adelanto: si no llega a tiempo, se hace donde siempre.
+- **Quien espera ayuda solo en lo suyo.** Puede tener un objeto a medio cargar o memoria de su hilo prestada, y una tarea ajena se lo encontraría.
+- **Todo lo adelantado tiene tope**: `MAX_LATE` y `MAX_EARLY` (memoria y trabajo) en las imágenes, `MAX_FLATS` en los contornos, y se espera a que acabe
+  antes de cortar una época. Una cadena que estrena letras caras no se adelanta (`ERRAND`): si la página acaba en un error habría que esperarla.
+- **El repaso de las muestras** (`samples.rs`) se planea en serie, que es donde se cobra, y se pinta por franjas de 512 píxeles entre varios hilos:
+  los trazos densos caían todos en una banda. De cada figura apuntada se guarda el recorte solo de los píxeles que cubre: el de la tanda entera eran
+  32 KB por figura, y en páginas con miles 200 MB más de pico.
+- **Lo que cuenta `gr_raster::spent` al dibujar una letra lo paga la cadena que la estrena**, repartido entre sus píxeles. Antes quedaba en la cuenta del
+  hilo que la sacara y lo pagaba la figura siguiente: dependía del reparto. Se reparte solo entre los que se ven, y los sellos de una cadena que no se
+  ve, o que está en una máscara o en una casilla deshecha, se olvidan: la siguiente que los use los estrena y los paga.
+- **Lo adelantado no puede costar ni ocupar más que hecho a su turno**: la tinta de lo que no se ve no se adelanta, y la demás hasta `MOST_AHEAD`; una
+  imagen que descomprimida ocupa más del doble de lo que dice su diccionario se suelta y se lee cuando le toca.
+- **Las pinturas del repaso las evalúa el hilo de la banda.** Las que dibujan por franjas (`texture::Strips`) recuerdan las suyas en cada hilo: con
+  ayudantes se dibujaba, y se cobraba, varias veces la misma.
+
+**No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
+bandas cargadas tienen uno, más o menos).

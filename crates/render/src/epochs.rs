@@ -332,6 +332,10 @@ impl Interp<'_> {
     /// (los del estado vigente y los de la pila, con sus antepasados) pasan a la siguiente.
     pub(super) fn cut(&mut self) -> Result<()> {
         let Some((w, h, k)) = self.target else { return Ok(()) };
+        // Lo que se está adelantando es de esta época, y retiene lo suyo.
+        if let Some(beside) = self.beside {
+            beside.finish();
+        }
         self.settle()?;
         if self.canvas.is_none() {
             let k = k.unwrap_or_else(|| crate::pick_k(&self.tape, w, h));

@@ -5,7 +5,7 @@ use super::{Blend, Font, Order, Shape};
 use gr_base::{Budget, FillRule, IRect, Matrix, Paint, Path, Point, Rect, Result, Rgba, Seg, try_vec};
 use gr_doc::{Bytes, Obj};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::AtomicU64, atomic::Ordering::Relaxed};
 
 /// Algo que se calcula al pintar la primera banda que lo necesita: hacerlo al interpretar iba en serie. Dos bandas a la
 /// vez pueden repetirlo, pero ninguna espera a otra.
@@ -28,23 +28,32 @@ const HEAVY: f64 = 130.;
 /// Y por píxel que recorren, cuando son más de `CROWD` por cada uno de su caja: ninguna letra legible llega.
 const LOAD: f64 = 32.;
 const CROWD: f64 = 12.;
+/// Con más [`price`] en los sellos que estrena una cadena no se adelanta: si la página acaba en un error se espera al encargo
+/// que esté en marcha.
+const ERRAND: u64 = 1 << 18;
+/// Y cuando los sellos adelantados de la página han gastado esto, que nadie ha cobrado aún, no se hace ninguno más: medio
+/// segundo de un hilo.
+pub(super) const MOST_AHEAD: u64 = 1 << 28;
 
-struct Stamp {
+pub(super) struct Stamp {
+    key: Key,
     bounds: Rect,
     area: IRect,
     path: Arc<Path>,
     m: Matrix,
     values: Lazy,
+    /// Lo que ha contado `gr_raster::spent` al dibujarlo.
+    spent: AtomicU64,
 }
 
 impl Stamp {
-    fn new(path: Arc<Path>, m: Matrix) -> Option<Self> {
+    fn new(key: Key, path: Arc<Path>, m: Matrix) -> Option<Self> {
         let bounds = path.bounds().transform(&m);
         if !(bounds.x0 >= -64. && bounds.y0 >= -64. && bounds.x1 <= 64. && bounds.y1 <= 64.) {
             return None;
         }
         let area = bounds.pixels(IRect::new(-64, -64, 64, 64));
-        Some(Self { bounds, area, path, m, values: Lazy::default() })
+        Some(Self { key, bounds, area, path, m, values: Lazy::default(), spent: AtomicU64::new(0) })
     }
 
     fn values(&self) -> &[f32] {
@@ -67,7 +76,9 @@ impl Stamp {
         let (k, m) = self.fine();
         let p = self.path.transform(&m);
         let r = p.bounds().pixels(IRect::new(area.x0 * k, area.y0 * k, area.x1 * k, area.y1 * k));
+        gr_raster::spent(); // lo de otros no es de esta letra
         let cov = gr_raster::fill(&p, FillRule::NonZero, r)?;
+        self.spent.store(gr_raster::spent(), Relaxed); // lo cobra `Mask::cost`: no lo hace siempre el mismo hilo
         let factor = 1. / (k as f32 * k as f32);
         for y in r.y0..r.y1 {
             for span in cov.row(y) {
@@ -133,8 +144,10 @@ pub(super) struct Stamps {
     drawn: usize,
     /// Trabajo de los sellos: el de cada franja de la página, el de todas y lo que ya se ha cobrado.
     rows: HashMap<i32, u64>,
-    work: u64,
+    pub(super) work: u64,
     paid: u64,
+    /// Lo que llevan gastado los que se han adelantado.
+    pub(super) ahead: Arc<AtomicU64>,
 }
 
 impl Stamps {
@@ -184,6 +197,15 @@ impl Stamps {
         budget.work(due - std::mem::replace(&mut self.paid, due))
     }
 
+    /// Olvida los sellos si se ha hecho alguno desde que `work` era `before`: iban en una cinta que quizá no se pinte, y quien
+    /// los vuelva a usar los tiene que pagar.
+    pub(super) fn forget(&mut self, before: u64) {
+        if self.work != before {
+            (self.face, self.last, self.pixels) = (None, None, 0);
+            self.cache.clear();
+        }
+    }
+
     pub(super) fn select(&mut self, owner: usize, m: Matrix) {
         let linear = [m.a, m.b, m.c, m.d];
         if self.linear != linear || self.face != Some(owner) {
@@ -230,6 +252,11 @@ pub(super) struct Strip {
     area: IRect,
     ink: Arc<Ink>,
     baseline: i32,
+    /// Sellos que estrena, y entre cuántos píxeles, los que se ven, se reparte lo que cuestan.
+    fresh: Vec<Arc<Stamp>>,
+    seen: u64,
+    /// Su [`price`].
+    price: u64,
 }
 
 /// Las letras de una cadena y, al pintarla, su cobertura en `area`.
@@ -245,6 +272,15 @@ struct Mask {
 }
 
 impl Paint for Mask {
+    /// Reparte entre los píxeles que se ven lo que cuestan los sellos que estrena.
+    fn cost(&self) -> u64 {
+        let spent = |s: &Arc<Stamp>| {
+            s.values();
+            s.spent.load(Relaxed)
+        };
+        8 + self.strip.fresh.iter().map(spent).sum::<u64>().div_ceil(self.strip.seen.max(1))
+    }
+
     fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
         self.ink.row(x, y, out);
         let a = self.strip.area;
@@ -268,6 +304,8 @@ pub(super) struct Run {
     placements: Vec<(i32, i32, f64, Arc<Stamp>)>,
     area: Option<IRect>,
     samples: usize,
+    fresh: Vec<Arc<Stamp>>,
+    price: u64,
 }
 
 impl Run {
@@ -317,7 +355,7 @@ impl Run {
             if path.is_empty() {
                 return Ok(true);
             }
-            let Some(s) = Stamp::new(path, m) else { return Ok(false) };
+            let Some(s) = Stamp::new(key, path, m) else { return Ok(false) };
             let price = *stamps.prices.entry(gid).or_insert_with(|| price(&s.path, &s.fine().1, 1.));
             stamps.pay(y, price, budget)?;
             if stamps.cache.len() >= 4096 || stamps.pixels >= 1 << 20 {
@@ -327,6 +365,8 @@ impl Run {
             stamps.pixels += s.area.width() * s.area.height();
             let s = Arc::new(s);
             stamps.cache.insert(key, s.clone());
+            self.fresh.push(s.clone());
+            self.price += price;
             s
         };
         let a = stamp.area;
@@ -346,13 +386,27 @@ impl Run {
         Ok(true)
     }
 
-    pub(super) fn finish(self, budget: &Budget, baseline: i32) -> Result<Option<Strip>> {
+    /// `visible`: lo que deja ver la página. De una cadena que no se ve no se paga nada, así que sus sellos no se quedan.
+    pub(super) fn finish(
+        self,
+        stamps: &mut Stamps,
+        visible: IRect,
+        budget: &Budget,
+        baseline: i32,
+    ) -> Result<Option<Strip>> {
         let Some(area) = self.area else { return Ok(None) };
         let n = area.width() * area.height();
         budget.work((n + self.samples) as u64)?;
         budget.take((4 * n + size_of_val(&self.placements[..])) as u64)?;
         let ink = Ink { placements: self.placements, area, values: Lazy::default() };
-        Ok(Some(Strip { area, ink: Arc::new(ink), baseline }))
+        let mut strip = Strip { area, ink: Arc::new(ink), baseline, fresh: self.fresh, seen: 0, price: self.price };
+        strip.look(visible);
+        if strip.seen == 0 {
+            for s in strip.fresh.iter().filter_map(|s| stamps.cache.remove(&s.key)) {
+                stamps.pixels -= s.area.width() * s.area.height();
+            }
+        }
+        Ok(Some(strip))
     }
 }
 
@@ -384,18 +438,49 @@ impl Ink {
 }
 
 impl Strip {
+    /// Que otro hilo vaya calculando su tinta mientras se interpreta lo que sigue. Solo dibuja los sellos que estrena: los
+    /// demás son del encargo de otra cadena, y a la vez los harían dos.
+    pub(super) fn start(&self, stamps: &Stamps, beside: &gr_base::pool::Queue<crate::interp::Errand>) {
+        if self.price > ERRAND || self.seen == 0 {
+            return;
+        }
+        let (ink, fresh, ahead) = (self.ink.clone(), self.fresh.clone(), stamps.ahead.clone());
+        beside.push(Box::new(move |_| {
+            for s in fresh.iter().take_while(|_| ahead.load(Relaxed) < MOST_AHEAD) {
+                s.values();
+                ahead.fetch_add(s.spent.load(Relaxed), Relaxed);
+            }
+            if ink.placements.iter().all(|p| p.3.values.0.get().is_some()) {
+                ink.values();
+            }
+        }));
+    }
+
+    fn look(&mut self, visible: IRect) {
+        let r = self.area.intersect(visible);
+        self.seen = (r.width() * r.height()) as u64;
+    }
+
+    /// Puede repetirse en otros renglones: los sellos los paga la primera que se ve.
     pub(super) fn emit(
-        &self,
+        &mut self,
         orders: &mut Vec<Order>,
         gs: &crate::GState,
         budget: &Budget,
         baseline: i32,
+        visible: IRect,
     ) -> Result<()> {
         budget.take(size_of::<Order>() as u64)?;
-        let mut strip = self.clone();
-        let area = &mut strip.area;
+        let area = &mut self.area;
         area.y0 += baseline - self.baseline;
         area.y1 += baseline - self.baseline;
+        self.baseline = baseline;
+        self.look(visible);
+        let strip = self.clone();
+        if self.seen > 0 {
+            self.fresh.clear();
+        }
+        let area = strip.area;
         let mut path = Path::new();
         path.rect(area.x0.into(), area.y0.into(), area.width() as f64, area.height() as f64);
         orders.push(Order {
@@ -453,19 +538,26 @@ mod tests {
     fn exact_subpixel_ink_and_translation() {
         let mut p = Path::new();
         p.rect(0., 0., 1., 1.);
-        let stamp = Stamp::new(Arc::new(p), Matrix::new(0.5, 0., 0., 0.25, 0.875, 0.5)).unwrap();
+        let stamp = Stamp::new((0, 0, 0), Arc::new(p), Matrix::new(0.5, 0., 0., 0.25, 0.875, 0.5)).unwrap();
         assert_eq!(stamp.values(), [0.03125, 0.09375]);
         let mut orders = vec![];
-        let run =
-            Run { placements: vec![(10, 20, 0., Arc::new(stamp))], area: Some(IRect::new(10, 20, 12, 21)), samples: 2 };
+        stamp.spent.store(100, Relaxed); // como si costara
+        let stamp = Arc::new(stamp);
+        let run = Run {
+            placements: vec![(10, 20, 0., stamp.clone())],
+            area: Some(IRect::new(10, 20, 12, 21)),
+            samples: 2,
+            fresh: vec![stamp],
+            price: 0,
+        };
         let budget = Budget::new(1 << 20, 10000);
-        run.finish(&budget, 0)
-            .unwrap()
-            .unwrap()
-            .emit(&mut orders, &crate::GState::new(Matrix::IDENTITY), &budget, 0)
-            .unwrap();
+        // Solo se ve la segunda columna.
+        let (visible, gs) = (IRect::new(11, 0, 99, 99), crate::GState::new(Matrix::IDENTITY));
+        let mut strip = run.finish(&mut Stamps::default(), visible, &budget, 0).unwrap().unwrap();
+        strip.emit(&mut orders, &gs, &budget, 0, visible).unwrap();
         let mut out = [[0.; 4]; 2];
         orders[0].paint.row(10, 20, &mut out);
         assert_eq!([out[0][3], out[1][3]], [0.03125, 0.09375]);
+        assert_eq!(orders[0].paint.cost(), 8 + 100);
     }
 }

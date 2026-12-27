@@ -566,3 +566,86 @@ fn outlines_count_as_open_fonts() {
     }
     assert!(budget.used().0 > 0);
 }
+
+/// Un programa Type 1 con una letra, la `a`, de 90 tramos que cruzan de lado a lado su caja: rellenarla cuesta cientos de
+/// veces lo que dice su [`run::price`].
+fn crossed() -> String {
+    let number = |v: i32| match v {
+        -107..=107 => vec![(v + 139) as u8],
+        108.. => vec![((v - 108) / 256 + 247) as u8, ((v - 108) % 256) as u8],
+        _ => vec![((-v - 108) / 256 + 251) as u8, ((-v - 108) % 256) as u8],
+    };
+    let (mut glyph, mut at) = (vec![139, 139, 13], (0, 0));
+    for i in 0..90 {
+        let to = (i * 367 % 900, if i % 2 == 0 { i * 7 } else { 900 - i * 5 });
+        glyph.extend([number(to.0 - at.0), number(to.1 - at.1), vec![if i == 0 { 21 } else { 5 }]].concat());
+        at = to;
+    }
+    glyph.extend([9, 14]);
+    let head = format!("%!PS\n/lenIV -1 def\n/CharStrings 1\n/a {} RD ", glyph.len());
+    let hex = [head.as_bytes(), &glyph, b" ND\n"].concat().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    stream("/Filter /ASCIIHexDecode", &hex)
+}
+
+const CROSSED: &str =
+    "/Font << /F << /Subtype /Type1 /FirstChar 97 /Widths [600] /FontDescriptor << /Flags 4 /FontFile 5 0 R >> >> >>";
+
+/// La tinta que se adelanta no la ha cobrado nadie: la de las cadenas que no se ven no se hace, y la de las demás, hasta un
+/// tope.
+#[test]
+fn ink_done_ahead_is_bounded() {
+    let ahead = |x: i32| {
+        // Cada una con otro cuerpo, y por tanto con otros sellos.
+        let line = |i: usize| format!("BT /F 12.{i:03} Tf {x} {} Td ({}) Tj ET ", i % 80, "a".repeat(64));
+        let doc = document(CROSSED, "", &[&crossed()]);
+        let (budget, res) = (gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK), &doc.page(0).unwrap().resources);
+        let content = (0..60).map(line).collect::<String>();
+        gr_base::pool::beside(
+            |job: crate::interp::Errand| job(&doc),
+            |beside| {
+                let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+                it.fx.page = Some(gr_base::Rect { x0: 0., y0: 0., x1: 100., y1: 100. });
+                (it.beside, it.tape.direct) = (Some(beside), true);
+                it.run(content.as_bytes(), res.as_dict().unwrap(), &mut Vec::new(), true).unwrap();
+                beside.finish();
+                it.text.stamps.ahead.load(std::sync::atomic::Ordering::Relaxed)
+            },
+        )
+    };
+    assert_eq!(ahead(-5000), 0);
+    if gr_base::pool::threads() > 1 {
+        // La que esté haciendo cada hilo al llegar se acaba.
+        let (most, one) = (run::MOST_AHEAD, 1 << 21);
+        let seen = ahead(1);
+        assert!((most / 2..most + one * gr_base::pool::threads() as u64).contains(&seen), "{seen}");
+    }
+}
+
+/// Los sellos los paga la primera cadena que se ve, y aunque se vea poco, enteros.
+#[test]
+fn unseen_strings_leave_their_letters_to_pay() {
+    let drawn = |content: &str| {
+        // La máscara de /G es una cadena; con ponerla y quitarla se hace, y nadie la pinta.
+        let mask = "BT /F 12 Tf 10 60 Td (X) Tj ET".replace('X', &"a".repeat(80));
+        let mask = stream(&format!("/Subtype /Form /BBox [0 0 100 100] /Resources << {CROSSED} >>"), &mask);
+        let res = format!("{CROSSED} /ExtGState << /G << /SMask << /S /Luminosity /G 6 0 R >> >> >>");
+        let doc = document(&res, content, &[&crossed(), &mask]);
+        let budget = gr_base::Budget::new(crate::MAX_MEM, crate::MAX_WORK);
+        let tape = crate::walk(&doc, &doc.page(0).unwrap(), (100, 100), Some(None), &budget).unwrap().0;
+        let walked = budget.used().1;
+        tape.replay_on(Vec::new(), 100, 100, 1, &budget).unwrap();
+        budget.used().1 - walked
+    };
+    // Con las mismas fases; la larga se recuerda entera, y la partida en dos usa los sellos sueltos.
+    let (long, split) = (format!("({}) Tj", "a".repeat(64)), format!("[({}) ({})] TJ", "a".repeat(64), "a".repeat(9)));
+    for text in [&long, &split] {
+        let line = |x: i32, y: i32| format!("BT /F 12 Tf {x} {y} Td {text} ET ");
+        let alone = drawn(&line(10, 20));
+        assert!(alone > 1_000_000, "{alone}");
+        for first in [line(-5000, 20), line(10, 500), line(-455, 60), "q /G gs Q ".into()] {
+            let both = drawn(&(first.clone() + &line(10, 20)));
+            // Las bandas se reparten, y al redondear alguna fase cambia un poco.
+            assert!(both > alone / 10 * 9, "{first}: {both} {alone}");
+        }
+    }
+}

@@ -380,6 +380,7 @@ impl Interp<'_> {
         let parent = gs.clip;
         let tape = &self.tape;
         let before = (tape.orders.len(), tape.clips.len(), tape.marks.len(), self.on_tape(), self.fx.knockout);
+        let stamped = self.stamped();
         let group =
             if blend.plain() && !self.fx.knockout { None } else { Some(self.begin_group(false, false, false, blend)?) };
         if !covers(figure.path, &figure.ctm, visible) {
@@ -401,6 +402,7 @@ impl Interp<'_> {
                     tape.orders.truncate(before.0);
                     tape.clips.truncate(before.1);
                     tape.marks.truncate(before.2);
+                    self.unwritten(stamped);
                     // Lo que no es de la cinta (cabeceras y contenido de los formularios de la celda) sigue ocupado.
                     self.budget.give(self.on_tape().saturating_sub(before.3));
                     self.fx.knockout = before.4;

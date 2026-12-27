@@ -104,6 +104,19 @@ pub struct Order {
 }
 
 impl Order {
+    /// Lo que distingue su contorno aplanado con la matriz `l`, si es de las figuras que se aplanan aparte.
+    pub(crate) fn flat_key(&self, l: &Matrix) -> Option<crate::repeat::FlatKey> {
+        let ink = match &self.shape {
+            Shape::Fill(rule) => [(*rule == FillRule::NonZero) as u64, 0, 0],
+            Shape::Stroke(s) if s.dash.is_empty() && s.width > 0.0 => {
+                [2 + 3 * s.cap as u64 + s.join as u64, s.width.to_bits(), s.miter.to_bits()]
+            }
+            _ => return None,
+        };
+        let key = (Arc::as_ptr(&self.path) as usize, [l.a, l.b, l.c, l.d].map(f64::to_bits), ink);
+        FLAT.contains(&self.path.len()).then_some(key)
+    }
+
     /// El contorno de su relleno o de su trazo sin guiones, con `m` detrás de su matriz: el que no guarda `How::Flat`.
     pub(crate) fn placed(&self, m: &Matrix, area: IRect) -> Result<Path> {
         let m = self.ctm.then(m);
@@ -167,6 +180,8 @@ pub struct Tape {
     /// Trazados que han venido de un formulario guardado (repeat.rs), por su dirección. Ejecutarlo habría hecho uno
     /// nuevo cada vez: aunque se compartan, cada figura cuenta como única.
     pub(crate) single: HashSet<usize>,
+    /// Figuras ya aplanadas ([`Interp::flatten_ahead`](crate::interp::Interp::flatten_ahead)).
+    pub(crate) ahead: Arc<crate::repeat::Ahead>,
     /// Muestras de esta superficie por píxel final. En la página vale uno.
     pub(crate) pixel: Option<f64>,
 }
@@ -1006,18 +1021,8 @@ impl Tape {
         // Por la dirección del trazado, la última figura vista: casi siempre es ella, y compararla cuesta menos que la tabla.
         let mut recent = [0usize; 1024];
         for (i, o) in self.orders.iter().enumerate() {
-            let ink = match &o.shape {
-                Shape::Fill(rule) => [(*rule == FillRule::NonZero) as u64, 0, 0],
-                Shape::Stroke(s) if s.dash.is_empty() && s.width > 0.0 => {
-                    [2 + 3 * s.cap as u64 + s.join as u64, s.width.to_bits(), s.miter.to_bits()]
-                }
-                _ => continue,
-            };
-            if !FLAT.contains(&o.path.len()) {
-                continue;
-            }
             let l = o.ctm.then(m);
-            let key = (Arc::as_ptr(&o.path) as usize, [l.a, l.b, l.c, l.d].map(f64::to_bits), ink);
+            let Some(key) = o.flat_key(&l) else { continue };
             let n = first.len();
             let guess = &mut recent[(key.0 >> 4 ^ key.0 >> 14) % 1024];
             if first.get(*guess).is_none_or(|f| f.0 != key) {
@@ -1031,7 +1036,7 @@ impl Tape {
             which.resize(i, usize::MAX);
             which.push(at);
         }
-        let (made, cost) = crate::repeat::flats(&first, &self.single);
+        let (made, cost) = crate::repeat::flats(&first, &self.single, &self.ahead);
         let work = PREPARE * first.len() as u64 + cost;
         (which.iter().map(|&at| made.get(at).cloned().flatten()).collect(), work)
     }
@@ -1413,6 +1418,40 @@ impl Tape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// En el repaso ayudan otros hilos, pero las pinturas las evalúa el de la banda: las que dibujan por franjas recuerdan
+    /// las suyas en cada hilo, y cobrarían otra vez la misma.
+    #[test]
+    fn paints_stay_in_the_thread_of_the_band() {
+        use std::{collections::HashSet, sync::Mutex, thread};
+        struct Seen(Mutex<HashSet<thread::ThreadId>>);
+        impl Paint for Seen {
+            fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+                self.0.lock().unwrap().insert(thread::current().id());
+                out.fill([(x % 7) as f32 / 7.0, (y % 5) as f32 / 5.0, 0.5, 1.0]);
+            }
+        }
+        let paint = Arc::new(Seen(Mutex::default()));
+        // Casillas que se tocan a mitad de píxel.
+        let order = |i: usize| {
+            let mut path = Path::new();
+            path.rect((i % 60) as f64 * 5.3, (i / 60) as f64 * 5.3, 5.3, 5.3);
+            let (shape, ctm) = (Shape::Fill(FillRule::NonZero), Matrix::IDENTITY);
+            Order { path: Arc::new(path), shape, ctm, paint: paint.clone(), blend: Blend::NORMAL, clip: None }
+        };
+        let tape = Tape { orders: (0..3600).map(order).collect(), ..Tape::default() };
+        let (area, budget) = (IRect::new(0, 0, 318, 318), Budget::new(1 << 30, 1 << 40));
+        let pre = tape.prepare(&Matrix::IDENTITY, area, &budget).unwrap();
+        for _ in 0..5 {
+            let mut layers = vec![Layer::new(area).unwrap()];
+            layers[0].track(false).unwrap();
+            let masks = tape.draw_whole(&pre, area, &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
+            let before = gr_comp::resolve(&layers[0], 1).unwrap();
+            samples::refine(&tape, &pre, &mut layers, &masks, &budget).unwrap();
+            assert!(before != gr_comp::resolve(&layers[0], 1).unwrap());
+        }
+        assert_eq!(paint.0.lock().unwrap().len(), 1);
+    }
 
     /// Quitar el hueco deja lo demás igual, también dentro de un tramo con valores.
     #[test]

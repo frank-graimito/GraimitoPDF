@@ -6,7 +6,7 @@ Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra depend
 protocolo de [PDF Arena](https://pdf-arena.com/), donde el 26-12-2026 entró en primer lugar, con un 99,57 %.
 
 ```sh
-cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.3 --locked graimito
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.4 --locked graimito
 graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
@@ -19,7 +19,7 @@ Hace falta Rust 1.100 o posterior. Se desarrolla y se mide en macOS; para Linux 
 - **Imágenes**: JPEG, JPEG 2000, JBIG2 y CCITT, con códecs propios.
 - **Ficheros**: Flate en paralelo, LZW, Brotli, cifrado con contraseña vacía, anotaciones, capas y reparación de documentos rotos.
 - **El dibujo es el mismo con cualquier número de hilos**: lo que sale en él nunca se decide por el reloj.
-- **Entrada hostil**: memoria y trabajo contados por página. Ante un fichero malicioso da un error limpio en vez de colgarse; las excepciones conocidas están en `STATUS.md`.
+- **Entrada hostil**: memoria y trabajo contados por página. Ante un fichero malicioso da un error limpio en vez de colgarse. Lo que se escape a esa cuenta lo corta una red de seguridad a los 30 s o los 4 GB.
 
 No es un visor con ventana, no edita ni extrae texto.
 
@@ -43,10 +43,10 @@ Resultados oficiales de la 0.1.3 en PDF Arena, medidos por la arena el 26-12-202
 
 Las dos páginas que faltan son una de fuentes estándar sin incrustar y otra en la que difiere el grosor de una línea fina.
 
-Son unas 45.000 líneas de Rust en 12 crates, más 8.400 de pruebas (361). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+Son unas 49.000 líneas de Rust en 12 crates, más 8.900 de pruebas (449). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
-cargo test --workspace                                                  # 338; hace falta python3
+cargo test --workspace                                                  # 423; hace falta python3
 GRAIMITO_PY=python GRAIMITO_JBIG2=pdf-arena/jbig2 \
   cargo test -p gr-codecs -- --ignored                                  # otras 23: Python con Pillow y la carpeta jbig2 de la arena
 ```
@@ -59,7 +59,7 @@ v0.1.3 ha pasado poco más de un día.
 
 1. **El prompt.** Un documento de contexto (reglas de la arena, metas, qué no se puede hacer) y un encargo: que un agente, Claude Code, llevara la
    dirección técnica en bucle y preguntara solo lo importante.
-2. **Los encargos.** Ese agente coordinador ha escrito 49, uno por problema. Casi todos llevan lo mismo: la medida de partida, la meta con un número,
+2. **Los encargos.** Ese agente coordinador ha escrito unos 50, uno por problema. Casi todos llevan lo mismo: la medida de partida, la meta con un número,
    qué leer antes, qué ficheros tocar, qué se probó ya sin éxito, cómo comprobarlo y cuándo parar. «No se puede, y por esto» también es una respuesta válida.
 3. **Orca.** Cada encargo es un trabajador con su rama y su *worktree*, hasta cuatro a la vez, con Claude, Codex o Cursor. Al acabar avisa al
    coordinador, que lee el cambio, pasa las pruebas y lo integra. Una cola propia ([scripts/turno.py](scripts/turno.py)) reparte la máquina, para que
@@ -68,6 +68,8 @@ v0.1.3 ha pasado poco más de un día.
    uno con otro en 40.000 programas al azar.
 5. **Revisión.** Cuatro rondas de agentes que buscan fallos en el código nuevo y otros que intentan refutarlos: 36 confirmados, 34 arreglados y dos
    aceptados. Es lo que más ha servido.
+6. **Ataque.** Para la 0.1.4, cinco agentes fabricaron 274 PDF pequeños que agotaran el tiempo o la memoria: 57 hallazgos. Otros lo arreglaron por
+   partes, y un revisor por parte intentó romper el arreglo. Los cuatro lo consiguieron, y hubo una segunda vuelta.
 
 El repositorio se publica con el trabajo ya integrado; las ramas de los agentes no se suben.
 

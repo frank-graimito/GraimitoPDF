@@ -366,7 +366,7 @@ del asignador). En el cobro de las épocas había tres causas de fallo, todas an
 - **Deshacer la primera casilla de un mosaico** devolvía también las cabeceras y el contenido de sus formularios, que siguen en uso. Mismo final.
 
 **Se queda**: el trabajo contado sí depende un poco del reparto (un lote cobra por figura; en serie, por operador). Solo importaría en un contenido que
-acabe justo en el tope de 4.000 millones.
+acabe justo en el tope. Desde la 0.1.4 (abajo) el gasto ya no depende de los hilos.
 
 ## Fidelidad: no queda nada barato (26-12-2026)
 Codex separó el error del motor del de la referencia en las sesiones que más `dif` dan, con geometría propia a 32 × 32 muestras. El motor no se toca.
@@ -377,3 +377,21 @@ Codex separó el error del motor del de la referencia en las sesiones que más `
 - **Babel e Infinito**: motor y referencia quedan a la misma distancia de la geometría fina (0,789 y 0,847 en la portada de Babel). Resolver por
   muestras los bordes del zoom daría 0,004 puntos como mucho.
 - **Ovillo**: unos 0,009 puntos con más sublíneas, a cambio del tiempo y la memoria de la tabla de arriba.
+
+## Entrada hostil: presupuesto por página y red de seguridad (27-12-2026)
+La 0.1.3 contaba memoria y trabajo, pero no todo ni a su precio: 111 PDF hechos para eso encontraron 16 formas de pasar de 45 s o de varios
+gigas con un fichero pequeño. Un proceso cortado cuenta como caso perdido; un error limpio, no.
+
+- **Una unidad de trabajo es 1,5 ns de reloj con 8 hilos, y una página tiene 10^10** (unos 15 s). Cada precio sale de medir la operación, no de
+  contar bytes. Helipuerto, la página sana más cara, gasta un tercio.
+- **El gasto no depende de los hilos.** Lo repartido cobra lo mayor entre su parte más cargada y una fracción fija del total. Antes, un PDF al
+  borde salía bien con 8 hilos y daba error con 1.
+- **Se cobra antes de hacer**, también lo que falla: un filtro o una imagen rota que se reintenta en cada uso era el ataque más barato.
+- **Cinco agentes atacaron el resultado** con 274 PDF: 57 hallazgos de unas 25 causas. Se arreglaron por carriles, y otro agente intentó
+  romper cada arreglo; en los cuatro carriles encontró fallos, incluidas páginas sanas que habían empezado a dar error.
+- **Lo más grave no era de tiempo**: las capas y las máscaras se recordaban por su dirección de memoria. Al soltarse un diccionario y ocupar otro su
+  sitio, el dibujo cambiaba de una vez a otra. Ahora la clave es el número de objeto, o el diccionario se retiene.
+- **Red de seguridad** (`crates/cli/src/net.rs`), para lo que se escape: si un paso pasa de 30 s o el proceso de 4 GB, error y salida 1. Mira el
+  reloj, así que es la única excepción a la regla de decidir por trabajo contado: puede cortar una página, nunca cambiar su dibujo. En macOS se
+  mira la huella y no la memoria residente, que no cuenta lo que el sistema ha comprimido.
+- **Se queda**: unos pocos ataques siguen acabando en la red y no en el presupuesto. Encarecer su operación acercaría el tope a páginas sanas.

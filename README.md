@@ -18,7 +18,7 @@ Hace falta Rust 1.100 o posterior. Se desarrolla y se mide en macOS; para Linux 
 - **Texto**: TrueType (con sus instrucciones), CFF, Type 1 y Type 3. Si el PDF no trae la fuente, usa la del sistema o las que lleva dentro.
 - **Imágenes**: JPEG, JPEG 2000, JBIG2 y CCITT, con códecs propios.
 - **Ficheros**: Flate en paralelo, LZW, Brotli, cifrado con contraseña vacía, anotaciones, capas y reparación de documentos rotos.
-- **El dibujo es el mismo con cualquier número de hilos**: nada se decide por el reloj.
+- **El dibujo es el mismo con cualquier número de hilos**: lo que sale en él nunca se decide por el reloj.
 - **Entrada hostil**: memoria y trabajo contados por página. Ante un fichero malicioso da un error limpio en vez de colgarse; las excepciones conocidas están en `STATUS.md`.
 
 No es un visor con ventana, no edita ni extrae texto.

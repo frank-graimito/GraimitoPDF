@@ -1023,6 +1023,13 @@ impl Interp<'_> {
     }
 }
 
+/// Muestras que se convierten de una imagen de `pixels`. Con un solo componente, una tabla con todos sus valores, por pocos
+/// que tenga la imagen; de 16 bits, solo si tiene más.
+fn converted(space: &ColorSpace, pixels: u64, bits: u8) -> u64 {
+    let table = 1 << bits.min(16);
+    if space.comps() == 1 && (bits <= 8 || pixels > table) { table } else { pixels }
+}
+
 /// Las que se pueden leer ya, sin repetir ninguna de las que `new` dice que no se conocen, y las que esperan. La que espera
 /// no reserva las suyas: si no, en una cadena en la que la máscara de cada imagen es la anterior saldría una por tanda. Así,
 /// tras cada tanda se conoce algo más de todas las que quedan, y como mucho hay tres.
@@ -1076,10 +1083,18 @@ impl Plan<'_> {
 
     /// Lo que se espera que cueste leerla, en nanosegundos más o menos: en un hilo y repartida entre todos.
     fn cost(&self, doc: &Doc) -> [u64; 2] {
-        // Varias como estas no caben a la vez en la memoria: siempre solas. Tampoco las que pasan por filas y tienen más
-        // filtros que ese Flate, que dan lo suyo de una vez.
+        // Varias como estas no caben a la vez en la memoria: siempre solas. Tampoco las que pasan por filas si antes de su Flate
+        // hay otro filtro del que pueda salir mucho más de lo que entra, que lo da de una vez.
+        let is = |f: &Obj, names: &[&[u8]]| {
+            doc.resolve(f).is_ok_and(|f| f.as_name().is_some_and(|name| names.contains(&name)))
+        };
         let bulky = |dict: &Dict, head: &Head| {
-            head.size() > WHOLE && matches!(doc.at(dict, b"Filter"), Ok(Obj::Array(a)) if a.len() > 1)
+            let Ok(Obj::Array(a)) = doc.at(dict, b"Filter") else { return false };
+            let grows = |f: &Obj| !is(f, &[b"ASCII85Decode", b"A85", b"ASCIIHexDecode", b"AHx", b"Crypt"]);
+            head.size() > WHOLE
+                && a.split_last().is_some_and(|(last, before)| {
+                    is(last, &[b"FlateDecode", b"Fl"]) && before.iter().take(32).any(grows)
+                })
         };
         let mask = match &self.kind {
             Kind::Color(c) if let Alpha::Mask(m, plan) = &c.alpha => bulky(&m.dict, &plan.head),
@@ -1097,15 +1112,17 @@ impl Plan<'_> {
             }
             _ => [self.work(), self.work() / 2],
         };
-        // Convertir el color y sumar cada celda sí se reparte del todo.
+        // Convertir el color y sumar cada celda sí se reparte del todo; una tabla, no.
         let (head, area) = (self.head(), self.area());
         let pixels = (head.width as u64).saturating_mul(head.height as u64) / (head.shrink * head.shrink) as u64;
-        let convert = match &self.kind {
-            Kind::Color(c) => c.space.as_ref().map_or(0, ColorSpace::pixel_time).saturating_mul(pixels),
-            _ => 0,
-        };
-        let place = convert.min(1 << 36) + if area < pixels { 4 * area } else { 0 };
-        [read + place, alone + place / pool::threads() as u64]
+        let (mut place, mut table) = (if area < pixels { 4 * area } else { 0 }, 0);
+        if let Kind::Color(c) = &self.kind
+            && let Some(cs) = &c.space
+        {
+            let convert = cs.pixel_time().saturating_mul(converted(cs, pixels, head.bits)).min(1 << 36);
+            *(if cs.comps() == 1 { &mut table } else { &mut place }) += convert;
+        }
+        [read + place + table, alone + place / pool::threads() as u64 + table]
     }
 
     /// El último de sus filtros.
@@ -1202,10 +1219,9 @@ impl Loader<'_> {
             }
             _ => None,
         };
-        let convert = |space: &ColorSpace, w: usize, h: usize| {
-            // Con un solo componente se convierte una tabla con todos sus valores, no cada píxel.
-            let most = if space.comps() == 1 { 1 << c.head.bits.clamp(8, 16) } else { u64::MAX };
-            let (pixels, batch) = ((w as u64).saturating_mul(h as u64).min(most), space.batch_cost());
+        let convert = |space: &ColorSpace, w: usize, h: usize, bits: u8| {
+            let pixels = converted(space, (w as u64).saturating_mul(h as u64), bits);
+            let batch = space.batch_cost();
             // Sin función de tinta puede haber igual una cuenta larga por muestra; entre todos los hilos, la cuarta parte.
             let own = if batch == 0 { price(space.pixel_time().saturating_mul(pixels) / 4) } else { 0 };
             self.budget.work(batch.saturating_mul(pixels).div_ceil(8).saturating_add(own))
@@ -1213,9 +1229,9 @@ impl Loader<'_> {
         let Some(source) = source else {
             let Some((data, cs)) = ready else { return Err(BAD) };
             // Se cobra lo mismo que leyéndola del original: que ya esté convertida depende de los hilos.
-            let (width, height, interpolate) = (c.head.width, c.head.height, c.interpolate);
-            convert(cs, width, height)?;
-            let rows = Rows::done(&ImageSpec { width, height, bits: 8, decode: None, interpolate }, place)?;
+            let (width, height, bits, interpolate) = (c.head.width, c.head.height, c.head.bits, c.interpolate);
+            convert(cs, width, height, bits)?;
+            let rows = Rows::done(&ImageSpec { width, height, bits, decode: None, interpolate }, place)?;
             self.charge(&rows, c.head.size(), data.len())?;
             let matte = matte.filter(|m| m.len() == cs.comps()).map(|m| cs.to_rgb(&m));
             return Ok(Arc::new(Image::new(rows.whole(&data)?, alpha, matte)));
@@ -1228,7 +1244,7 @@ impl Loader<'_> {
             };
             let (decode, interpolate) = (c.decode.clone(), c.interpolate);
             let spec = ImageSpec { width: h.width, height: h.height, bits: h.bits, decode, interpolate };
-            convert(&space, h.width, h.height)?;
+            convert(&space, h.width, h.height, h.bits)?;
             let rows = Rows::color(&spec, &space, c.key.as_deref(), place);
             used = Some(space);
             rows
@@ -1254,7 +1270,9 @@ impl Loader<'_> {
                 return Ok(px.clone().filter(|_| known.same(space)));
             }
             let Some(raster) = kept.get(id, head) else { return Ok(None) };
-            let same = (raster.width, raster.height, raster.comps) == (head.width, head.height, space.comps());
+            // Con otras medidas costaría otra cosa que la original.
+            let same = (raster.width, raster.height, raster.bits, raster.comps)
+                == (head.width, head.height, head.bits, space.comps());
             if !same || kept.ready.len() >= MAX_READY {
                 return Ok(None);
             }
@@ -1382,10 +1400,7 @@ impl Loader<'_> {
 
     /// Cobra lo que retiene una imagen ya colocada y lo que cuesta leerla. `whole`: lo que ocupa, si llega de una vez.
     fn charge<const C: usize>(&self, rows: &Rows<C>, input: u64, whole: usize) -> Result<()> {
-        // Leerla en varios hilos, 0,27 ns por byte. Reducir cada fila tiene un coste fijo incluso si solo aporta un byte, y
-        // colocarla, aunque tenga un píxel, otro: un microsegundo y medio. Las tablas se hacen cada vez.
-        let tables = rows.tables() as u64 / 4;
-        self.budget.work(900 + tables + input / 6 + 8 * rows.needed().len() as u64)?;
+        self.budget.work(rows.work(input))?;
         self.budget.take(rows.bytes(whole) as u64)
     }
 
@@ -1815,4 +1830,86 @@ fn small_images_hold_little() {
     let (memory, work) = budget.used();
     // Dos planos de 9 × 9, su orden y el trazado; y ni rastro de la tabla de 65.536 opacidades.
     assert!((500_000..2_000_000).contains(&memory) && (1_500_000..5_000_000).contains(&work), "{memory} {work}");
+}
+
+/// Que una imagen pequeña ya esté convertida depende de qué hilo llegue antes: se paga lo mismo que si no lo estuviera.
+#[test]
+fn ready_images_cost_the_same() {
+    let image = |head: &str, data: &str| {
+        let n = data.len();
+        format!("<</Subtype/Image/Filter/AHx/Length {n}{head}>>stream\n{data}\nendstream")
+    };
+    let code = format!("{{ {} 0 1 }}", "sin 2 mul ".repeat(200));
+    let objs = [
+        format!("<</FunctionType 4/Domain[0 1]/Range[0 1 0 1 0 1]/Length {}>>stream\n{code}\nendstream", code.len()),
+        image(
+            "/Width 5/Height 5/BitsPerComponent 8/ColorSpace[/Indexed/DeviceRGB 1<010203F0E0D0>]",
+            &"0001".repeat(13),
+        ),
+        image("/Width 9/Height 9/BitsPerComponent 1/ColorSpace[/Indexed/DeviceRGB 1<010203F0E0D0>]", &"A580".repeat(9)),
+        image("/Width 3/Height 4/BitsPerComponent 8/ColorSpace/DeviceCMYK", &"0055AAFF".repeat(12)),
+        image("/Width 1/Height 1/BitsPerComponent 8/ColorSpace[/Separation/X/DeviceRGB 3 0 R]", "77"),
+        "<</XObject<</A 4 0 R/B 5 0 R/C 6 0 R/D 7 0 R>>>>".into(),
+    ];
+    let mut pdf = String::from(
+        "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj ",
+    );
+    for (i, o) in objs.iter().enumerate() {
+        pdf += &format!("{} 0 obj{o} endobj ", i + 3);
+    }
+    let doc = Doc::from_bytes((pdf + "trailer<</Root 1 0 R>>").into_bytes()).unwrap();
+    let res = doc.resolve(&Obj::Ref(gr_doc::Ref { num: 8, r#gen: 0 })).unwrap();
+    for name in ["A", "B", "C", "D"] {
+        for size in ["2 0 0 2", "70 0 0 70", "40 30 -30 40"] {
+            let used = |full: bool| {
+                let budget = Budget::new(1 << 30, 1 << 30);
+                let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+                it.fx.page = Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 });
+                (it.target, it.tape.direct) = (Some((100, 100, None)), true);
+                if full {
+                    let none = |i| (1000 + i, (ColorSpace::device(1).unwrap(), None));
+                    lock(&it.images.rasters).ready = (0..MAX_READY as u32).map(none).collect();
+                }
+                it.raw(format!("{size} 30 5 cm /{name} Do").as_bytes(), res.as_dict().unwrap()).unwrap();
+                it.settle().unwrap();
+                it.raw(format!("/{name} Do").repeat(3).as_bytes(), res.as_dict().unwrap()).unwrap();
+                it.settle().unwrap();
+                let ready = lock(&it.images.rasters).ready.values().filter(|r| r.1.is_some()).count();
+                assert_eq!(ready, 1 - full as usize, "{name}");
+                budget.used()
+            };
+            let (first, again) = (used(false), used(true));
+            assert_eq!(first, again, "{name} {size}");
+            // Un píxel de una tinta paga la tabla entera: la función en 256 puntos, 2.400 unidades cada uno entre ocho hilos.
+            assert!(name != "D" || first.1 > 256 * 200, "{first:?}");
+        }
+    }
+}
+
+/// Una imagen con un Flate detrás de otro se lee sola: el primero da de una vez hasta medio giga. Si lo de antes no crece,
+/// o si lo que queda es un códec, se reparte como cualquiera.
+#[test]
+fn inflating_twice_is_done_alone() {
+    let alone = |filter: &str, mask: bool| {
+        let (doc, stream, head) = single(filter, "", 4200);
+        let place = Place { ctm: Matrix::IDENTITY, area: gr_base::IRect::new(0, 0, 1, 1) };
+        let own = |head| MaskPlan { head, kind: MaskKind::Soft, decode: None, interpolate: false };
+        let (space, decode, matte, interpolate) = (None, None, None, false);
+        let (dict, data) = (stream.dict.clone(), Data::File(stream.clone()));
+        let plan = if mask {
+            let alpha = Alpha::Mask(stream, own(head));
+            let head = Head { width: 1, height: 1, bits: 8, comps: 1, indexed: false, shrink: 1 };
+            let color = ColorPlan { head, space, decode, interpolate, key: None, matte, alpha };
+            Plan { dict: Arc::new(Dict::default()), data: Data::Inline(b""), place, kind: Kind::Color(Box::new(color)) }
+        } else {
+            Plan { dict, data, place, kind: Kind::Stencil(own(head), Arc::new(Solid([0.0; 4]))) }
+        };
+        plan.cost(&doc) == [1 << 36, 0]
+    };
+    for mask in [false, true] {
+        assert!(
+            ["/Fl/Fl", "/A85/LZW/FlateDecode", "/RL/Fl", "/BrotliDecode/Fl", "5/Fl"].iter().all(|f| alone(f, mask))
+        );
+        assert!(!["/Fl", "/A85/Fl", "/ASCIIHexDecode/A85/FlateDecode", "/Fl/DCT"].iter().any(|f| alone(f, mask)));
+    }
 }

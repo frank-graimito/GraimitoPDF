@@ -496,6 +496,9 @@ pub struct Rows<const C: usize> {
     /// Inverso del peso de cada celda horizontal.
     share: Vec<f64>,
     down: Vec<Span>,
+    /// Si es tan pequeña que puede llegar ya convertida, lo que ocupa así. Que llegue depende de los hilos: se cobra lo mismo
+    /// de las dos maneras.
+    small: Option<usize>,
     /// Cada celda es una muestra.
     same: bool,
     /// Columnas de la imagen que se miran.
@@ -551,7 +554,7 @@ impl Rows<4> {
         Self::new(spec, space.comps() * spec.bits as usize, decoder(spec, space, key)?, place)
     }
 
-    /// Imagen cuyas filas ya son lo que dio [`converted`].
+    /// Imagen cuyas filas ya son lo que dio [`converted`]. `spec` es la de antes de convertirla.
     pub fn done(spec: &ImageSpec, place: &Place) -> Result<Self> {
         Self::new(spec, 64, Decoder::Done, place)
     }
@@ -684,6 +687,7 @@ impl<const C: usize> Rows<C> {
             map,
             area,
             sink: Mutex::new(Sink::default()),
+            small: (C == 4 && w * h <= SMALL).then_some(8 * w * h),
             same: single(&across) && single(&down),
             few: if across.iter().all(|s| s.len() <= TAPS_FEW) {
                 let weights = |s: &Span| std::array::from_fn(|i| if i < s.len() { s.weight(s.first + i) } else { 0 });
@@ -701,19 +705,33 @@ impl<const C: usize> Rows<C> {
     /// imagen, si llega de una vez ([`Self::whole`]); si llega por partes, 0.
     pub fn bytes(&self, data: usize) -> usize {
         let cells = 2 * self.down.len() * self.line();
-        size_of::<Plane<C>>() + self.direct(data).map_or(cells, |d| d.2.max(cells))
+        let kept = match self.small {
+            // Como estaba retiene además su tabla.
+            Some(n) => self.span().map_or(0, |(_, s)| {
+                (s.len() * size_of::<(u32, f32)>() + n + size_of::<[[u16; 4]; 256]>()).min(self.seen())
+            }),
+            None => self.direct(data).map_or(0, |d| d.2),
+        };
+        size_of::<Plane<C>>() + kept.max(cells)
     }
 
-    /// Lo que ocupan las tablas con las que se convierten sus muestras.
-    pub fn tables(&self) -> usize {
-        self.decoder.bytes()
+    /// Unidades de `Budget` que cuesta colocarla y leer sus `input` bytes entre todos los hilos: 0,27 ns por muestra. Reducir
+    /// cada fila tiene un coste fijo incluso si solo aporta un byte, y colocarla, aunque tenga un píxel, otro: un microsegundo
+    /// y medio, con la tabla de una pequeña. Las demás tablas, que se hacen cada vez, aparte.
+    pub fn work(&self, input: u64) -> u64 {
+        // Con menos de ocho bits cada byte trae varias muestras. Solo salen a la vez las de un bit que dan un canal.
+        let packed = if self.bits < 8 && (self.bits > 1 || self.decoder.channels() > 1) { 8 / self.bits } else { 1 };
+        let tables = if self.small.is_some() { 0 } else { self.decoder.bytes() as u64 / 4 };
+        900 + tables + input.saturating_mul(packed as u64) / 6 + 8 * self.needed().len() as u64
     }
 
-    /// Si una imagen de `data` bytes que llega de una vez se puede quedar como está y convertirse al pintar: su eje
-    /// horizontal, los píxeles cuyos pasos se guardan y lo que retiene entre todo. Solo si no pasa de los ocho bytes por
-    /// píxel que ocuparía copiar lo que se ve: de una enorme puede verse una esquina, y las tablas de una diminuta, repetida
-    /// un millón de veces, son gigas.
-    fn direct(&self, data: usize) -> Option<(Axis, Range<i32>, usize)> {
+    /// Lo que ocuparía copiar lo que se ve, a ocho bytes por píxel.
+    fn seen(&self) -> usize {
+        self.area.width().saturating_mul(self.area.height()).saturating_mul(8)
+    }
+
+    /// El eje horizontal de una imagen que se puede convertir al pintar, y los píxeles cuyos pasos se guardan.
+    fn span(&self) -> Option<(Axis, Range<i32>)> {
         let Map::Straight { u: u @ Axis::Center { .. }, v: Axis::Center { .. }, swap: false } = self.map else {
             return None;
         };
@@ -721,14 +739,19 @@ impl<const C: usize> Rows<C> {
         let size = STRETCH as i32;
         let x0 = self.area.x0.div_euclid(size).saturating_mul(size);
         let count = ((self.area.x1 as i64 - x0 as i64) as usize).next_multiple_of(STRETCH);
-        let held =
-            count.saturating_mul(size_of::<(u32, f32)>()).saturating_add(data).saturating_add(self.decoder.bytes());
-        let seen = self.area.width().saturating_mul(self.area.height());
-        let fits = self.next == 0
-            && self.decoder.cheap()
-            && data / self.stride >= self.needed().end
-            && held <= seen.saturating_mul(8);
-        fits.then_some((u, x0..x0.saturating_add(count as i32), held))
+        Some((u, x0..x0.saturating_add(count as i32)))
+    }
+
+    /// Si una imagen de `data` bytes que llega de una vez se puede quedar como está y convertirse al pintar: su eje
+    /// horizontal, los píxeles cuyos pasos se guardan y lo que retiene entre todo. Solo si no pasa de los ocho bytes por
+    /// píxel que ocuparía copiar lo que se ve: de una enorme puede verse una esquina, y las tablas de una diminuta, repetida
+    /// un millón de veces, son gigas.
+    fn direct(&self, data: usize) -> Option<(Axis, Range<i32>, usize)> {
+        let (u, span) = self.span()?;
+        let held = (span.len() * size_of::<(u32, f32)>()).saturating_add(data).saturating_add(self.decoder.bytes());
+        let fits =
+            self.next == 0 && self.decoder.cheap() && data / self.stride >= self.needed().end && held <= self.seen();
+        fits.then_some((u, span, held))
     }
 
     /// Valores por celda de los que se guardan.

@@ -446,7 +446,8 @@ fn truncated_and_impossible() {
 }
 
 /// Entera, en trozos y con cada fila por su lado: los mismos bits. Reducida, ampliada, del revés, tumbada y girada.
-/// Una imagen pequeña convertida por adelantado da lo mismo que convertirla cada vez.
+/// Una imagen pequeña convertida por adelantado da lo mismo que convertirla cada vez, y cuesta lo mismo: lo que se cobra
+/// no puede depender de qué imágenes le dio tiempo a convertir a otro hilo.
 #[test]
 fn converted_image_matches_the_original() {
     let mut r = Rng(31);
@@ -462,8 +463,11 @@ fn converted_image_matches_the_original() {
         let data = r.bytes(rows.stride() * h);
         let Some(ready) = gr_paint::converted(&s, &cs, &data).unwrap() else { continue };
         some += 1;
+        let done = Rows::done(&s, &place).unwrap();
+        assert_eq!(rows.bytes(data.len()), done.bytes(ready.len()), "{case}");
+        assert_eq!(rows.work(data.len() as u64), done.work(data.len() as u64), "{case}");
         let plain = Image::new(rows.whole(&Arc::new(data)).unwrap(), None, None);
-        let ready = Image::new(Rows::done(&s, &place).unwrap().whole(&Arc::new(ready)).unwrap(), None, None);
+        let ready = Image::new(done.whole(&Arc::new(ready)).unwrap(), None, None);
         assert_eq!(pixels(&plain), pixels(&ready), "{case}");
     }
     assert!(some > 10);
@@ -549,14 +553,27 @@ fn small_deep_masks_need_no_table() {
             let read = |side: usize| {
                 let s = ImageSpec { decode: decode.clone(), ..spec(side, side, 16) };
                 let rows = Rows::mask(&s, MaskKind::Soft, &at(full)).unwrap();
-                let tables = rows.tables();
+                let tables = rows.work(0) - 900 - 8 * rows.needed().len() as u64;
                 let mask = feed(rows, &pack(&vec![v; side * side], side, 16));
                 (tables, pixels(&Stencil::new(mask, Arc::new(Solid([1.0; 4])))))
             };
             let (small, large) = (read(1), read(257));
-            assert!((small.0, large.0) == (0, 1 << 17) && small.1 == large.1, "{v} {decode:?}");
+            assert!((small.0, large.0) == (0, 1 << 15) && small.1 == large.1, "{v} {decode:?}");
         }
     }
+}
+
+/// Con menos de ocho bits se paga por muestra y no por byte, salvo si salen ocho a la vez: las de un bit en un canal.
+#[test]
+fn packed_samples_are_paid_one_by_one() {
+    let full = Matrix::new(W as f64, 0.0, 0.0, W as f64, 0.0, 0.0);
+    let palette = |hival| ColorSpec::Indexed { base: Box::new(ColorSpec::Rgb), hival, table: (0..48).collect() };
+    let cost = |bits: u8, cs: ColorSpec| {
+        let rows = Rows::color(&spec(1000, 1000, bits), &space(cs), None, &at(full)).unwrap();
+        rows.work(6_000_000) - rows.work(0)
+    };
+    assert_eq!([1, 2, 4, 8].map(|b| cost(b, palette((1 << b.min(4)) - 1))), [8, 4, 2, 1].map(|n| n * 1_000_000));
+    assert_eq!([1, 2, 4, 8].map(|b| cost(b, ColorSpec::Gray)), [1, 4, 2, 1].map(|n| n * 1_000_000));
 }
 
 /// Quedarse con la imagen como viene, y con las tablas para leerla, solo si ocupa menos que lo que se ve de ella.

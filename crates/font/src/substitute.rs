@@ -1,8 +1,4 @@
 use crate::FontSpec;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
-};
 
 macro_rules! liberation {
     ($family:literal, $variant:literal) => {
@@ -99,7 +95,7 @@ impl Choice {
         }]
     }
 
-    pub(crate) fn system(&self) -> Option<(Arc<Vec<u8>>, usize)> {
+    pub(crate) fn system(&self) -> Option<(&'static [u8], usize)> {
         if self.cjk {
             return Some((read("Supplemental/Arial Unicode.ttf")?, 0));
         }
@@ -142,18 +138,35 @@ impl Choice {
     }
 }
 
-/// Las del sistema se comparten: la de CJK ocupa 23 MB y un documento puede pedirla varias veces.
-fn read(file: &str) -> Option<Arc<Vec<u8>>> {
-    static OPEN: Mutex<BTreeMap<String, Weak<Vec<u8>>>> = Mutex::new(BTreeMap::new());
+/// Las del sistema se proyectan una vez y ya no se sueltan: la de CJK ocupa 23 MB y de ella se usan unas pocas letras.
+/// Son las de la lista de arriba, así que las proyecciones están contadas.
+#[cfg(unix)]
+fn read(file: &str) -> Option<&'static [u8]> {
+    use std::{collections::BTreeMap, os::fd::AsRawFd, sync::Mutex};
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    }
+    static OPEN: Mutex<BTreeMap<String, &'static [u8]>> = Mutex::new(BTreeMap::new());
     let mut open = OPEN.lock().ok()?;
-    if let Some(data) = open.get(file).and_then(Weak::upgrade) {
+    if let Some(data) = open.get(file) {
         return Some(data);
     }
-    let path = format!("/System/Library/Fonts/{file}");
-    if std::fs::metadata(&path).ok()?.len() > 64 << 20 {
+    let font = std::fs::File::open(format!("/System/Library/Fonts/{file}")).ok()?;
+    let len = usize::try_from(font.metadata().ok()?.len()).ok().filter(|n| (1..=64 << 20).contains(n))?;
+    // SAFETY: proyección nueva, privada y de solo lectura (PROT_READ = 1, MAP_PRIVATE = 2) de un descriptor abierto; no
+    // toca memoria existente.
+    let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, font.as_raw_fd(), 0) };
+    if p as isize == -1 {
         return None;
     }
-    let data = Arc::new(std::fs::read(path).ok()?);
-    open.insert(file.into(), Arc::downgrade(&data));
+    // SAFETY: `p` apunta a `len` bytes legibles que nadie suelta. El fichero está en el volumen sellado del sistema: no
+    // cambia ni encoge con el proceso en marcha.
+    let data: &'static [u8] = unsafe { std::slice::from_raw_parts(p, len) };
+    open.insert(file.into(), data);
     Some(data)
+}
+
+#[cfg(not(unix))]
+fn read(_: &str) -> Option<&'static [u8]> {
+    None
 }

@@ -80,9 +80,8 @@ pub struct Glyph {
 enum Source {
     Type3,
     TrueType(Arc<[u8]>, Layout),
-    /// Conservar el búfer leído del sistema, sin copiar toda la colección.
-    System(Arc<Vec<u8>>, Layout),
-    Bundled(&'static [u8], Layout),
+    /// Una de las nuestras o del sistema.
+    Substitute(&'static [u8], Layout),
     PostScript(Box<Program>),
 }
 
@@ -93,12 +92,12 @@ impl Source {
         }
         let Some(data) = &spec.program else {
             if let Some((data, i)) = choice.system()
-                && let Some(layout) = Face::nth(&data, i).map(|f| f.layout)
+                && let Some(layout) = Face::nth(data, i).map(|f| f.layout)
             {
-                return Ok(Self::System(data, layout));
+                return Ok(Self::Substitute(data, layout));
             }
             let data = choice.bundled();
-            return Ok(Self::Bundled(data, Face::parse(data).ok_or(Error::Syntax("programa de fuente"))?.layout));
+            return Ok(Self::Substitute(data, Face::parse(data).ok_or(Error::Syntax("programa de fuente"))?.layout));
         };
         if data.len() > 64 << 20 {
             return Err(Error::Limit("programa de fuente"));
@@ -129,8 +128,7 @@ impl Source {
     fn face(&self) -> Option<Face<'_>> {
         Some(match self {
             Self::TrueType(data, layout) => Face::at(data, *layout),
-            Self::System(data, layout) => Face::at(data, *layout),
-            Self::Bundled(data, layout) => Face::at(data, *layout),
+            Self::Substitute(data, layout) => Face::at(data, *layout),
             _ => return None,
         })
     }

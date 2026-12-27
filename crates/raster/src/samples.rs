@@ -10,6 +10,9 @@ const TOL: f64 = 0.01;
 
 /// Cruces por fila que caben sin salir de su sitio.
 const NEAR: usize = 7;
+/// Con más aristas que estas, los cruces se reparten de píxel en píxel: si van de arriba abajo, los de todas las filas juntas son
+/// cientos de megas en cada hilo.
+const MANY: usize = 1 << 12;
 
 /// Una arista sobre las filas `rows.0..rows.1`: cruza la fila `j` en `x + slope · j`, en muestras desde la izquierda del
 /// área y contando que la muestra `i` está en `i`.
@@ -35,13 +38,23 @@ struct Row {
     at: [i32; NEAR],
 }
 
+/// Un cruce de la fila `j`, de modo que ordenados quedan por filas.
+fn far(j: usize, at: i32) -> u64 {
+    (j as u64) << 32 | (at as u32 ^ 1 << 31) as u64
+}
+
 /// Cruces de un contorno con las filas de muestras de un área.
 #[derive(Default)]
 pub struct Samples {
     edges: Vec<Edge>,
     rows: Vec<Row>,
-    /// Los que no caben en su fila.
-    more: Vec<(u32, i32)>,
+    /// Los que no caben en su fila, con ella delante ([`far`]).
+    more: Vec<u64>,
+    /// Filas cuyos cruces están repartidos, y la última que hay que repartir.
+    ready: std::ops::Range<usize>,
+    last: usize,
+    /// Unidades de [`crate::spent`] de recorrer las aristas de la última figura y de repartir y ordenar sus cruces.
+    pub(crate) work: u64,
     sorted: bool,
     /// Por fila: vueltas a la izquierda de lo vivo, cuántas aristas lo atraviesan y la última de ellas.
     turns: Vec<i32>,
@@ -186,7 +199,9 @@ impl Samples {
         self.busy.resize(n, 0);
         // Solo cuenta donde `busy` no es 0, y ahí ya se ha escrito.
         self.edge.resize(self.edge.len().max(n), 0);
+        self.work = 0;
         for (id, e) in self.edges.iter().enumerate() {
+            self.work += 4 + (e.rows.1 - e.rows.0) as u64 / 4;
             let (id, r) = (id as u32, e.rows.0 as usize..e.rows.1 as usize);
             let (x, slope, turn) = ((e.x + e.slope * r.start as f64) as f32, e.slope as f32, e.turn);
             let e = (x, slope, turn, id);
@@ -205,15 +220,14 @@ impl Samples {
         }
         let first = self.busy.iter().position(|&b| b != 0).unwrap_or(0);
         let last = self.busy.iter().rposition(|&b| b != 0).map_or(0, |j| j + 1);
-        let many = most > 2;
-        if many {
-            self.cross(first, last);
-        }
+        (self.ready, self.last) = (0..0, last);
         first..last
     }
 
-    /// Reparte los cruces por las filas en las que hay más de uno dentro de lo vivo.
-    fn cross(&mut self, first: usize, last: usize) {
+    /// Reparte los cruces por las filas en las que hay más de uno dentro de lo vivo, desde `first`.
+    fn cross(&mut self, first: usize) {
+        let last = if self.edges.len() > MANY { self.last.min(first + GRID as usize) } else { self.last };
+        self.ready = first..last;
         if self.rows.len() < last {
             self.rows.resize(self.height, Row::default());
         }
@@ -228,10 +242,12 @@ impl Samples {
                 let (at, row) = (e.at(j) << 1 | (e.turn > 0) as i32, &mut self.rows[j]);
                 match row.at.get_mut(row.n as usize) {
                     Some(slot) => (*slot, row.n) = (at, row.n + 1),
-                    None => self.more.push((j as u32, at)),
+                    None => self.more.push(far(j, at)),
                 }
             }
         }
+        // En la fila casi no cuesta; los demás se ordenan.
+        self.work += (self.edges.len() + 8 * self.more.len()) as u64;
     }
 
     /// Tramos `inicio..fin` de muestras de dentro en la fila `j`, en orden y sin tocarse; fuera de lo vivo pueden no
@@ -254,6 +270,9 @@ impl Samples {
             }
             _ => {}
         }
+        if !self.ready.contains(&j) {
+            self.cross(j);
+        }
         let row = self.rows[j];
         let mut at = row.at;
         let near = &mut at[..row.n as usize];
@@ -266,10 +285,12 @@ impl Samples {
                 self.more.sort_unstable();
                 self.sorted = true;
             }
-            let at = |j: u32| self.more.partition_point(|m| m.0 < j);
+            let at = |j: usize| self.more.partition_point(|&m| m < far(j, i32::MIN));
+            near.sort_unstable();
             all = near.to_vec();
-            all.extend(self.more[at(j as u32)..at(j as u32 + 1)].iter().map(|m| m.1));
-            all.sort_unstable();
+            all.extend(self.more[at(j)..at(j + 1)].iter().map(|&m| (m as u32 ^ 1 << 31) as i32));
+            // Son dos trozos ordenados, y este orden los junta.
+            all.sort();
             &mut all[..]
         };
         let (mut turns, mut from) = (0, 0);

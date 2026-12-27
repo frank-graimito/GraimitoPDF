@@ -78,6 +78,7 @@ impl Masks {
                 }
             }
         }
+        crate::fill::spend(s.work);
         Ok(())
     }
 }
@@ -118,6 +119,22 @@ mod tests {
         points[1..].iter().for_each(|&(x, y)| p.line_to(Point { x, y }));
         p.close();
         p
+    }
+
+    /// Miles de aristas de arriba abajo cruzan todas las filas: se reparten por trozos, dan lo mismo y se cobra ordenarlas.
+    #[test]
+    fn crowded_rows_are_paid() {
+        let n = 5000;
+        let x = |i: usize| (i * 37 % 61) as f64 / 7.0;
+        let zigzag = poly(&(0..n).map(|i| (x(i), 64.0 * (i % 2) as f64)).collect::<Vec<_>>());
+        crate::spent();
+        let all = mask(&zigzag, FillRule::EvenOdd, IRect::new(0, 0, 8, 64));
+        assert!(crate::spent() > n as u64 * 512 * 7);
+        // Cada fila de píxeles por su cuenta: ahí no hay más que un trozo.
+        for y in 0..64 {
+            let row = mask(&zigzag, FillRule::EvenOdd, IRect::new(0, y, 8, y + 1));
+            assert_eq!(row, all[8 * y as usize..][..8]);
+        }
     }
 
     fn mask(path: &Path, rule: FillRule, area: IRect) -> Vec<u64> {

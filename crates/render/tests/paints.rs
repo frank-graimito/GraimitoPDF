@@ -131,6 +131,19 @@ fn defaults_cycles_and_junk() {
 const RAMP: &str = "/Function << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0] /C1 [0 0 1] >>";
 
 #[test]
+fn function_center_survives_cancelled_scales() {
+    let res = "/Shading << /S << /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 100 0 100] /Function 5 0 R >> >>";
+    let function =
+        stream("/FunctionType 4 /Domain [0 100 0 100] /Range [0 1]", b"{ 50 eq exch 50 eq and { 0 } { 1 } ifelse }");
+    // Solo es negro el centro exacto. Una escala sin deshacer sí tiene que desplazarlo.
+    for (cm, expected) in [("2 0 0 2 0 0 cm .5 0 0 .5 0 0 cm", 0), ("2 0 0 2 0 0 cm", 255)] {
+        let doc = pdf(res, format!("{cm} /S sh").as_bytes(), std::slice::from_ref(&function));
+        let pixels = render(&doc, &doc.page(0).unwrap(), 11, 11, &Options::default()).unwrap();
+        assert_eq!(pixels[3 * (5 * 11 + 5)], expected);
+    }
+}
+
+#[test]
 fn sh_fills_the_clip_and_patterns_keep_their_space() {
     let axial = |coords: &str, more: &str| {
         format!("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{coords}] {RAMP} {more} >>")

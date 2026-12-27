@@ -28,6 +28,8 @@ type Key = (u32, [u64; 6], [i32; 4]);
 /// Lo que recuerdan sombreados e imágenes.
 #[derive(Default)]
 pub(crate) struct Shadings {
+    /// Caja, tamaño en píxeles antes del redondeo y giro de la página.
+    pub page: Option<(Rect, (f64, f64), u16)>,
     patterns: HashMap<Key, Arc<dyn Paint>>,
     /// Lo que se ha cobrado por ellos: siguen ahí al empezar otra época.
     bytes: u64,
@@ -297,7 +299,12 @@ impl Interp<'_> {
             }
             _ => return Err(BAD),
         };
-        let shading = Shading::new(&look, &geometry, &Matrix::IDENTITY, m)?;
+        let mut shading = Shading::new(&look, &geometry, &Matrix::IDENTITY, m)?;
+        if *m == self.base
+            && let Some((bbox, pixels, rotate)) = self.shadings.page
+        {
+            shading.on_page(bbox, pixels, rotate);
+        }
         self.budget.take(shading.bytes())?;
         // Un solo punto de la función cuesta como 32 repartidos entre los hilos.
         self.budget.work(shading.cost().saturating_mul(8))?;

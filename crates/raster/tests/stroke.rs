@@ -376,6 +376,12 @@ fn dashes_below_the_pixel() {
         assert!((total(&c) - 48.0 * want).abs() < 0.01, "{dash:?} {}", total(&c));
         assert!(dense(&c).iter().all(|v| *v == 0.0 || (*v as f64 - want).abs() < 1e-5));
     }
+    // Donde el trazo se cruza a sí mismo, la segunda pasada tapa su parte de lo que dejó la primera.
+    let mut both = row.clone();
+    both.move_to(pt(16.0, 4.0));
+    both.line_to(pt(16.0, 28.0));
+    let c = dense(&stroke(&both, &s(&[1e-6, 3e-6], Cap::Butt), &id, AREA).unwrap());
+    assert!((c[15 * 32 + 15] - 0.4375).abs() < 1e-5 && (c[15 * 32 + 9] - 0.25).abs() < 1e-5, "{}", c[15 * 32 + 15]);
     // El remate tapa el hueco: línea maciza.
     for cap in [Cap::Square, Cap::Round] {
         let c = stroke(&row, &s(&[0.0007, 0.0007], cap), &id, AREA).unwrap();

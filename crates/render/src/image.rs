@@ -19,7 +19,7 @@ use gr_filters::{
 use gr_paint::{ColorSpace, Image, ImageSpec, MaskKind, Place, Plane, Rows, Slab, Stencil};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Una imagen con más bytes que estos pasa por filas si puede.
@@ -32,6 +32,9 @@ const MAX_CACHED: usize = 128 << 20;
 const MAX_READY: usize = 256;
 /// Con más de esto por leer, se lee ya ([`Interp::late_limit`]).
 const MAX_LATE: u64 = 64 << 20;
+/// Nanosegundos contados que se gastan como mucho en adelantar imágenes: aún no se han cobrado, y la página puede no poder
+/// pagarlas. Las que queden se leen cuando les toque.
+const MAX_EARLY: u64 = 1_000_000_000;
 /// Trozo que se entrega de una vez: da trabajo a todos los hilos.
 const CHUNK: usize = 4 << 20;
 
@@ -95,7 +98,12 @@ struct Rasters {
     /// toda la página, y ni se cambian ni se borran: así no hace falta cobrar su memoria, que dependería de qué hilo
     /// llega antes.
     ready: HashMap<u32, (ColorSpace, Ready)>,
+    /// Las que se han mandado descomprimir por adelantado ([`Interp::start_image`]), por lo que se le pidió al códec.
+    early: HashMap<Key, Early>,
 }
+
+/// Lo que dio [`Loader::decode`] por adelantado, con su coste y su reducción, si le dio tiempo.
+type Early = Arc<Mutex<Option<(Result<Raster>, u64, usize)>>>;
 
 impl Rasters {
     fn get(&self, id: u32, head: &Head) -> Option<&Arc<Raster>> {
@@ -103,7 +111,7 @@ impl Rasters {
     }
 
     fn known(&mut self, id: u32, head: &Head) -> Option<&mut Known> {
-        let key = [head.shrink, 0].map(|s| head.key(id, s)).into_iter().find(|k| self.known.contains_key(k))?;
+        let key = head.find(id, &self.known)?;
         self.known.get_mut(&key)
     }
 }
@@ -118,6 +126,10 @@ pub(crate) struct Images {
     from: usize,
     /// Bytes que se espera que ocupen.
     waiting: u64,
+    /// Bytes de las que se están descomprimiendo mientras se interpreta lo demás.
+    early: u64,
+    /// Nanosegundos que han costado.
+    spent: Arc<AtomicU64>,
     /// Se leen según salen: en una anotación, un error solo puede llevársela a ella.
     pub(crate) at_once: bool,
 }
@@ -211,6 +223,7 @@ struct Loader<'a> {
 }
 
 /// Lo que dice el diccionario. `comps` es 0 si no se sabe hasta ver los datos.
+#[derive(Clone, Copy)]
 struct Head {
     width: usize,
     height: usize,
@@ -225,6 +238,11 @@ struct Head {
 impl Head {
     fn key(&self, id: u32, shrink: usize) -> Key {
         (id, shrink, self.comps, self.bits, self.indexed)
+    }
+
+    /// Con qué [`Key`] está `id`: con la reducción que se le pide o, si no viene de un JPEG, sin ninguna.
+    fn find<T>(&self, id: u32, map: &HashMap<Key, T>) -> Option<Key> {
+        [self.shrink, 0].map(|s| self.key(id, s)).into_iter().find(|k| map.contains_key(k))
     }
 
     fn stride(&self, comps: usize) -> u64 {
@@ -810,6 +828,14 @@ impl Interp<'_> {
                 if self.images.late.is_empty() {
                     self.images.from = self.tape.orders.len();
                 }
+                if let Data::File(s) = &plan.data {
+                    self.start_image(s, plan.head());
+                }
+                if let Kind::Color(c) = &plan.kind
+                    && let Alpha::Mask(m, mask) = &c.alpha
+                {
+                    self.start_image(m, &mask.head);
+                }
                 self.images.late.push((plan, late.clone()));
                 late
             }
@@ -824,6 +850,42 @@ impl Interp<'_> {
         self.gs.smask = outer.or(self.gs.smask.take());
         done?;
         if self.images.waiting > self.late_limit() { self.settle() } else { Ok(()) }
+    }
+
+    /// Manda descomprimir una imagen mientras se interpreta lo que sigue, si hay quien lo haga. Es solo un adelanto: se
+    /// cobra y se recuerda cuando le toque leerla, y si no ha salido se hace entonces.
+    fn start_image(&mut self, s: &Arc<Stream>, head: &Head) {
+        let Some(beside) = self.beside else { return };
+        let size = head.size();
+        // Lo muy pequeño no paga el aviso, y lo grande va por filas o necesita toda la memoria.
+        if !(4096..=WHOLE).contains(&size) || self.images.early + size > MAX_LATE {
+            return;
+        }
+        let mut kept = lock(&self.images.rasters);
+        if kept.known(s.id.num, head).is_some() || head.find(s.id.num, &kept.early).is_some() {
+            return;
+        }
+        let jpeg = last_filter(self.doc, &s.dict).is_some_and(|f| matches!(f.as_name(), Some(b"DCTDecode" | b"DCT")));
+        let key = head.key(s.id.num, if jpeg { head.shrink } else { 0 });
+        let out = Early::default();
+        kept.early.insert(key, out.clone());
+        self.images.early += size;
+        let (s, head, spent) = (s.clone(), *head, self.images.spent.clone());
+        beside.push(Box::new(move |doc| {
+            if spent.load(Relaxed) > MAX_EARLY {
+                return;
+            }
+            let (budget, rasters) = (Budget::new(0, 0), Mutex::default());
+            let loader = Loader { doc, budget: &budget, rasters: &rasters, nested: true, full: false };
+            let (mut cost, mut scale) = (0, 0);
+            let done = loader.decode(&s.dict, &Data::File(s.clone()), &head, size, (&mut cost, &mut scale));
+            spent.fetch_add(cost, Relaxed);
+            // Un códec puede dar mucho más de lo que dice el diccionario, que es lo que se ha contado: entonces, a su turno.
+            let held = |r: &Raster| (r.data.len() + r.alpha.as_ref().map_or(0, Vec::len)) as u64;
+            if done.as_ref().map_or(0, held) <= 2 * size {
+                *lock(&out) = Some((done, cost, scale));
+            }
+        }));
     }
 
     /// Lo que pueden ocupar las imágenes sin leer: leerlas puede cerrar la época, y una época cerrada pide una página
@@ -879,17 +941,28 @@ impl Interp<'_> {
     pub(crate) fn settle(&mut self) -> Result<()> {
         self.images.waiting = 0;
         let late = std::mem::take(&mut self.images.late);
-        let mut jobs: Vec<_> = late.iter().map(|(plan, late)| (plan.cost(self.doc), plan, late)).collect();
+        if let Some(beside) = self.beside.filter(|_| std::mem::take(&mut self.images.early) > 0) {
+            beside.finish();
+        }
+        let early = |plan: &Plan| {
+            let kept = lock(&self.images.rasters);
+            plan.sources().all(|(id, head)| head.find(id, &kept.early).is_some_and(|k| lock(&kept.early[&k]).is_some()))
+        };
+        // Las tandas, como si no se hubiera adelantado ninguna: de ellas depende lo que se cobra.
+        let mut jobs: Vec<_> = late.iter().map(|(plan, late)| (plan.cost(self.doc, false), plan, late)).collect();
         jobs.sort_by_key(|l| std::cmp::Reverse(l.0));
         while !jobs.is_empty() {
             let mut kept = lock(&self.images.rasters);
-            let (now, later) = batch(jobs, |(_, plan, _)| {
+            let (mut now, later) = batch(jobs, |(_, plan, _)| {
                 plan.sources().filter(|(id, head)| kept.known(*id, head).is_none()).map(|s| s.0).collect()
             });
             drop(kept);
+            now.iter_mut().filter(|l| early(l.1)).for_each(|l| l.0 = l.1.cost(self.doc, true));
+            now.sort_by_key(|l| std::cmp::Reverse(l.0));
             self.read_late(&now)?;
             jobs = later;
         }
+        lock(&self.images.rasters).early.clear();
         // Una que no se puede leer no es una figura: sin trazado, sus bordes no cuentan para las de al lado.
         let address = |p: *const Late| p as usize;
         let failed: HashSet<_> =
@@ -906,15 +979,16 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// Una tanda: las más costosas, de una en una y repartidas por dentro; las demás, una por hilo. Se aparta el número de
-    /// ellas con el que se acaba antes, según lo que se espera que cueste cada una.
-    fn read_late(&self, jobs: &[([u64; 2], &Plan<'static>, &Arc<Late>)]) -> Result<()> {
+    /// Una tanda: las más costosas, de una en una y con toda la memoria; las demás, una por hilo, y los que acaban ayudan a
+    /// los otros. Se aparta el número de ellas con el que se acaba antes, según lo que se espera que cueste cada una.
+    fn read_late(&self, jobs: &[([u64; 3], &Plan<'static>, &Arc<Late>)]) -> Result<()> {
         let (mut rest, mut before) = (jobs.iter().map(|l| l.0[0]).sum::<u64>(), 0);
         let (mut best, mut first) = (u64::MAX, 0);
         for i in 0..=jobs.len() {
-            let [cost, alone] = jobs.get(i).map_or([0; 2], |l| l.0);
-            let time = before + cost.max(rest / pool::threads() as u64);
-            if time < best {
+            let [cost, alone, helped] = jobs.get(i).map_or([0; 3], |l| l.0);
+            let time = before + helped.max(rest / pool::threads() as u64);
+            // Colocarlas de una en una también deja a los hilos esperándose: solo si se nota.
+            if time + time / 8 < best {
                 (best, first) = (time, i);
             }
             (rest, before) = (rest - cost, before + alone);
@@ -923,7 +997,7 @@ impl Interp<'_> {
         let nested = Loader { nested: true, ..loader };
         // Agotado el presupuesto la página ya es un error: no se lee ninguna más.
         let over = AtomicBool::new(false);
-        let read = |loader: &Loader, (_, plan, late): &([u64; 2], &Plan<'static>, &Arc<Late>)| {
+        let read = |loader: &Loader, (_, plan, late): &([u64; 3], &Plan<'static>, &Arc<Late>)| {
             if over.load(Relaxed) {
                 return Err(Error::Limit("trabajo de la página"));
             }
@@ -936,7 +1010,7 @@ impl Interp<'_> {
         };
         let (alone, shared) = jobs.split_at(first);
         alone.iter().try_for_each(|l| read(&loader, l))?;
-        for (job, done) in shared.iter().zip(pool::map(shared.len(), |i| read(&nested, &shared[i]))) {
+        for (job, done) in shared.iter().zip(pool::map_open(shared.len(), |i| read(&nested, &shared[i]))) {
             match done {
                 Err(ALONE) => read(&loader, job)?,
                 done => done?,
@@ -1053,6 +1127,14 @@ fn batch<T>(jobs: Vec<T>, mut new: impl FnMut(&T) -> Vec<u32>) -> (Vec<T>, Vec<T
     })
 }
 
+/// El último filtro de un flujo.
+fn last_filter(doc: &Doc, dict: &Dict) -> Option<Obj> {
+    match doc.at(dict, b"Filter") {
+        Ok(Obj::Array(a)) => a.last().and_then(|f| doc.resolve(f).ok()),
+        f => f.ok(),
+    }
+}
+
 impl Plan<'_> {
     fn head(&self) -> &Head {
         match &self.kind {
@@ -1089,8 +1171,9 @@ impl Plan<'_> {
         self.head().size().saturating_add(mask)
     }
 
-    /// Lo que se espera que cueste leerla, en nanosegundos más o menos: en un hilo y repartida entre todos.
-    fn cost(&self, doc: &Doc) -> [u64; 2] {
+    /// Lo que se espera que cueste leerla, en nanosegundos más o menos: en un hilo, sola y repartida entre todos, y con otras
+    /// pero ayudada por todos, que solo cambia en JPEG: su barrido se lee entonces de una vez. `early`: ya descomprimida.
+    fn cost(&self, doc: &Doc, early: bool) -> [u64; 3] {
         // Varias como estas no caben a la vez en la memoria: siempre solas. Tampoco las que pasan por filas si antes de su Flate
         // hay otro filtro del que pueda salir mucho más de lo que entra, que lo da de una vez.
         let is = |f: &Obj, names: &[&[u8]]| {
@@ -1109,16 +1192,17 @@ impl Plan<'_> {
             _ => false,
         };
         if mask || bulky(&self.dict, self.head()) || self.work() > MAX_LATE / 2 {
-            return [1 << 36, 0];
+            return [1 << 36, 0, 1 << 36];
         }
         let coded = if let Data::File(s) = &self.data { doc.stream_raw(s).len() as u64 } else { 0 };
-        let [read, alone] = match self.filter(doc).as_ref().and_then(|f| f.as_name()) {
-            Some(b"JPXDecode") => [300 * coded, 75 * coded],
+        let [read, alone, helped] = match last_filter(doc, &self.dict).as_ref().and_then(|f| f.as_name()) {
+            _ if early => [0; 3],
+            Some(b"JPXDecode") => [300 * coded, 75 * coded, 75 * coded],
             Some(b"DCTDecode" | b"DCT") => {
                 let cost = 26 * coded + self.work() / 2;
-                [cost, cost / 3]
+                [cost, cost / 3, 20 * coded + cost / 8]
             }
-            _ => [self.work(), self.work() / 2],
+            _ => [self.work(), self.work() / 2, self.work() / 2],
         };
         // Convertir el color y sumar cada celda sí se reparte del todo; una tabla, no.
         let (head, area) = (self.head(), self.area());
@@ -1130,15 +1214,8 @@ impl Plan<'_> {
             let convert = cs.pixel_time().saturating_mul(converted(cs, pixels, head.bits)).min(1 << 36);
             *(if cs.comps() == 1 { &mut table } else { &mut place }) += convert;
         }
-        [read + place + table, alone + place / pool::threads() as u64 + table]
-    }
-
-    /// El último de sus filtros.
-    fn filter(&self, doc: &Doc) -> Option<Obj> {
-        match doc.at(&self.dict, b"Filter") {
-            Ok(Obj::Array(a)) => a.last().and_then(|f| doc.resolve(f).ok()),
-            f => f.ok(),
-        }
+        let shared = place / pool::threads() as u64 + table;
+        [read + place + table, alone + shared, helped + shared]
     }
 
     /// Celdas de lo que se ve, como mucho. Si está girada, en cada eje de la imagen cuenta el tramo que tocan las
@@ -1163,7 +1240,7 @@ impl Plan<'_> {
     fn size(&self, doc: &Doc) -> u64 {
         let area = self.area();
         let head = self.head();
-        let cells = match self.filter(doc).as_ref().and_then(|f| f.as_name()) {
+        let cells = match last_filter(doc, &self.dict).as_ref().and_then(|f| f.as_name()) {
             Some(b"JPXDecode" | b"DCTDecode" | b"DCT") => area,
             _ => area.min((head.width as u64).saturating_mul(head.height as u64)),
         };
@@ -1428,6 +1505,7 @@ impl Loader<'_> {
         };
         // Promediar antes o después de convertir el color da tonos distintos: una copia mayor no sustituye
         // a la pedida. Los demás filtros siempre devuelven las mismas muestras.
+        let mut early = None;
         if let Some(id) = id {
             let mut kept = lock(self.rasters);
             if let Some(r) = kept.get(id, head) {
@@ -1436,9 +1514,18 @@ impl Loader<'_> {
             if kept.known(id, head).is_some_and(|k| k.size.is_none()) {
                 return Err(BAD);
             }
+            early = head.find(id, &kept.early).and_then(|k| kept.early.remove(&k));
         }
         let (mut cost, mut scale) = (0, 0);
-        let raster = match self.decode(dict, data, head, expected, (&mut cost, &mut scale)) {
+        let raster = match early.and_then(|e| lock(&e).take()) {
+            // El tope de la que se adelanta es el de una por hilo: sola puede caber.
+            Some((done, c, s)) if self.nested || !matches!(done, Err(Error::Limit(_))) => {
+                (cost, scale) = (c, s);
+                done
+            }
+            _ => self.decode(dict, data, head, expected, (&mut cost, &mut scale)),
+        };
+        let raster = match raster {
             // El tope local del decodificador solo invalida esta imagen.
             Err(Error::Limit(_)) if self.nested => return Err(ALONE),
             Err(Error::Limit(_)) => Err(BAD),
@@ -1719,7 +1806,7 @@ fn conversion_counts_when_sharing_images() {
         };
         let place = Place { ctm: Matrix::new(500.0, 0.0, 0.0, 500.0, 0.0, 0.0), area };
         let kind = Kind::Color(Box::new(color));
-        Plan { dict: Default::default(), data: Data::Inline(b""), place, kind }.cost(&doc)
+        Plan { dict: Default::default(), data: Data::Inline(b""), place, kind }.cost(&doc, false)
     };
     let rgb = cost(&gr_paint::ColorSpec::Rgb);
     let lab = cost(&gr_paint::ColorSpec::Lab { white: [0.95, 1.0, 1.09], range: [-100.0, 100.0, -100.0, 100.0] });
@@ -1910,7 +1997,7 @@ fn inflating_twice_is_done_alone() {
         } else {
             Plan { dict, data, place, kind: Kind::Stencil(own(head), Arc::new(Solid([0.0; 4]))) }
         };
-        plan.cost(&doc) == [1 << 36, 0]
+        plan.cost(&doc, false) == [1 << 36, 0, 1 << 36]
     };
     for mask in [false, true] {
         assert!(
@@ -1918,4 +2005,50 @@ fn inflating_twice_is_done_alone() {
         );
         assert!(!["/Fl", "/A85/Fl", "/ASCIIHexDecode/A85/FlateDecode", "/Fl/DCT"].iter().any(|f| alone(f, mask)));
     }
+}
+
+/// Un JPEG puede medir mucho más de lo que dice su diccionario: descomprimido por adelantado no se guarda, y al acabar de
+/// leerlas no queda ninguno.
+#[test]
+fn early_images_hold_what_they_declare() {
+    // Una cabecera de 2000 × 2000 grises, y nada más.
+    let jpeg = "FFD8FFC0000B0807D007D001011100FFD9>";
+    let object = |i: usize| {
+        format!(
+            "{} 0 obj<</Subtype/Image/Width 64/Height 64/BitsPerComponent 8/ColorSpace/DeviceGray/Filter[/AHx/DCTDecode]\
+             /Length {}>>stream\n{jpeg}\nendstream endobj ",
+            i + 10,
+            jpeg.len()
+        )
+    };
+    let names: String = (0..20).map(|i| format!("/I{i} {} 0 R", i + 10)).collect();
+    let pdf = format!(
+        "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj \
+         3 0 obj<</XObject<<{names}>>>>endobj {}trailer<</Root 1 0 R>>",
+        (0..20).map(object).collect::<String>()
+    );
+    let doc = Doc::from_bytes(pdf.into_bytes()).unwrap();
+    let res = doc.resolve(&Obj::Ref(gr_doc::Ref { num: 3, r#gen: 0 })).unwrap();
+    let budget = Budget::new(1 << 30, 1 << 34);
+    pool::beside(
+        |job: crate::interp::Errand| job(&doc),
+        |beside| {
+            let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+            it.fx.page = Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 });
+            (it.beside, it.target, it.tape.direct) = (Some(beside), Some((100, 100, None)), true);
+            let content = (0..20).map(|i| format!("q 30 0 0 30 {i} {i} cm /I{i} Do Q ")).collect::<String>();
+            it.raw(content.as_bytes(), res.as_dict().unwrap()).unwrap();
+            beside.finish();
+            let kept = lock(&it.images.rasters);
+            let held = |e: &Early| lock(e).as_ref().map_or(0, |e| e.0.as_ref().map_or(0, |r| r.data.len()));
+            let held = kept.early.values().map(held).sum::<usize>();
+            assert!(held <= 2 * 20 * 64 * 64, "{held}");
+            assert_eq!(kept.early.len(), if pool::threads() > 1 { 20 } else { 0 });
+            drop(kept);
+            it.settle().unwrap();
+            let kept = lock(&it.images.rasters);
+            // Y a su turno se leen enteros.
+            assert!(kept.early.is_empty() && kept.done.values().any(|r| r.data.len() == 4_000_000));
+        },
+    );
 }

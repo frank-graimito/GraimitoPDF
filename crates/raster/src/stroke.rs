@@ -89,11 +89,19 @@ fn cover(o: &Outline, area: IRect) -> Result<Coverage> {
         return fill(&o.solid, FillRule::NonZero, area);
     }
     let mut c = fill(&o.faint, FillRule::NonZero, area)?;
-    scale(&mut c, o.alpha as f32)?;
+    // Donde el trazo pasa dos veces cada vez tapa su parte de lo que dejó la otra. Lo que cubre y no cuenta como impar son
+    // esos cruces. ponytail: con tres pasadas por el mismo punto sale lo de una; habría que integrar por vueltas.
+    let odd = fill(&o.faint, FillRule::EvenOdd, area)?;
+    if c == odd {
+        scale(&mut c, o.alpha as f32)?;
+    } else {
+        c = join(&c, &odd, |all, odd| o.alpha * (all + (1.0 - o.alpha) * (all - odd).max(0.0)))?;
+    }
     if o.solid.is_empty() {
         return Ok(c);
     }
-    sum(&c, &fill(&o.solid, FillRule::NonZero, area)?)
+    // Sin pasar de 1: las dos partes del trazo son contiguas, no se pisan salvo en cruces.
+    join(&c, &fill(&o.solid, FillRule::NonZero, area)?, |p, q| (p + q).min(1.0))
 }
 
 /// Contorno del trazo en espacio de dispositivo, para rellenar con la regla no nula. `area` solo sirve para no
@@ -161,8 +169,8 @@ fn scale(c: &mut Coverage, k: f32) -> Result<()> {
     Ok(())
 }
 
-/// Suma sin pasar de 1: las dos partes del trazo son contiguas, no se pisan salvo en cruces.
-fn sum(a: &Coverage, b: &Coverage) -> Result<Coverage> {
+/// `f` de lo que cubren las dos en cada píxel.
+fn join(a: &Coverage, b: &Coverage, f: impl Fn(f64, f64) -> f64) -> Result<Coverage> {
     let w = a.area.width();
     let (mut p, mut q) = (gr_base::try_vec(w, 0.0f32)?, gr_base::try_vec(w, 0.0f32)?);
     let mut rows = crate::exact::Rows::default();
@@ -177,7 +185,7 @@ fn sum(a: &Coverage, b: &Coverage) -> Result<Coverage> {
             a.dense_row(y, a.area.x0, &mut p);
             b.dense_row(y, a.area.x0, &mut q);
             for (x, (p, q)) in p.iter().zip(&q).enumerate() {
-                rows.run(x, 1, (*p as f64 + *q as f64).min(1.0));
+                rows.run(x, 1, f(*p as f64, *q as f64));
             }
         }
         rows.end()?;

@@ -15,23 +15,33 @@
 //! de lo que pueden desviarse dos bordes rectos en esta rejilla (1/16 cada uno), la figura tiene ahí detalle más
 //! fino que las muestras (una línea fina, un ovillo de aristas) y en ese píxel se reparte uniforme, como a escala 1.
 //! Lo mismo si aplanarla otra vez cuesta mucho más que lo que se va a componer con ella.
-use super::{Blend, CMYK, EDGE, Group, How, MAX_CLIPS_CACHED, Mark, Prepared, Tape};
-use gr_base::{Budget, Coverage, Error, FULL, FillRule, IRect, Paint, Result, Rgba, Span, try_vec};
+use super::{Blend, CMYK, EDGE, Group, How, MAX_CLIPS_CACHED, Mark, Order, Prepared, Tape, lock};
+use gr_base::{Budget, Coverage, Error, FULL, FillRule, IRect, Paint, Path, Result, Rgba, Span, pool, try_vec};
 use gr_comp::{Conflicts, Layer, Mask};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Muestras por píxel.
 const N: usize = (gr_raster::GRID * gr_raster::GRID) as usize;
 /// Píxeles que se repasan juntos: 4 MB de muestras por capa.
 const CHUNK: usize = 4096;
+/// Píxeles seguidos de una tanda que se componen aparte de los demás: 512 KB de muestras por capa.
+const STRIPE: usize = 512;
+/// Píxeles cubiertos y operadores que se apuntan antes de sacar las máscaras y componer.
+const PLAN: usize = 1 << 17;
+/// Con menos no se pide ayuda: avisar a otro hilo cuesta más.
+const SHARE: usize = 1 << 11;
 /// Trabajo del repaso por píxel de la banda (la unidad es componer una muestra). Pasado de ahí la banda se
 /// queda como salió a escala 1: es lo que costaría componerla entera cuatro veces a 8 × 8.
 const CAP: u64 = 8 * N as u64;
 /// Lo que puede separarse del área exacta la cuenta de muestras de una figura con dos bordes rectos en el píxel
 /// (una tira, una esquina): 1/16 por borde.
 const TRUST: f32 = 1.0 / 8.0 + 1e-4;
+/// Lo que pueden diferir las áreas de una raya pintada dos veces.
+const SAME: f32 = 1.0 / 256.0;
 /// Trabajo de aplanar una figura que compensa por cada píxel que la necesita: el de componerlo 64 veces.
 const WORTH: u64 = 64 * N as u64;
 
@@ -56,6 +66,53 @@ impl Paint for Flat<'_> {
     }
 }
 
+/// Lo que hay que componer en una tanda, ya decidido.
+enum Step<'a> {
+    /// Un grupo y los píxeles que toca.
+    Begin(&'a Group, Range<usize>),
+    /// Y la clave de su máscara suave.
+    End(&'a Group, Range<usize>, Option<usize>),
+    Paint(Draw<'a>),
+}
+
+/// Con qué se sabe dónde cubre una figura los píxeles que cubre a medias.
+enum Outline<'a> {
+    Path(Cow<'a, Path>, FillRule),
+    /// Ya muestreado: el de un contorno que no cabe guardar.
+    Samples(Vec<u64>),
+}
+
+struct Draw<'a> {
+    order: &'a Order,
+    /// Dónde están en [`Pass::hits`] los píxeles que cubre y en [`Pass::want`] los que cubre a medias.
+    hits: Range<usize>,
+    want: Range<usize>,
+    /// Desde dónde está en [`Pass::cuts`] lo que deja pasar su recorte en cada uno de `hits`.
+    clip: Option<usize>,
+    /// Desde dónde está en [`Pass::colors`] su pintura en cada uno de `hits`, si no es de un color.
+    colors: usize,
+    mask: Option<usize>,
+    /// El contorno que se muestrea, si se muestrea, y lo que en un trazo con guiones se tinta con `tint`.
+    outline: Option<Outline<'a>>,
+    faint: Path,
+    tint: f32,
+}
+
+/// Unos cuantos píxeles seguidos de la tanda, con sus capas de muestras: la de la banda y una por grupo abierto.
+#[derive(Default)]
+struct Stripe {
+    at: Range<usize>,
+    layers: Vec<Layer>,
+    /// Grupos abiertos, y si tocan algún píxel de estos: los que no, no tienen capa.
+    open: Vec<bool>,
+    depth: usize,
+    cover: Option<Coverage>,
+    colors: Vec<Rgba>,
+}
+
+/// Un píxel de la tanda que cubre una orden, con su área exacta y el sitio en `want` si lo cubre a medias.
+type Hit = (u32, f32, u32);
+
 struct Pass<'a> {
     tape: &'a Tape,
     pre: &'a Prepared,
@@ -63,19 +120,25 @@ struct Pass<'a> {
     budget: &'a Budget,
     work: u64,
     cap: u64,
-    /// Capas de muestras: la de la banda y una por grupo abierto.
-    layers: Vec<Layer>,
+    stripes: Vec<Mutex<Stripe>>,
     raster: gr_raster::Masks,
     solid: Vec<u64>,
-    faint: Vec<u64>,
-    cover: Coverage,
-    colors: Vec<Rgba>,
-    /// Píxeles de la tanda que cubre la orden en curso, con su área exacta.
-    hits: Vec<(usize, f32)>,
-    /// De ellos, los que cubre a medias: los que necesitan máscara.
+    steps: Vec<Step<'a>>,
+    /// Los de cada orden, seguidos.
+    hits: Vec<Hit>,
+    /// Los que cubre a medias: los que necesitan máscara.
     want: Vec<(i32, i32)>,
+    /// Muestras que deja pasar el recorte de cada figura que tiene.
+    cuts: Vec<u64>,
+    /// Lo que dan las pinturas en los píxeles que se ven. Las evalúa el hilo de la banda: una [`crate::texture::Strips`]
+    /// dibuja, y cobra, la franja en cada hilo que se la pide.
+    colors: Vec<Rgba>,
+    /// Operadores de los contornos de `steps`.
+    size: usize,
     /// Recorte más fino que la rejilla: conservar la cobertura inicial de estos píxeles.
     keep: Vec<bool>,
+    /// Lo último que se pintó en cada píxel de la tanda, si lo cubre a medias: sus muestras, su área y su orden.
+    last: Vec<(u64, f32, Option<&'a Order>)>,
 }
 
 /// Sustituye en `layers[0]`, recién dibujada por `Tape::draw` con `Layer::track`, los píxeles en conflicto: lo
@@ -103,15 +166,17 @@ pub(super) fn refine(
         budget,
         work: 0,
         cap,
-        layers: Vec::new(),
+        stripes: Vec::new(),
         raster: gr_raster::Masks::default(),
         solid: Vec::new(),
-        faint: Vec::new(),
-        cover: Coverage::empty(IRect::new(0, 0, 0, 0)),
-        colors: Vec::new(),
+        steps: Vec::new(),
         hits: Vec::new(),
         want: Vec::new(),
+        cuts: Vec::new(),
+        colors: Vec::new(),
+        size: 0,
         keep: Vec::new(),
+        last: Vec::new(),
     };
     let mut done = Vec::new();
     done.try_reserve(marks.len()).map_err(|_| Error::Limit("memoria de muestras"))?;
@@ -185,9 +250,146 @@ fn spans(c: &mut Coverage, full: u64, tint: u64, v: f32) {
     }
 }
 
-impl Pass<'_> {
+impl Stripe {
+    /// Empieza de nuevo sobre lo que había en cada píxel de la tanda.
+    fn start(&mut self, under: &[Rgba]) -> Result<()> {
+        self.open.clear();
+        self.depth = 0;
+        if self.layers.is_empty() {
+            self.layers.push(Layer::default());
+        }
+        let Range { start, end } = self.at;
+        self.layers[0].reset(IRect::new(0, start as i32, N as i32, end as i32))?;
+        for j in self.at.clone().filter(|&j| under[j] != [0.0; 4]) {
+            self.layers[0].fill_samples(j - start, under[j]);
+        }
+        Ok(())
+    }
+
+    /// Compone lo que `steps` pinta en estos píxeles. `samples`: por cada píxel cubierto a medias, sus muestras de
+    /// dentro, las que solo se tintan y si es la misma raya otra vez.
+    fn compose(
+        &mut self,
+        steps: &[Step],
+        (hits, cuts, colors): (&[Hit], &[u64], &[Rgba]),
+        samples: &[(u64, u64, bool)],
+        masks: &HashMap<usize, Mask>,
+    ) -> Result<()> {
+        for step in steps {
+            let hidden = self.open.last() == Some(&false);
+            let d = match step {
+                Step::Begin(group, r) => {
+                    let (a, b) = (r.start.max(self.at.start), r.end.min(self.at.end));
+                    self.open.push(!hidden && a < b);
+                    if hidden || a >= b {
+                        continue;
+                    }
+                    if self.layers.len() < self.depth + 2 {
+                        self.layers.push(Layer::default());
+                    }
+                    let (parents, children) = self.layers.split_at_mut(self.depth + 1);
+                    let space = if group.cmyk { gr_comp::Space::Cmyk(CMYK) } else { gr_comp::Space::Rgb };
+                    let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
+                    let spec = gr_comp::Group { isolated, knockout, space, blind };
+                    let area = IRect::new(0, a as i32, N as i32, b as i32);
+                    children[0].begin_group(&parents[self.depth], area, spec)?;
+                    self.depth += 1;
+                    continue;
+                }
+                Step::End(group, _, mask) => {
+                    if self.open.pop() == Some(true) {
+                        let (parents, children) = self.layers.split_at_mut(self.depth);
+                        parents[self.depth - 1].end_group(&children[0], &blend(&group.blend, *mask, masks))?;
+                        self.depth -= 1;
+                    }
+                    continue;
+                }
+                Step::Paint(_) if hidden => continue,
+                Step::Paint(d) => d,
+            };
+            let hits = &hits[d.hits.clone()];
+            let first = hits.partition_point(|h| (h.0 as usize) < self.at.start);
+            let hits = &hits[first..];
+            let hits = &hits[..hits.partition_point(|h| (h.0 as usize) < self.at.end)];
+            let (Some(a), Some(b)) = (hits.first(), hits.last()) else { continue };
+            let (a, b) = (a.0 as usize, b.0 as usize + 1);
+            let order = d.order;
+            let c = self.cover.get_or_insert_with(|| Coverage::empty(IRect::new(0, 0, 0, 0)));
+            c.area = IRect::new(0, a as i32, N as i32, b as i32);
+            c.rows.clear();
+            c.spans.clear();
+            c.values.clear();
+            let own = &order.blend;
+            let solid = order.paint.solid();
+            let direct = solid.filter(|_| self.depth == 0 && own.mode == gr_comp::Mode::Normal && own.smask.is_none());
+            if solid.is_none() {
+                self.colors.clear();
+                self.colors.resize(b - a, [0.0; 4]);
+            }
+            let cuts = d.clip.map(|k| &cuts[k + first..]);
+            let colors = if solid.is_none() { &colors[d.colors + first..] } else { &[] };
+            for (n, &(j, area, k)) in hits.iter().enumerate() {
+                let j = j as usize;
+                if direct.is_none() {
+                    c.rows.resize(j - a + 1, c.spans.len() as u32);
+                }
+                let cut = cuts.map_or(u64::MAX, |c| c[n]);
+                let (mut full, mut some, mut v) = (cut, 0, 0.0);
+                if area < 1.0 {
+                    (full, some, v) = (0, cut, area);
+                    if d.outline.is_some() {
+                        let (solid, faint, again) = samples[k as usize];
+                        let faint = faint & !solid;
+                        let count = solid.count_ones() as f32 + d.tint * faint.count_ones() as f32;
+                        // Aceptar también el cero: compensar solo las rayas que caen entre muestras
+                        // sesgaría la media hacia las que sí tocan una fila entera.
+                        if again {
+                            // Entera dentro del recorte: su área ya es lo que se ve.
+                            some = if solid == 0 { cut } else { u64::MAX };
+                        } else if (count / N as f32 - area).abs() <= TRUST {
+                            (full, some, v) = (solid & cut, faint & cut, d.tint);
+                        }
+                    }
+                }
+                if full | some != 0 {
+                    if let Some(color) = direct {
+                        self.layers[0].paint_samples(j - self.at.start, color, own.alpha, full, some, v);
+                        continue;
+                    }
+                    spans(c, full, some, v);
+                    if solid.is_none() {
+                        self.colors[j - a] = colors[n];
+                    }
+                }
+            }
+            if c.spans.is_empty() {
+                continue;
+            }
+            c.rows.resize(b - a + 1, c.spans.len() as u32);
+            let source = Flat { colors: &self.colors, first: a, paint: &*order.paint };
+            gr_comp::paint(&mut self.layers[self.depth], c, None, &source, &blend(own, d.mask, masks))?;
+        }
+        Ok(())
+    }
+}
+
+/// `f(0..n)` en orden, con ayuda si `share`.
+fn each<T: Send>(share: bool, n: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    if share { pool::map_open(n, f).into_iter().collect() } else { (0..n).map(f).collect() }
+}
+
+fn blend<'a>(b: &Blend, mask: Option<usize>, masks: &'a HashMap<usize, Mask>) -> gr_comp::Blend<'a> {
+    let soft_mask = mask.and_then(|k| masks.get(&k));
+    gr_comp::Blend { mode: b.mode, alpha: b.alpha, shape_alpha: b.shape_alpha, soft_mask }
+}
+
+impl<'a> Pass<'a> {
     /// Compone los píxeles de `at` (ordenados por filas) sobre lo que había en cada uno, `under`, y añade a
     /// `done` el color de cada uno. `false` si se pasó el tope.
+    ///
+    /// Primero se decide en orden qué toca cada figura y se cuenta el trabajo; las máscaras de cada una y lo que se
+    /// compone en cada [`Stripe`] ya no dependen de nada de al lado. Una banda puede tener casi todo el repaso de la
+    /// página, y así le ayudan los hilos que ya han acabado las suyas.
     fn chunk(
         &mut self,
         at: &[(i32, i32)],
@@ -198,20 +400,21 @@ impl Pass<'_> {
         let (tape, pre) = (self.tape, self.pre);
         self.keep.clear();
         self.keep.resize(at.len(), false);
+        self.last.clear();
+        self.last.resize(at.len(), Default::default());
         let slots = &Slots::new(at);
         let bbox = slots.bbox;
-        if self.layers.is_empty() {
-            self.layers.push(Layer::default());
-        }
-        self.layers[0].reset(IRect::new(0, 0, N as i32, at.len() as i32))?;
-        for (j, &rgba) in under.iter().enumerate().filter(|u| *u.1 != [0.0; 4]) {
-            self.layers[0].fill_samples(j, rgba);
+        let count = at.len().div_ceil(STRIPE);
+        self.stripes.resize_with(count.max(self.stripes.len()), Default::default);
+        for (n, stripe) in self.stripes[..count].iter_mut().enumerate() {
+            let stripe = stripe.get_mut().unwrap_or_else(PoisonError::into_inner);
+            stripe.at = n * STRIPE..at.len().min((n + 1) * STRIPE);
+            stripe.start(under)?;
         }
         let mut clips: HashMap<u32, Rc<Vec<u64>>> = HashMap::new();
         let mut masks: HashMap<usize, Mask> = HashMap::new();
-        // Grupos abiertos; `None`, los que no tocan ningún píxel de estos y no tienen capa.
-        let mut open: Vec<Option<&Group>> = Vec::new();
-        let mut depth = 0;
+        // Grupos abiertos; `None`, los que no tocan ningún píxel de estos.
+        let mut open: Vec<Option<(&Group, Range<usize>)>> = Vec::new();
         let mut marks = tape.marks.iter().enumerate().peekable();
         // Solo las órdenes que pintaron algo en la banda, y al final las marcas que queden.
         for figure in found.figures.iter().map(Some).chain([None]) {
@@ -223,28 +426,14 @@ impl Pass<'_> {
                             open.push(None);
                             continue;
                         };
-                        if self.layers.len() < depth + 2 {
-                            self.layers.push(Layer::default());
-                        }
-                        let (parents, children) = self.layers.split_at_mut(depth + 1);
-                        let space = if group.cmyk { gr_comp::Space::Cmyk(CMYK) } else { gr_comp::Space::Rgb };
-                        let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
-                        let spec = gr_comp::Group { isolated, knockout, space, blind };
-                        children[0].begin_group(&parents[depth], IRect::new(0, a as i32, N as i32, b as i32), spec)?;
                         self.work += 2 * (N * (b - a)) as u64;
-                        open.push(Some(group));
-                        depth += 1;
+                        self.steps.push(Step::Begin(group, a..b));
+                        open.push(Some((group, a..b)));
                     }
                     Mark::End => {
-                        if let Some(Some(group)) = open.pop() {
-                            let b = &group.blend;
-                            let key = self.mask(b, slots, &mut masks)?;
-                            let soft_mask = key.map(|k| &masks[&k]);
-                            let blend =
-                                gr_comp::Blend { mode: b.mode, alpha: b.alpha, shape_alpha: b.shape_alpha, soft_mask };
-                            let (parents, children) = self.layers.split_at_mut(depth);
-                            parents[depth - 1].end_group(&children[0], &blend)?;
-                            depth -= 1;
+                        if let Some(Some((group, touched))) = open.pop() {
+                            let mask = self.mask(&group.blend, slots, &mut masks)?;
+                            self.steps.push(Step::End(group, touched, mask));
                         }
                     }
                     Mark::Skip => {}
@@ -257,7 +446,7 @@ impl Pass<'_> {
             }
             // Qué píxeles de la tanda cubrió la orden al dibujarse, y cuáles a medias.
             let seen = exact.area.intersect(bbox);
-            self.hits.clear();
+            let (hits, want) = (self.hits.len(), self.want.len());
             let mut edges = IRect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
             for y in seen.y0..seen.y1 {
                 if slots.rows[(y - bbox.y0) as usize] == slots.rows[(y - bbox.y0) as usize + 1] {
@@ -270,17 +459,19 @@ impl Pass<'_> {
                         let x = at[j].0;
                         let area = values.map_or(1.0, |v| v[(x - s.x) as usize]);
                         if area > 0.0 {
-                            self.hits.push((j, area));
+                            self.hits.push((j as u32, area, self.want.len() as u32));
                         }
                         if area > 0.0 && area < 1.0 {
+                            self.want.push((x, y));
                             edges =
                                 IRect::new(edges.x0.min(x), edges.y0.min(y), edges.x1.max(x + 1), edges.y1.max(y + 1));
                         }
                     }
                 }
             }
-            let (Some(&(a, _)), Some(&(b, _))) = (self.hits.first(), self.hits.last()) else { continue };
-            let b = b + 1;
+            if self.hits.len() == hits {
+                continue;
+            }
             let clip = match order.clip {
                 Some(c) => Some(self.clip(c, slots, &mut clips)?),
                 None => None,
@@ -289,108 +480,181 @@ impl Pass<'_> {
             // con la parte pintada de su periodo.
             let (path, rule, _, how) = pre.shapes[i].as_ref().map_err(Clone::clone)?;
             // De una figura aplanada no se guardó el contorno colocado, ni de las que no cupieron.
-            let placed;
-            let (path, n) = match how {
-                How::Flat(..) => {
-                    placed = order.placed(&pre.m, edges)?;
-                    (&placed, placed.len())
-                }
-                How::Dashed(d) => (path, d.2),
-                How::Later(n) => (path, *n),
-                _ => (path, path.len()),
+            let path = match how {
+                How::Flat(..) => Cow::Owned(order.placed(&pre.m, edges)?),
+                _ => Cow::Borrowed(path),
             };
-            self.want.clear();
-            self.want.extend(self.hits.iter().filter(|h| h.1 < 1.0).map(|h| at[h.0]));
-            let partial = self.want.len() as u64;
-            let cost = 8 * (n * gr_raster::groups(&self.want).count()) as u64;
+            let n = match how {
+                How::Dashed(d) => d.2,
+                How::Later(n) => *n,
+                _ => path.len(),
+            };
+            let half = &self.want[want..];
+            let partial = half.len() as u64;
+            let groups = gr_raster::groups(half).count();
+            let cost = 8 * (n * groups) as u64;
             // La tinta de un trazo finísimo no es un área: no tiene contorno que muestrear.
             let sampled =
                 partial > 0 && cost <= WORTH * partial && !matches!(how, How::Ink(_) | How::Cover(_) | How::Dabs(_));
-            let mut tint = 0.0;
-            self.faint.clear();
+            let (mut outline, mut faint, mut tint) = (None, Path::new(), 0.0);
             if sampled {
                 self.work += cost + 8 * partial;
                 if let How::Dashed(d) = how {
-                    let (solid, faint, alpha) = gr_raster::stroke_parts(&order.path, &d.0, &d.1, edges)?;
+                    let (solid, rest, alpha) = gr_raster::stroke_parts(&order.path, &d.0, &d.1, edges)?;
                     self.budget.work(gr_raster::spent())?;
-                    self.work += 8 * ((solid.len() + faint.len()) * gr_raster::groups(&self.want).count()) as u64;
+                    self.work += 8 * ((solid.len() + rest.len()) * groups) as u64;
                     if self.work > self.cap {
                         return Ok(false);
                     }
-                    self.raster.set(&solid, FillRule::NonZero, &self.want, &mut self.solid)?;
-                    self.raster.set(&faint, FillRule::NonZero, &self.want, &mut self.faint)?;
-                    tint = alpha as f32;
+                    outline = Some(Outline::Path(Cow::Owned(solid), FillRule::NonZero));
+                    (faint, tint) = (rest, alpha as f32);
                 } else if let How::Later(n) = how {
+                    // Enorme: se suelta enseguida, y con él el turno.
+                    let mut samples = Vec::new();
                     let made = tape.redo(pre, order, *n, edges)?;
                     self.budget.work(gr_raster::spent() + EDGE * made.0.len() as u64)?;
-                    self.raster.set(&made.0, *rule, &self.want, &mut self.solid)?;
+                    self.raster.set(&made.0, *rule, half, &mut samples)?;
+                    outline = Some(Outline::Samples(samples));
                 } else {
-                    self.raster.set(path, *rule, &self.want, &mut self.solid)?;
+                    outline = Some(Outline::Path(path, *rule));
                 }
             }
             self.budget.work(gr_raster::spent())?;
-            self.work += (N * self.hits.len()) as u64;
+            self.work += (N * (self.hits.len() - hits)) as u64;
             if self.work > self.cap {
                 return Ok(false);
             }
-            let c = &mut self.cover;
-            c.area = IRect::new(0, a as i32, N as i32, b as i32);
-            c.rows.clear();
-            c.spans.clear();
-            c.values.clear();
-            let blend = &order.blend;
-            let solid = order.paint.solid();
-            let direct = solid.filter(|_| depth == 0 && blend.mode == gr_comp::Mode::Normal && blend.smask.is_none());
-            if solid.is_none() {
-                self.colors.clear();
-                self.colors.resize(b - a, [0.0; 4]);
-            }
-            let mut k = 0;
-            for &(j, area) in &self.hits {
-                if direct.is_none() {
-                    c.rows.resize(j - a + 1, c.spans.len() as u32);
-                }
-                let (x, y) = at[j];
-                let cut = clip.as_ref().map_or(u64::MAX, |k| k[j]);
-                let (mut full, mut some, mut v) = (cut, 0, 0.0);
-                if area < 1.0 {
-                    (full, some, v) = (0, cut, area);
-                    k += 1;
-                    if sampled {
-                        let solid = self.solid[k - 1];
-                        let faint = self.faint.get(k - 1).map_or(0, |f| f & !solid);
-                        let count = solid.count_ones() as f32 + tint * faint.count_ones() as f32;
-                        // Aceptar también el cero: compensar solo las rayas que caen entre muestras
-                        // sesgaría la media hacia las que sí tocan una fila entera.
-                        if (count / N as f32 - area).abs() <= TRUST {
-                            (full, some, v) = (solid & cut, faint & cut, tint);
-                        }
-                    }
-                }
-                if full | some != 0 {
-                    if let Some(color) = direct {
-                        self.layers[0].paint_samples(j, color, blend.alpha, full, some, v);
-                        continue;
-                    }
-                    spans(c, full, some, v);
-                    if solid.is_none() {
-                        order.paint.row(x, y, std::slice::from_mut(&mut self.colors[j - a]));
-                    }
-                }
-            }
-            if c.spans.is_empty() {
+            let clip = clip.map(|c| {
+                self.cuts.extend(self.hits[hits..].iter().map(|h| c[h.0 as usize]));
+                self.cuts.len() - (self.hits.len() - hits)
+            });
+            // Recortada del todo no pide ni su máscara, que puede no estar.
+            if let Some(k) = clip
+                && self.cuts[k..].iter().all(|c| *c == 0)
+            {
+                self.cuts.truncate(k);
+                self.hits.truncate(hits);
+                self.want.truncate(want);
                 continue;
             }
-            c.rows.resize(b - a + 1, c.spans.len() as u32);
-            let key = self.mask(blend, slots, &mut masks)?;
-            let soft_mask = key.map(|k| &masks[&k]);
-            let blend =
-                gr_comp::Blend { mode: blend.mode, alpha: blend.alpha, shape_alpha: blend.shape_alpha, soft_mask };
-            let source = Flat { colors: &self.colors, first: a, paint: &*order.paint };
-            gr_comp::paint(&mut self.layers[depth], &self.cover, None, &source, &blend)?;
+            let colors = self.colors.len();
+            if order.paint.solid().is_none() {
+                for (n, h) in self.hits[hits..].iter().enumerate() {
+                    let mut color = [[0.0; 4]];
+                    if clip.is_none_or(|k| self.cuts[k + n] != 0) {
+                        let (x, y) = at[h.0 as usize];
+                        order.paint.row(x, y, &mut color);
+                    }
+                    self.colors.extend(color);
+                }
+            }
+            let mask = self.mask(&order.blend, slots, &mut masks)?;
+            let kept = match &outline {
+                Some(Outline::Path(p, _)) => p.len(),
+                Some(Outline::Samples(s)) => s.len(),
+                None => 0,
+            };
+            self.size += kept + faint.len() + 8;
+            let (hits, want) = (hits..self.hits.len(), want..self.want.len());
+            self.steps.push(Step::Paint(Draw { order, hits, want, clip, colors, mask, outline, faint, tint }));
+            if self.size + self.hits.len() > PLAN {
+                self.compose(count, &masks)?;
+            }
         }
-        done.extend(self.keep.iter().enumerate().map(|(j, k)| (!k).then(|| self.layers[0].mean_samples(j))));
+        self.compose(count, &masks)?;
+        for stripe in &self.stripes[..count] {
+            let stripe = &*lock(stripe);
+            let kept = stripe.at.clone().zip(&self.keep[stripe.at.clone()]);
+            done.extend(kept.map(|(j, k)| (!k).then(|| stripe.layers[0].mean_samples(j - stripe.at.start))));
+        }
         Ok(true)
+    }
+
+    /// Hace lo apuntado en `steps` y lo olvida.
+    fn compose(&mut self, stripes: usize, masks: &HashMap<usize, Mask>) -> Result<()> {
+        let (steps, hits, want, budget) = (&self.steps, &self.hits, &self.want, self.budget);
+        let share = self.size + hits.len() >= SHARE;
+        // Las muestras de cada figura en los píxeles que cubre a medias, las de dentro y las que solo se tintan: como `want`.
+        let part = steps.len().div_ceil(4 * pool::threads()).max(8);
+        let spare = Mutex::new(vec![std::mem::take(&mut self.raster)]);
+        let made = each(share, steps.len().div_ceil(part), |i| {
+            gr_raster::spent(); // lo de otros no es de esta banda
+            let mut raster = lock(&spare).pop().unwrap_or_default();
+            let (mut made, mut solid, mut faint) = (Vec::new(), Vec::new(), Vec::new());
+            for step in &steps[i * part..steps.len().min((i + 1) * part)] {
+                let Step::Paint(d) = step else { continue };
+                let want = &want[d.want.clone()];
+                solid.clear();
+                faint.clear();
+                match &d.outline {
+                    Some(Outline::Path(path, rule)) => raster.set(path, *rule, want, &mut solid)?,
+                    Some(Outline::Samples(s)) => solid.extend_from_slice(s),
+                    None => {}
+                }
+                if !d.faint.is_empty() {
+                    raster.set(&d.faint, FillRule::NonZero, want, &mut faint)?;
+                }
+                budget.work(gr_raster::spent())?;
+                let get = |v: &[u64], k: usize| v.get(k).copied().unwrap_or(0);
+                made.extend((0..want.len()).map(|k| (get(&solid, k), get(&faint, k), false)));
+            }
+            lock(&spare).push(raster);
+            Ok(made)
+        })?;
+        let mut samples = made.concat();
+        // La misma raya otra vez: mismo color, misma área y las mismas muestras que lo último que se pintó en algún
+        // píxel, sin que el recorte le quite nada. Se reparte uniforme en todos los que comparten, como en los demás
+        // lectores: las muestras las unirían en una sola y, si es más fina que la rejilla, con menos tinta que al
+        // pintarla una vez. Dos rayas vecinas pueden cubrir la misma área, pero no las mismas muestras.
+        let mut twins: HashSet<*const Order> = HashSet::new();
+        for step in steps {
+            let d = match step {
+                Step::Begin(_, r) | Step::End(_, r, _) => {
+                    self.last[r.clone()].fill(Default::default());
+                    continue;
+                }
+                Step::Paint(d) => d,
+            };
+            let hits = &hits[d.hits.clone()];
+            let cut = |n: usize| d.clip.map_or(u64::MAX, |k| self.cuts[k + n]);
+            let solid = d.order.paint.solid();
+            twins.clear();
+            if d.outline.is_some() && d.faint.is_empty() && solid.is_some() {
+                let half = hits.iter().enumerate().filter(|(_, h)| h.1 < 1.0);
+                twins.extend(half.filter_map(|(n, &(j, area, k))| {
+                    let (seen, before, twin) = self.last[j as usize];
+                    let mask = samples[k as usize].0;
+                    let same = mask != 0 && mask == seen && mask & !cut(n) == 0 && (area - before).abs() <= SAME;
+                    twin.filter(|t| same && t.paint.solid() == solid).map(std::ptr::from_ref)
+                }));
+            }
+            for (n, &(j, area, k)) in hits.iter().enumerate() {
+                // Lo que no se ve no cuenta como pintado, y lo que tapa el píxel entero borra lo de antes.
+                let cut = cut(n);
+                if cut == 0 {
+                    continue;
+                }
+                let (seen, before, twin) = std::mem::take(&mut self.last[j as usize]);
+                if area < 1.0 && d.outline.is_some() && samples[k as usize].0 & !cut == 0 {
+                    let (mask, _, again) = &mut samples[k as usize];
+                    *again = *mask == seen
+                        && (area - before).abs() <= SAME
+                        && twin.is_some_and(|t| twins.contains(&std::ptr::from_ref(t)));
+                    self.last[j as usize] = (*mask, area, Some(d.order));
+                }
+            }
+        }
+        each(share, stripes, |i| {
+            lock(&self.stripes[i]).compose(steps, (hits, &self.cuts, &self.colors), &samples, masks)
+        })?;
+        self.raster = lock(&spare).pop().unwrap_or_default();
+        self.steps.clear();
+        self.hits.clear();
+        self.want.clear();
+        self.cuts.clear();
+        self.colors.clear();
+        self.size = 0;
+        Ok(())
     }
 
     /// La máscara suave de un estado de fusión, ya dibujada en la banda y

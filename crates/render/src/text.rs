@@ -4,7 +4,7 @@ use super::{Blend, Interp, Order, SEGMENT, Shape, StrokeStyle, matrix, nums};
 use crate::color::reading;
 use crate::specks::{Kind, SPECK, Specks};
 use crate::tape::FLAT;
-use gr_base::{Budget, FillRule, Matrix, Path, Point, Result, pool, try_vec};
+use gr_base::{Budget, FillRule, IRect, Matrix, Path, Point, Result, pool, try_vec};
 use gr_doc::{Dict, Doc, Obj, Stream};
 use gr_font::{Font, FontDescriptor, FontSpec};
 use std::collections::{HashMap, HashSet};
@@ -83,6 +83,16 @@ fn translate(x: f64, y: f64) -> Matrix {
 }
 
 impl Interp<'_> {
+    /// Para saber luego si se han hecho sellos de letras desde ahora.
+    pub(crate) fn stamped(&self) -> u64 {
+        self.text.stamps.work
+    }
+
+    /// Lo escrito desde que [`Interp::stamped`] daba `before` ya no está en la cinta de la página.
+    pub(crate) fn unwritten(&mut self, before: u64) {
+        self.text.stamps.forget(before);
+    }
+
     pub(super) fn text_op(&mut self, op: &[u8], ops: &[Obj], res: &Dict) -> Result<()> {
         match op {
             b"BT" => {
@@ -235,15 +245,16 @@ impl Interp<'_> {
                     && (items.len() >= 64 || items.iter().any(|o| o.as_str().is_some_and(|s| s.len() >= 64)))));
         let mut line = None;
         let baseline = em.f.floor() as i32;
+        let visible = if dense { self.visible() } else { IRect::new(0, 0, 0, 0) };
         if dense {
             self.text.stamps.select(owner, em);
             if !face.is_vertical() {
                 line = run::Line::key(items, self.text.tm, &self.gs, em.f);
-                if let (Some(key), Some((prev, end, strip))) = (&line, &self.text.stamps.last)
+                if let (Some(key), Some((prev, end, strip))) = (&line, &mut self.text.stamps.last)
                     && key == prev
                 {
                     self.text.tm.e = *end;
-                    return strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline);
+                    return strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline, visible);
                 }
             }
         }
@@ -273,8 +284,9 @@ impl Interp<'_> {
                     && run.add(&mut self.text.stamps, (&face, owner), glyph.gid, m.then(&self.gs.ctm), self.budget)?;
                 if dense && !placed {
                     line = None;
-                    if let Some(strip) = std::mem::take(&mut run).finish(self.budget, baseline)? {
-                        strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline)?;
+                    let run = std::mem::take(&mut run);
+                    if let Some(mut strip) = run.finish(&mut self.text.stamps, visible, self.budget, baseline)? {
+                        strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline, visible)?;
                     }
                 }
                 if ts.mode != 3
@@ -288,11 +300,15 @@ impl Interp<'_> {
                 self.advance(glyph.vertical.is_some(), width / 1000. * ts.size + ts.char_space + word);
             }
         }
-        let gs = &self.gs;
-        if let Some(strip) = run.finish(self.budget, baseline)? {
-            strip.emit(&mut self.tape.orders, gs, self.budget, baseline)?;
+        let (gs, stamps) = (&self.gs, &mut self.text.stamps);
+        if let Some(mut strip) = run.finish(stamps, visible, self.budget, baseline)? {
+            // Una textura se dibuja enseguida: no hay nada que adelantar.
+            if let Some(beside) = self.beside.filter(|_| !self.fx.inside) {
+                strip.start(stamps, beside);
+            }
+            strip.emit(&mut self.tape.orders, gs, self.budget, baseline, visible)?;
             if let Some(key) = line {
-                self.text.stamps.last = Some((key, self.text.tm.e, strip));
+                stamps.last = Some((key, self.text.tm.e, strip));
             }
         }
         if !dense

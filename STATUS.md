@@ -1,14 +1,15 @@
 # Estado de GraimitoPDF
-- **Medida oficial** (v0.1.3, 26-12-2026, M1 Pro de 32 GB, semilla 937559943): **99,57 %, primera de 45** (Teseo 99,01, H1st0ry 98,82, Darkline 98,35).
-  R 16/16, C 99/99, E 142/142 y fuzzing 150/150, P 320/320, D 794/795 y 2.428/2.429, Interactividad y Fidelidad 99 %. Las 16 sesiones suman 10,2 s y la que
-  más memoria pide es Abismo, 528 MB. Las dos páginas de D que faltan son `standard_fonts` y `7132432|2`.
+- **Medida oficial** (v0.1.3, 27-12-2026, M1 Pro de 32 GB, semilla 344430630, reglas de 677daf0): **99,386 %, segunda de 46** (goPDF 0.1.8 99,562, H1st0ry
+  0.1.10 99,290, Fiuu-Boom 0.4.0 99,274). R 16/16, C 101/101, E 150/152, P 320/320, D 99,938 %, Interactividad 99,17 y Fidelidad 99,23. En la de la víspera,
+  con las pruebas de entonces, 99,57 % y primera de 45. Lo que faltaba: `ocmd_cadena` y `jbig2_citado` (arreglados en la 0.1.4), `standard_fonts` y
+  `7132432|2` (arreglados en la 0.1.5).
 - **Fecha**: 27-12-2026. Rama `main`.
-- **Hito**: versión 0.1.4, entrada hostil a fondo (`DECISIONS.md`, «presupuesto por página y red de seguridad»). Dibuja lo mismo que la 0.1.3.
+- **Hito**: versión 0.1.5: la misma raya pintada dos veces ya no pierde tinta y los sombreados de función miden el centro del píxel sin redondear la escala
+  (`DECISIONS.md`, los dos últimos apartados). La 0.1.4 fue la de la entrada hostil («presupuesto por página y red de seguridad»).
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
-- **Corrección** (reglas de la arena en be03e08, semilla 714203): R 16/16, C 99/99, E 142/142, P 320/320, D 790/795 de pdf.js y
-  2.425/2.429 de internet. De las nueve que faltan, en ocho los tres jueces de aquí no coinciden; la otra (`7132432|2`) es el grosor de una
-  línea fina y se queda.
+- **Corrección** (reglas de la arena en 677daf0, semilla oficial 344430630): C 101/101, E 152/152, P 320/320 y D 3.216 de las 3.216 páginas que los
+  jueces de aquí permiten juzgar (en otras ocho no coinciden tres). R 16/16 con la semilla 714203.
 - **PDFs de internet** (`bench/internet.py`, 3 pasadas, este Mac, que aquí mide casi como el oficial: H1st0ry 0,780 y 0,786):
 
   | | pasar | abrir | ampliar | media |
@@ -37,7 +38,7 @@
   nosotros no. Medido el 25-12.
 - **Otras semillas**: con las reglas de hoy, 730291 (0.1.4) y 550127 (0.1.2) dan C 99/99, E 142/142 y P 320/320. Con versiones y reglas anteriores (E de 127), otras siete
   (31337, 8675309, 27182818, 4242, 161803, 602214 y 137035), también completas. Se generan con `semilla.sh` y se miden con `GRAIMITO_ARENA`.
-- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (423 pruebas), las 23 de
+- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (427 pruebas), las 23 de
   `cargo test -p gr-codecs -- --ignored` (con `GRAIMITO_PY`, un Python con Pillow) y `bench/puerta.py --autotest`.
 - **Entrada hostil** (0.1.4): de los 637 PDF que dejaron los ataques, 392 se dibujan y 245 dan un error limpio; ninguno acaba en señal. Repetidos a solas
   los 26 más caros, el más lento tarda 23 s y dos llegan a la red de seguridad, los dos por memoria (4,1 GB). Con la máquina ocupada otros ocho
@@ -49,7 +50,7 @@
   ThreadSanitizer con 135 PDF y 8 hilos solo avisa de los `OnceLock` de la biblioteca estándar, que va sin instrumentar.
 - **Instalación**: `cargo install --git ... --locked` funciona con Rust 1.101.0 y con 1.100.1.
 - **Portabilidad**: `cargo check --target x86_64-unknown-linux-gnu` pasa; no se ha ejecutado fuera de macOS.
-- **Monstruos** (release, este Mac, semilla 714203; H1st0ry entre paréntesis). Pasan las 16 vistas:
+- **Monstruos** (medidos con la 0.1.4, release, este Mac, semilla 714203; H1st0ry entre paréntesis). La 0.1.5 tarda y ocupa lo mismo. Pasan las 16 vistas:
 
   | | s | MB | dif |
   |---|---:|---:|---:|
@@ -74,5 +75,5 @@
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.
-- **Próxima acción**: presentar la 0.1.4 a la arena; después, velocidad al pasar y abrir páginas (0.1.5).
+- **Próxima acción**: velocidad al pasar y abrir páginas, el tono de los dientes y de los guiones que se cruzan, y el Ovillo (0.1.6).
 - **Sin hacer**: fuentes CMYK directas dentro de grupos.

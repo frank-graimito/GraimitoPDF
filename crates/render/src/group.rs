@@ -205,7 +205,9 @@ impl Interp<'_> {
             let clamp = |v: f64| v.clamp(-FAR, FAR);
             fx.page = Some(Rect { x0: clamp(r.x0), y0: clamp(r.y0), x1: clamp(r.x1), y1: clamp(r.y1) });
         }
+        let stamped = self.stamped();
         let r = self.apart(run);
+        self.unwritten(stamped);
         let tape = std::mem::replace(&mut self.tape, outer.0);
         self.gs = outer.1;
         let fx = &mut self.fx;

@@ -111,7 +111,7 @@ impl Rasters {
     }
 
     fn known(&mut self, id: u32, head: &Head) -> Option<&mut Known> {
-        let key = [head.shrink, 0].map(|s| head.key(id, s)).into_iter().find(|k| self.known.contains_key(k))?;
+        let key = head.find(id, &self.known)?;
         self.known.get_mut(&key)
     }
 }
@@ -238,6 +238,11 @@ struct Head {
 impl Head {
     fn key(&self, id: u32, shrink: usize) -> Key {
         (id, shrink, self.comps, self.bits, self.indexed)
+    }
+
+    /// Con qué [`Key`] está `id`: con la reducción que se le pide o, si no viene de un JPEG, sin ninguna.
+    fn find<T>(&self, id: u32, map: &HashMap<Key, T>) -> Option<Key> {
+        [self.shrink, 0].map(|s| self.key(id, s)).into_iter().find(|k| map.contains_key(k))
     }
 
     fn stride(&self, comps: usize) -> u64 {
@@ -851,15 +856,17 @@ impl Interp<'_> {
     /// cobra y se recuerda cuando le toque leerla, y si no ha salido se hace entonces.
     fn start_image(&mut self, s: &Arc<Stream>, head: &Head) {
         let Some(beside) = self.beside else { return };
-        let (size, key) = (head.size(), head.key(s.id.num, head.shrink));
+        let size = head.size();
         // Lo muy pequeño no paga el aviso, y lo grande va por filas o necesita toda la memoria.
         if !(4096..=WHOLE).contains(&size) || self.images.early + size > MAX_LATE {
             return;
         }
         let mut kept = lock(&self.images.rasters);
-        if kept.known(s.id.num, head).is_some() || kept.early.contains_key(&key) {
+        if kept.known(s.id.num, head).is_some() || head.find(s.id.num, &kept.early).is_some() {
             return;
         }
+        let jpeg = last_filter(self.doc, &s.dict).is_some_and(|f| matches!(f.as_name(), Some(b"DCTDecode" | b"DCT")));
+        let key = head.key(s.id.num, if jpeg { head.shrink } else { 0 });
         let out = Early::default();
         kept.early.insert(key, out.clone());
         self.images.early += size;
@@ -873,7 +880,11 @@ impl Interp<'_> {
             let (mut cost, mut scale) = (0, 0);
             let done = loader.decode(&s.dict, &Data::File(s.clone()), &head, size, (&mut cost, &mut scale));
             spent.fetch_add(cost, Relaxed);
-            *lock(&out) = Some((done, cost, scale));
+            // Un códec puede dar mucho más de lo que dice el diccionario, que es lo que se ha contado: entonces, a su turno.
+            let held = |r: &Raster| (r.data.len() + r.alpha.as_ref().map_or(0, Vec::len)) as u64;
+            if done.as_ref().map_or(0, held) <= 2 * size {
+                *lock(&out) = Some((done, cost, scale));
+            }
         }));
     }
 
@@ -935,20 +946,23 @@ impl Interp<'_> {
         }
         let early = |plan: &Plan| {
             let kept = lock(&self.images.rasters);
-            plan.sources()
-                .all(|(id, head)| kept.early.get(&head.key(id, head.shrink)).is_some_and(|e| lock(e).is_some()))
+            plan.sources().all(|(id, head)| head.find(id, &kept.early).is_some_and(|k| lock(&kept.early[&k]).is_some()))
         };
-        let mut jobs: Vec<_> = late.iter().map(|(plan, late)| (plan.cost(self.doc, early(plan)), plan, late)).collect();
+        // Las tandas, como si no se hubiera adelantado ninguna: de ellas depende lo que se cobra.
+        let mut jobs: Vec<_> = late.iter().map(|(plan, late)| (plan.cost(self.doc, false), plan, late)).collect();
         jobs.sort_by_key(|l| std::cmp::Reverse(l.0));
         while !jobs.is_empty() {
             let mut kept = lock(&self.images.rasters);
-            let (now, later) = batch(jobs, |(_, plan, _)| {
+            let (mut now, later) = batch(jobs, |(_, plan, _)| {
                 plan.sources().filter(|(id, head)| kept.known(*id, head).is_none()).map(|s| s.0).collect()
             });
             drop(kept);
+            now.iter_mut().filter(|l| early(l.1)).for_each(|l| l.0 = l.1.cost(self.doc, true));
+            now.sort_by_key(|l| std::cmp::Reverse(l.0));
             self.read_late(&now)?;
             jobs = later;
         }
+        lock(&self.images.rasters).early.clear();
         // Una que no se puede leer no es una figura: sin trazado, sus bordes no cuentan para las de al lado.
         let address = |p: *const Late| p as usize;
         let failed: HashSet<_> =
@@ -1113,6 +1127,14 @@ fn batch<T>(jobs: Vec<T>, mut new: impl FnMut(&T) -> Vec<u32>) -> (Vec<T>, Vec<T
     })
 }
 
+/// El último filtro de un flujo.
+fn last_filter(doc: &Doc, dict: &Dict) -> Option<Obj> {
+    match doc.at(dict, b"Filter") {
+        Ok(Obj::Array(a)) => a.last().and_then(|f| doc.resolve(f).ok()),
+        f => f.ok(),
+    }
+}
+
 impl Plan<'_> {
     fn head(&self) -> &Head {
         match &self.kind {
@@ -1173,7 +1195,7 @@ impl Plan<'_> {
             return [1 << 36, 0, 1 << 36];
         }
         let coded = if let Data::File(s) = &self.data { doc.stream_raw(s).len() as u64 } else { 0 };
-        let [read, alone, helped] = match self.filter(doc).as_ref().and_then(|f| f.as_name()) {
+        let [read, alone, helped] = match last_filter(doc, &self.dict).as_ref().and_then(|f| f.as_name()) {
             _ if early => [0; 3],
             Some(b"JPXDecode") => [300 * coded, 75 * coded, 75 * coded],
             Some(b"DCTDecode" | b"DCT") => {
@@ -1194,14 +1216,6 @@ impl Plan<'_> {
         }
         let shared = place / pool::threads() as u64 + table;
         [read + place + table, alone + shared, helped + shared]
-    }
-
-    /// El último de sus filtros.
-    fn filter(&self, doc: &Doc) -> Option<Obj> {
-        match doc.at(&self.dict, b"Filter") {
-            Ok(Obj::Array(a)) => a.last().and_then(|f| doc.resolve(f).ok()),
-            f => f.ok(),
-        }
     }
 
     /// Celdas de lo que se ve, como mucho. Si está girada, en cada eje de la imagen cuenta el tramo que tocan las
@@ -1226,7 +1240,7 @@ impl Plan<'_> {
     fn size(&self, doc: &Doc) -> u64 {
         let area = self.area();
         let head = self.head();
-        let cells = match self.filter(doc).as_ref().and_then(|f| f.as_name()) {
+        let cells = match last_filter(doc, &self.dict).as_ref().and_then(|f| f.as_name()) {
             Some(b"JPXDecode" | b"DCTDecode" | b"DCT") => area,
             _ => area.min((head.width as u64).saturating_mul(head.height as u64)),
         };
@@ -1500,7 +1514,7 @@ impl Loader<'_> {
             if kept.known(id, head).is_some_and(|k| k.size.is_none()) {
                 return Err(BAD);
             }
-            early = kept.early.remove(&head.key(id, head.shrink));
+            early = head.find(id, &kept.early).and_then(|k| kept.early.remove(&k));
         }
         let (mut cost, mut scale) = (0, 0);
         let raster = match early.and_then(|e| lock(&e).take()) {
@@ -1991,4 +2005,50 @@ fn inflating_twice_is_done_alone() {
         );
         assert!(!["/Fl", "/A85/Fl", "/ASCIIHexDecode/A85/FlateDecode", "/Fl/DCT"].iter().any(|f| alone(f, mask)));
     }
+}
+
+/// Un JPEG puede medir mucho más de lo que dice su diccionario: descomprimido por adelantado no se guarda, y al acabar de
+/// leerlas no queda ninguno.
+#[test]
+fn early_images_hold_what_they_declare() {
+    // Una cabecera de 2000 × 2000 grises, y nada más.
+    let jpeg = "FFD8FFC0000B0807D007D001011100FFD9>";
+    let object = |i: usize| {
+        format!(
+            "{} 0 obj<</Subtype/Image/Width 64/Height 64/BitsPerComponent 8/ColorSpace/DeviceGray/Filter[/AHx/DCTDecode]\
+             /Length {}>>stream\n{jpeg}\nendstream endobj ",
+            i + 10,
+            jpeg.len()
+        )
+    };
+    let names: String = (0..20).map(|i| format!("/I{i} {} 0 R", i + 10)).collect();
+    let pdf = format!(
+        "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj \
+         3 0 obj<</XObject<<{names}>>>>endobj {}trailer<</Root 1 0 R>>",
+        (0..20).map(object).collect::<String>()
+    );
+    let doc = Doc::from_bytes(pdf.into_bytes()).unwrap();
+    let res = doc.resolve(&Obj::Ref(gr_doc::Ref { num: 3, r#gen: 0 })).unwrap();
+    let budget = Budget::new(1 << 30, 1 << 34);
+    pool::beside(
+        |job: crate::interp::Errand| job(&doc),
+        |beside| {
+            let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+            it.fx.page = Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 });
+            (it.beside, it.target, it.tape.direct) = (Some(beside), Some((100, 100, None)), true);
+            let content = (0..20).map(|i| format!("q 30 0 0 30 {i} {i} cm /I{i} Do Q ")).collect::<String>();
+            it.raw(content.as_bytes(), res.as_dict().unwrap()).unwrap();
+            beside.finish();
+            let kept = lock(&it.images.rasters);
+            let held = |e: &Early| lock(e).as_ref().map_or(0, |e| e.0.as_ref().map_or(0, |r| r.data.len()));
+            let held = kept.early.values().map(held).sum::<usize>();
+            assert!(held <= 2 * 20 * 64 * 64, "{held}");
+            assert_eq!(kept.early.len(), if pool::threads() > 1 { 20 } else { 0 });
+            drop(kept);
+            it.settle().unwrap();
+            let kept = lock(&it.images.rasters);
+            // Y a su turno se leen enteros.
+            assert!(kept.early.is_empty() && kept.done.values().any(|r| r.data.len() == 4_000_000));
+        },
+    );
 }

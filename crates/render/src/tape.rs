@@ -1419,6 +1419,40 @@ impl Tape {
 mod tests {
     use super::*;
 
+    /// En el repaso ayudan otros hilos, pero las pinturas las evalúa el de la banda: las que dibujan por franjas recuerdan
+    /// las suyas en cada hilo, y cobrarían otra vez la misma.
+    #[test]
+    fn paints_stay_in_the_thread_of_the_band() {
+        use std::{collections::HashSet, sync::Mutex, thread};
+        struct Seen(Mutex<HashSet<thread::ThreadId>>);
+        impl Paint for Seen {
+            fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+                self.0.lock().unwrap().insert(thread::current().id());
+                out.fill([(x % 7) as f32 / 7.0, (y % 5) as f32 / 5.0, 0.5, 1.0]);
+            }
+        }
+        let paint = Arc::new(Seen(Mutex::default()));
+        // Casillas que se tocan a mitad de píxel.
+        let order = |i: usize| {
+            let mut path = Path::new();
+            path.rect((i % 60) as f64 * 5.3, (i / 60) as f64 * 5.3, 5.3, 5.3);
+            let (shape, ctm) = (Shape::Fill(FillRule::NonZero), Matrix::IDENTITY);
+            Order { path: Arc::new(path), shape, ctm, paint: paint.clone(), blend: Blend::NORMAL, clip: None }
+        };
+        let tape = Tape { orders: (0..3600).map(order).collect(), ..Tape::default() };
+        let (area, budget) = (IRect::new(0, 0, 318, 318), Budget::new(1 << 30, 1 << 40));
+        let pre = tape.prepare(&Matrix::IDENTITY, area, &budget).unwrap();
+        for _ in 0..5 {
+            let mut layers = vec![Layer::new(area).unwrap()];
+            layers[0].track(false).unwrap();
+            let masks = tape.draw_whole(&pre, area, &Matrix::IDENTITY, &mut layers, 0, &budget).unwrap();
+            let before = gr_comp::resolve(&layers[0], 1).unwrap();
+            samples::refine(&tape, &pre, &mut layers, &masks, &budget).unwrap();
+            assert!(before != gr_comp::resolve(&layers[0], 1).unwrap());
+        }
+        assert_eq!(paint.0.lock().unwrap().len(), 1);
+    }
+
     /// Quitar el hueco deja lo demás igual, también dentro de un tramo con valores.
     #[test]
     fn carved_coverage() {

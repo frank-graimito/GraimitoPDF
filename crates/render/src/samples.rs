@@ -87,6 +87,8 @@ struct Draw<'a> {
     want: Range<usize>,
     /// Desde dónde está en [`Pass::cuts`] lo que deja pasar su recorte en cada uno de `hits`.
     clip: Option<usize>,
+    /// Desde dónde está en [`Pass::colors`] su pintura en cada uno de `hits`, si no es de un color.
+    colors: usize,
     mask: Option<usize>,
     /// El contorno que se muestrea, si se muestrea, y lo que en un trazo con guiones se tinta con `tint`.
     outline: Option<Outline<'a>>,
@@ -106,6 +108,9 @@ struct Stripe {
     colors: Vec<Rgba>,
 }
 
+/// Un píxel de la tanda que cubre una orden, con su área exacta y el sitio en `want` si lo cubre a medias.
+type Hit = (u32, f32, u32);
+
 struct Pass<'a> {
     tape: &'a Tape,
     pre: &'a Prepared,
@@ -117,12 +122,15 @@ struct Pass<'a> {
     raster: gr_raster::Masks,
     solid: Vec<u64>,
     steps: Vec<Step<'a>>,
-    /// Píxeles de la tanda que cubre cada orden, con su área exacta y el sitio en `want` si los cubre a medias.
-    hits: Vec<(u32, f32, u32)>,
+    /// Los de cada orden, seguidos.
+    hits: Vec<Hit>,
     /// Los que cubre a medias: los que necesitan máscara.
     want: Vec<(i32, i32)>,
     /// Muestras que deja pasar el recorte de cada figura que tiene.
     cuts: Vec<u64>,
+    /// Lo que dan las pinturas en los píxeles que se ven. Las evalúa el hilo de la banda: una [`crate::texture::Strips`]
+    /// dibuja, y cobra, la franja en cada hilo que se la pide.
+    colors: Vec<Rgba>,
     /// Operadores de los contornos de `steps`.
     size: usize,
     /// Recorte más fino que la rejilla: conservar la cobertura inicial de estos píxeles.
@@ -161,6 +169,7 @@ pub(super) fn refine(
         hits: Vec::new(),
         want: Vec::new(),
         cuts: Vec::new(),
+        colors: Vec::new(),
         size: 0,
         keep: Vec::new(),
     };
@@ -257,8 +266,7 @@ impl Stripe {
     fn compose(
         &mut self,
         steps: &[Step],
-        at: &[(i32, i32)],
-        (hits, cuts): (&[(u32, f32, u32)], &[u64]),
+        (hits, cuts, colors): (&[Hit], &[u64], &[Rgba]),
         samples: &[(u64, u64)],
         masks: &HashMap<usize, Mask>,
     ) -> Result<()> {
@@ -314,12 +322,12 @@ impl Stripe {
                 self.colors.resize(b - a, [0.0; 4]);
             }
             let cuts = d.clip.map(|k| &cuts[k + first..]);
+            let colors = if solid.is_none() { &colors[d.colors + first..] } else { &[] };
             for (n, &(j, area, k)) in hits.iter().enumerate() {
                 let j = j as usize;
                 if direct.is_none() {
                     c.rows.resize(j - a + 1, c.spans.len() as u32);
                 }
-                let (x, y) = at[j];
                 let cut = cuts.map_or(u64::MAX, |c| c[n]);
                 let (mut full, mut some, mut v) = (cut, 0, 0.0);
                 if area < 1.0 {
@@ -342,7 +350,7 @@ impl Stripe {
                     }
                     spans(c, full, some, v);
                     if solid.is_none() {
-                        order.paint.row(x, y, std::slice::from_mut(&mut self.colors[j - a]));
+                        self.colors[j - a] = colors[n];
                     }
                 }
             }
@@ -483,6 +491,7 @@ impl<'a> Pass<'a> {
                 self.work += cost + 8 * partial;
                 if let How::Dashed(d) = how {
                     let (solid, rest, alpha) = gr_raster::stroke_parts(&order.path, &d.0, &d.1, edges)?;
+                    self.budget.work(gr_raster::spent())?;
                     self.work += 8 * ((solid.len() + rest.len()) * groups) as u64;
                     if self.work > self.cap {
                         return Ok(false);
@@ -505,6 +514,30 @@ impl<'a> Pass<'a> {
             if self.work > self.cap {
                 return Ok(false);
             }
+            let clip = clip.map(|c| {
+                self.cuts.extend(self.hits[hits..].iter().map(|h| c[h.0 as usize]));
+                self.cuts.len() - (self.hits.len() - hits)
+            });
+            // Recortada del todo no pide ni su máscara, que puede no estar.
+            if let Some(k) = clip
+                && self.cuts[k..].iter().all(|c| *c == 0)
+            {
+                self.cuts.truncate(k);
+                self.hits.truncate(hits);
+                self.want.truncate(want);
+                continue;
+            }
+            let colors = self.colors.len();
+            if order.paint.solid().is_none() {
+                for (n, h) in self.hits[hits..].iter().enumerate() {
+                    let mut color = [[0.0; 4]];
+                    if clip.is_none_or(|k| self.cuts[k + n] != 0) {
+                        let (x, y) = at[h.0 as usize];
+                        order.paint.row(x, y, &mut color);
+                    }
+                    self.colors.extend(color);
+                }
+            }
             let mask = self.mask(&order.blend, slots, &mut masks)?;
             let kept = match &outline {
                 Some(Outline::Path(p, _)) => p.len(),
@@ -512,17 +545,13 @@ impl<'a> Pass<'a> {
                 None => 0,
             };
             self.size += kept + faint.len() + 8;
-            let clip = clip.map(|c| {
-                self.cuts.extend(self.hits[hits..].iter().map(|h| c[h.0 as usize]));
-                self.cuts.len() - (self.hits.len() - hits)
-            });
             let (hits, want) = (hits..self.hits.len(), want..self.want.len());
-            self.steps.push(Step::Paint(Draw { order, hits, want, clip, mask, outline, faint, tint }));
+            self.steps.push(Step::Paint(Draw { order, hits, want, clip, colors, mask, outline, faint, tint }));
             if self.size + self.hits.len() > PLAN {
-                self.compose(at, &masks)?;
+                self.compose(count, &masks)?;
             }
         }
-        self.compose(at, &masks)?;
+        self.compose(count, &masks)?;
         for stripe in &self.stripes[..count] {
             let samples = &mut lock(stripe).layers[0];
             let samples = samples.pixels().ok_or(Error::Syntax("capa de muestras"))?;
@@ -540,8 +569,8 @@ impl<'a> Pass<'a> {
     }
 
     /// Hace lo apuntado en `steps` y lo olvida.
-    fn compose(&mut self, at: &[(i32, i32)], masks: &HashMap<usize, Mask>) -> Result<()> {
-        let (steps, hits, want, cuts, budget) = (&self.steps, &self.hits, &self.want, &self.cuts, self.budget);
+    fn compose(&mut self, stripes: usize, masks: &HashMap<usize, Mask>) -> Result<()> {
+        let (steps, hits, want, budget) = (&self.steps, &self.hits, &self.want, self.budget);
         let share = self.size + hits.len() >= SHARE;
         // Las muestras de cada figura en los píxeles que cubre a medias, las de dentro y las que solo se tintan: como `want`.
         let part = steps.len().div_ceil(4 * pool::threads()).max(8);
@@ -571,14 +600,15 @@ impl<'a> Pass<'a> {
             Ok(made)
         })?;
         let samples = made.concat();
-        each(share, at.len().div_ceil(STRIPE), |i| {
-            lock(&self.stripes[i]).compose(steps, at, (hits, cuts), &samples, masks)
+        each(share, stripes, |i| {
+            lock(&self.stripes[i]).compose(steps, (hits, &self.cuts, &self.colors), &samples, masks)
         })?;
         self.raster = lock(&spare).pop().unwrap_or_default();
         self.steps.clear();
         self.hits.clear();
         self.want.clear();
         self.cuts.clear();
+        self.colors.clear();
         self.size = 0;
         Ok(())
     }

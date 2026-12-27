@@ -396,8 +396,6 @@ gigas con un fichero pequeño. Un proceso cortado cuenta como caso perdido; un e
   mira la huella y no la memoria residente, que no cuenta lo que el sistema ha comprimido.
 - **Se queda**: unos pocos ataques siguen acabando en la red y no en el presupuesto. Encarecer su operación acercaría el tope a páginas sanas.
 
-acabe justo en el tope de 4.000 millones.
-
 ## Páginas corrientes: los hilos libres ayudan al que interpreta (26-12-2026)
 En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el intérprete, una imagen grande o la banda más cargada. Los demás esperaban.
 - **Repartos dentro de repartos** (`pool::map_open`) y **trabajo al lado** (`pool::beside`): las imágenes se descodifican, la tinta del texto menudo se
@@ -409,7 +407,12 @@ En las páginas de más de 8 ms casi todo el tiempo lo ponía un solo hilo: el i
   los trazos densos caían todos en una banda. De cada figura apuntada se guarda el recorte solo de los píxeles que cubre: el de la tanda entera eran
   32 KB por figura, y en páginas con miles 200 MB más de pico.
 - **Lo que cuenta `gr_raster::spent` al dibujar una letra lo paga la cadena que la estrena**, repartido entre sus píxeles. Antes quedaba en la cuenta del
-  hilo que la sacara y lo pagaba la figura siguiente: dependía del reparto.
+  hilo que la sacara y lo pagaba la figura siguiente: dependía del reparto. Se reparte solo entre los que se ven, y los sellos de una cadena que no se
+  ve, o que está en una máscara o en una casilla deshecha, se olvidan: la siguiente que los use los estrena y los paga.
+- **Lo adelantado no puede costar ni ocupar más que hecho a su turno**: la tinta de lo que no se ve no se adelanta, y la demás hasta `MOST_AHEAD`; una
+  imagen que descomprimida ocupa más del doble de lo que dice su diccionario se suelta y se lee cuando le toca.
+- **Las pinturas del repaso las evalúa el hilo de la banda.** Las que dibujan por franjas (`texture::Strips`) recuerdan las suyas en cada hilo: con
+  ayudantes se dibujaba, y se cobraba, varias veces la misma.
 
 **No sirve**: dejar para el final las imágenes de las máscaras (complicado y casi sin ganancia), ni repartir el repaso por bloques de 4.096 muestras (las
 bandas cargadas tienen uno, más o menos).

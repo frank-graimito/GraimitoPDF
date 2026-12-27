@@ -1,12 +1,12 @@
 # Estado de GraimitoPDF
-- **Medida oficial** (v0.1.5, 27-12-2026, M1 Pro de 32 GB, semilla 784017759, medida aparte del resto): **99,666 %, primera de 48** (goPDF 0.1.8 99,562,
-  H1st0ry 0.1.10 99,290, Fiuu-Boom 0.4.0 99,274). R 16/16, C 101/101, E 152/152, P 320/320, D 3.224/3.224, Interactividad 98,84 y Fidelidad 99,49. Las 16
+- **Medida oficial** (v0.1.5, 27-12-2026, M1 Pro de 32 GB, semilla 784017759, medida aparte del resto): **99,666 %**, primera al medirla y tercera
+  esa misma tarde (Tizona 0.1.3 99,784, H1st0ry 0.1.13 99,708, goPDF 0.1.8 99,562, Fiuu-Boom 0.4.0 99,274). R 16/16, C 101/101, E 152/152, P 320/320, D 3.224/3.224, Interactividad 98,84 y Fidelidad 99,49. Las 16
   sesiones suman 12,75 s, con un máximo de 818 MB y una suma de `dif` de 1,145 (la 0.1.3: 13,53 s, 776 MB y 1,722 con otra semilla).
   Lo que falta, según sus números: `pasar` 0,983, gigante 0,925 (402 ms; pide 300; la 0.1.3 hizo 351, con otra semilla y la máquina igual de libre: falta saber por qué), `abrir` 0,994 y
   `ampliar` 0,996; en `dif`, Babel 0,249 y 0,199 y Ovillo 0,203.
 - **Fecha**: 27-12-2026. Rama `main`.
-- **Hito**: versión 0.1.5: la misma raya pintada dos veces ya no pierde tinta y los sombreados de función miden el centro del píxel sin redondear la escala
-  (`DECISIONS.md`, los dos últimos apartados). La 0.1.4 fue la de la entrada hostil («presupuesto por página y red de seguridad»).
+- **Hito**: versión 0.1.6: los hilos libres ayudan al que interpreta la página, bandas de 16 filas, y tono exacto en los dientes más finos que
+  el píxel (`DECISIONS.md`, desde «Páginas corrientes: los hilos libres ayudan»). La 0.1.5 fue la de la raya pintada dos veces y la 0.1.4, la de la entrada hostil.
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
 - **Corrección** (reglas de la arena en 677daf0, semilla oficial 344430630): C 101/101, E 152/152, P 320/320 y D 3.216 de las 3.216 páginas que los
@@ -22,7 +22,8 @@
   | GraimitoPDF 0.1.0 | 0,985 | 0,995 | 0,959 | 0,980 |
   | **GraimitoPDF 0.1.1** | **0,988** | **0,997** | **0,991** | **0,992** |
 
-  La 0.1.4 va igual de rápida que la 0.1.3: 0,989 y 0,988, medianas de tres vueltas alternadas de una pasada.
+  La 0.1.6, con la fórmula de la arena y alternada con la 0.1.5 y Tizona 0.1.3 en la misma tanda: pasar 0,998 (0,975 y 0,997), abrir 1,000 (0,995 y
+  0,995), ampliar 0,994 (0,983 y 0,991).
 
   Lo que falta: en `ampliar`, `0760413|23` (9,2 ms; pide 8) y `7384872|1`; en `pasar`, `1359631|14`, `1811795|15` y `1811795|17`.
 - **Latencias de los gigantes** (el otro 1/4 de la Interactividad): scroll 1,5 ms, salto 3,2, zoom 7,3 y gigante 437 ms, un 0,976
@@ -30,7 +31,8 @@
   límites, en un M1 Pro, son 2, 10, 15 y 300 ms; H1st0ry mide allí un 15-20 % más en el scroll y un 35 % menos en el gigante.
   La 0.1.4 en dos vueltas alternadas con la 0.1.3: 1,6 / 3,1 / 7,4 / 466 ms frente a 1,7 / 3,4 / 7,6 / 457.
 - **Revisión del código nuevo**: cuatro rondas independientes hasta la 0.1.3, 36 hallazgos confirmados y 34 arreglados (`DECISIONS.md`, revisiones
-  4 a 7), y para la 0.1.4 un ataque con 57 y otra revisión de cada arreglo. **Se sabe y se queda**: una máscara que declara 10^9 × 10^9 hace perder
+  4 a 7), y para la 0.1.4 un ataque con 57 y otra revisión de cada arreglo. Para la 0.1.6, seis rondas
+  y 48 hallazgos («Revisión de la 0.1.6»). **Se sabe y se queda**: una máscara que declara 10^9 × 10^9 hace perder
   la página.
 - **Mismo dibujo con cualquier número de hilos**: hasta la 0.1.1 no se cumplía en contenidos de más de 96 MB de cinta. Desde la 0.1.2 los diez
   gigantes que la llenan salen iguales byte a byte con 1, 2 y 8 hilos, y con contenidos al azar pensados para eso (cinco semillas) no falla ninguno.
@@ -39,9 +41,10 @@
   nosotros no. Medido el 25-12.
 - **Otras semillas**: con las reglas de hoy, 730291 (0.1.4) y 550127 (0.1.2) dan C 99/99, E 142/142 y P 320/320. Con versiones y reglas anteriores (E de 127), otras siete
   (31337, 8675309, 27182818, 4242, 161803, 602214 y 137035), también completas. Se generan con `semilla.sh` y se miden con `GRAIMITO_ARENA`.
-- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (427 pruebas), las 23 de
+- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (442 pruebas), las 23 de
   `cargo test -p gr-codecs -- --ignored` (con `GRAIMITO_PY`, un Python con Pillow) y `bench/puerta.py --autotest`.
-- **Entrada hostil** (0.1.4): de los 637 PDF que dejaron los ataques, 392 se dibujan y 245 dan un error limpio; ninguno acaba en señal. Repetidos a solas
+- **Entrada hostil** (0.1.6): los mismos 637 PDF, ninguno en señal; los dos que pasan de 30 s con la máquina ocupada dan a solas el mismo error y en
+  el mismo tiempo que la 0.1.5. De los 155 casos que dejaron las revisiones de la 0.1.6 no se pierde ninguno y tres se dibujan por primera vez. **Con la 0.1.4**: de los 637 PDF que dejaron los ataques, 392 se dibujan y 245 dan un error limpio; ninguno acaba en señal. Repetidos a solas
   los 26 más caros, el más lento tarda 23 s y dos llegan a la red de seguridad, los dos por memoria (4,1 GB). Con la máquina ocupada otros ocho
   pasan de 30 s y los corta el reloj. De 1.578 PDF estropeados al azar, ninguno se cuelga ni se cae.
 - **Orden de las páginas**: 414 documentos y 2.525 páginas dan el mismo dibujo seguidas, al revés y sueltas (0.1.4).
@@ -51,7 +54,8 @@
   ThreadSanitizer con 135 PDF y 8 hilos solo avisa de los `OnceLock` de la biblioteca estándar, que va sin instrumentar.
 - **Instalación**: `cargo install --git ... --locked` funciona con Rust 1.101.0 y con 1.100.1.
 - **Portabilidad**: `cargo check --target x86_64-unknown-linux-gnu` pasa; no se ha ejecutado fuera de macOS.
-- **Monstruos** (medidos con la 0.1.4, release, este Mac, semilla 714203; H1st0ry entre paréntesis). La 0.1.5 tarda y ocupa lo mismo. Pasan las 16 vistas:
+- **Monstruos** (medidos con la 0.1.4, release, este Mac, semilla 714203; H1st0ry entre paréntesis). La 0.1.5 tarda y ocupa lo mismo; la 0.1.6,
+  salvo el Ovillo (3,97 s, dif 0,156), el Gigapixel (2,37 s) y el Abismo (0,43 s, 443 MB). Pasan las 16 vistas:
 
   | | s | MB | dif |
   |---|---:|---:|---:|
@@ -76,5 +80,6 @@
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.
-- **Próxima acción**: velocidad al pasar y abrir páginas, el tono de los dientes y de los guiones que se cruzan, y el Ovillo (0.1.6).
+- **Próxima acción** (0.1.7): el gigante por debajo de 300 ms, el Ovillo más deprisa, el tono de los guiones que se cruzan y las líneas de grosor 0 con
+  una matriz desigual. También el ruido del repaso por muestras donde se superponen dos marañas de líneas, y el Gigapixel, que ha perdido medio segundo.
 - **Sin hacer**: fuentes CMYK directas dentro de grupos.

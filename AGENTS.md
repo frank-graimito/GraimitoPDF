@@ -20,7 +20,7 @@ internas: 16 sesiones en < 3 s y < 500 MB en un M1 Pro.
    rápida se elige por elemento, comprobando una propiedad general de los datos, y sin ella el camino general también
    tiene que acabar bien.
 2. **Procedencia**: no copies código. No abras el de Teseo (su licencia nos excluye) ni el de motores AGPL (kret,
-   KriptaPDF, ZigZag, Legio, COBOL, reader-core). Toda idea, tabla o dato ajeno se apunta en `NOTICE.md`.
+   KriptaPDF, ZigZag, Legio, COBOL, reader-core, Cove). Toda idea, tabla o dato ajeno se apunta en `NOTICE.md`.
 3. **Entrada hostil siempre**: aritmética comprobada con lo que venga del fichero, `gr_base::try_vec` para tamaños leídos,
    nada de recursión sin tope, bucles acotados. Error limpio, nunca pánico ni señal. `unsafe` solo con `// SAFETY:`.
 4. **Determinismo**: mismo dibujo con 1, 4 y 8 hilos (`GRAIMITO_THREADS`). Decide por trabajo contado, nunca por reloj.

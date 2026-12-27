@@ -3,10 +3,10 @@
 > I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
 
 Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
-protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.5 va en primer lugar, con un 99,67 % (27-12-2026).
+protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.5 hace un 99,67 % (27-12-2026).
 
 ```sh
-cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.5 --locked graimito
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.6 --locked graimito
 graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
@@ -44,10 +44,14 @@ Resultados oficiales de la 0.1.5 en PDF Arena, medidos por la arena el 27-12-202
 Lo que falta para el 100 % es velocidad (el documento gigante tarda 402 ms y la arena pide 300) y fidelidad en las letras muy pequeñas y en las rayas
 que se cruzan miles de veces.
 
-Son unas 49.000 líneas de Rust en 12 crates, más 8.900 de pruebas (453). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+La 0.1.6, todavía sin medir allí, pasa, abre y amplía páginas más deprisa, tarda menos en el documento gigante y da el tono exacto en los dientes más
+finos que el píxel, uno de los dos atajos que anotó el autor de la arena. El otro sigue pendiente: donde se cruzan los guiones más finos que el píxel
+de un trazo con cientos de miles, el tono sale más claro de la cuenta.
+
+Son unas 50.000 líneas de Rust en 12 crates, más 9.200 de pruebas (468). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
-cargo test --workspace                                                  # 427; hace falta python3
+cargo test --workspace                                                  # 442; hace falta python3
 GRAIMITO_PY=python GRAIMITO_JBIG2=pdf-arena/jbig2 \
   cargo test -p gr-codecs -- --ignored                                  # otras 23: Python con Pillow y la carpeta jbig2 de la arena
 ```

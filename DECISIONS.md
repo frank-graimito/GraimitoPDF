@@ -476,16 +476,6 @@ Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
   imagen girada en cuatro acumuladores, o de dos en dos canales en 64 bits (1 %: salen las mismas instrucciones por muestra); y no leer un formulario
   para contar sus `Do` si ninguno de los que tiene a mano tiene otros (3949072·23, 1 %: allí los tienen).
 
-## 27-12-2026 · Centro de píxel en sombreados de función
-
-Cuando la CTM es la de la página se conserva la caja y el tamaño en píxeles antes de redondear. Tras deshacer el giro,
-la distancia al borde superior o izquierdo se calcula multiplicando por el lado en puntos y dividiendo por el lado en píxeles.
-El producto de un centro de píxel y un lado entero ordinario es exacto. La traslación de /Matrix se sigue restando antes de
-aplicar su inversa. Una transformación de usuario que siga activa conserva el camino afín.
-
-Oráculo en las cuatro escrituras, diferencia 0,466484 → 0,025718. Medir desde abajo da 0,332382: cambia el último bit
-de la altura aunque se quite el redondeo del recíproco. Se mantiene el orden del PDF en la función.
-
 ## 27-12-2026 · Integración de rellenos con muchos cruces
 
 El error de las agujas está en la cobertura de una sola figura. Se mantiene el repaso de conflictos entre figuras.
@@ -548,3 +538,48 @@ ellos lentos, y ya hay 7,2 trabajando de media. Repartir mejor da como mucho otr
 - **Lo que falta para 300 ms**: H1st0ry gasta 5,7 Gc y nosotros 7,4 con cuatro hilos, los rápidos: ahí es donde gana en el M1 Pro, que tiene ocho
   rápidos y dos lentos. La diferencia está en inflar (0,92 s de procesador contra 0,6-0,67) y en dibujar (0,72 contra unos 0,2: suma la tinta de los
   trazos mientras los analiza y no repite los que son iguales). No queda un punto caliente: cada arreglo suelto da un 2 %.
+
+## Guiones más finos que el píxel que se cruzan: probado y retirado (27-12-2026)
+
+Es el atajo que anotó el autor de la arena: con más de 262.144 guiones de menos de un píxel no se dibujan uno a uno, se pinta la línea entera
+y se multiplica por la fracción con tinta. Donde el trazo se cruza a sí mismo, el tono es el de una sola línea (0,25 en vez de 0,44-0,48 con un cuarto
+de tinta).
+
+Se probó una pasada por dirección, tapándose como dos figuras cualesquiera (`a + (1 − a)·α`), y otra pasada en cada esquina de más de 60°. Arreglaba el
+cruce y pasaba todas las pruebas y la batería, pero la revisión encontró siete casos que la 0.1.5 dibuja bien y así salían mal: páginas que se quedaban
+sin presupuesto (unir pasadas cuesta el ancho entero por fila), una costura clara en cada esquina, el remate inicial perdido, dos líneas a una centésima
+de punto contadas como cruce, y costuras con lo de al lado sin repasar. Se retira entera: estropeaba dibujos corrientes para arreglar uno rarísimo.
+
+**Para volver a intentarlo**: descontar solo el solape real de cada pasada con la unión de las anteriores (en una arista compartida es cero, y no hay costura),
+no partir en las esquinas, el umbral de dirección según el periodo y la anchura, y unir por tramos, no por filas enteras.
+
+## Revisión de la 0.1.6 (27-12-2026)
+
+Seis rondas de lecturas independientes, y cada hallazgo repetido con su PDF: 48 confirmados. Los que importan, además de los guiones:
+
+- **64 sublíneas** (el Ovillo): afinar no gasta del presupuesto de la página, sino de un cupo aparte que se calcula antes con las mismas aristas y las
+  mismas bandas con las que se va a gastar. Con un tope por banda, o sacándolo del presupuesto, se perdían páginas densas que sin afinar caben. Son 1,5e10
+  unidades sumando todos los hilos, y ninguna banda puede llevarse más de la cuarta parte: el Ovillo gasta 1,44e10.
+- **Y solo en los rellenos**: el contorno de un trazo así de cargado sale lleno también con 8, y una gráfica de 250.000 puntos tardaba el doble sin cambiar.
+- **Letras aplanadas**: la cinta las retiene, una por cuerpo, y nadie las contaba. Pasados 128 MB por página, las nuevas se dibujan como cualquier figura.
+  Antes se probó a soltarlas y cobrarlas: una página que repetía muchas letras enormes las pagaba en cada vuelta y se perdía.
+- **Bandas de 16 filas**: cada banda vuelve a recorrer todo lo que la toca. La página pesa lo que recorren entre todas (los operadores de cada figura y de cada recorte, ya
+  preparados, por las bandas que tocan, más 8 por orden y por grupo; lo que se rehace, por 16), y pasado un millón vuelven a ser de 64. Contar solo operadores
+  no vale: 30.000 curvas de arriba abajo pesaban 60.000 y tardaban el doble, y dentro de un mosaico se perdía la página; lo mismo un mapa recortado por
+  su costa. En las 575 páginas de `pasar` el
+  umbral no quita nada frente a ir siempre a 16. Los lienzos por épocas van siempre a 64.
+- **Franjas de los mosaicos**: tienen las filas de las bandas de la página. Con otras, el repaso vuelve a pedir una franja que el hilo ya ha soltado y se
+  dibuja dos veces.
+- **Cortes repetidos**: se cobraban aparte, diez veces lo que cuestan, y con 300.000 rayas verticales se acababa el presupuesto. Cuestan menos que el
+  barrido al que sustituyen: no se cobran.
+- **Barrido de los rellenos densos**: el arreglo de los dientes metió otra rama en `Dense::pass` y el compilador dejó de vectorizar el barrido: el mismo
+  dibujo, con 2,5 veces más CPU. Está en su propia función, sin integrar, y vuelve a costar lo de antes (13 s de CPU en el caso de prueba; 14,5 la 0.1.5 y 37 con
+  la rama dentro). Ninguna prueba de dibujo lo habría visto.
+- **Repaso por muestras**: su tope iba con el área de la banda, y en una de 16 filas dejaba sin repasar bordes que en una de 64 sí. Ahora puede gastar lo de
+  64, pero solo con figuras de hasta 512 operadores: en una maraña de líneas finísimas las muestras dan ruido y el área no.
+- **Tinta por hilos**: una rejilla por tarea sin tope. No pasa de 64 millones de casillas entre todas, y se piden con error limpio.
+- **JPEG adelantado**: se leía reducido a una escala y se usaba aunque la imagen se pintara a otra. El dibujo dependía de si el hilo de al lado
+  había llegado a tiempo.
+- **Se queda**: el Gigapixel tarda 2,4 s en vez de 1,9 desde que la tercera vuelta del Abismo cambió el reparto del inflado (gasta 20 MB menos); queda para la 0.1.7. El umbral de lo enorme en `hair.rs` es más bajo con bandas de 16 filas (no empeora nada de lo medido); una página que se llena de franjas de
+  medio píxel con modos de mezcla tarda 1,5 s en vez de 0,1, y sale mucho mejor; y una línea de grosor 0 con una matriz que estira más un eje que el otro no
+  sale de 1 px, que ya pasaba.

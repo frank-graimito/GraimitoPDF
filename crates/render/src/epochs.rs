@@ -245,8 +245,8 @@ impl Interp<'_> {
         for item in piece.items {
             match item {
                 Item::Raw(r) => self.raw(&data[r], res)?,
-                Item::Path { path, ops, start, cur } => {
-                    self.grow(ops)?;
+                Item::Path { path, ops, points, start, cur } => {
+                    self.grow(ops, points)?;
                     if self.path.is_empty() {
                         self.path = path
                     } else {
@@ -415,13 +415,15 @@ mod tests {
         let doc = gr_doc::Doc::from_bytes(pdf.to_vec()).unwrap();
         let budget = Budget::new(1 << 30, 1 << 30);
         let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
-        it.grow(1000).unwrap();
+        it.grow(1000, 4000).unwrap();
         assert_eq!(budget.used().0, 40_000);
-        it.grow(3 << 20).unwrap();
+        it.grow(3 << 20, 12 << 20).unwrap();
         assert!(budget.used().0 > 400 << 20);
         it.raw(b"n ", &Dict::default()).unwrap();
         assert!(budget.used().0 < 130 << 20);
-        assert!(it.grow(8 << 20).is_err());
+        assert!(it.grow(8 << 20, 32 << 20).is_err());
+        // Las líneas son un punto cada una: caben bastantes más.
+        assert!(it.grow(8 << 20, 8 << 20).is_ok());
     }
 
     #[test]

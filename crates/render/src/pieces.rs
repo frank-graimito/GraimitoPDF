@@ -52,8 +52,9 @@ pub(crate) enum Item {
     /// Tramo de un trazado que empieza por `m` o `re`; al acabar, dónde empezó su último contorno y dónde está.
     Path {
         path: Path,
-        /// Los operadores que lo forman: `re` es uno.
+        /// Los operadores que lo forman (`re` es uno) y sus puntos.
         ops: u64,
+        points: u64,
         start: Point,
         cur: Point,
     },
@@ -795,19 +796,24 @@ impl Scan<'_> {
     fn path(&mut self, from: usize) -> bool {
         self.close();
         let mut a = Args::default();
-        let (mut path, mut ops) = (Path::new(), 0);
+        let (mut path, mut ops, mut points) = (Path::new(), 0, 0);
         let (mut start, mut cur) = (Point::default(), Point::default());
         self.i = from;
         loop {
             let at = self.i;
-            let stop = match self.step(&mut a) {
-                Step::Op(code) => !add(&mut path, code, &a, &mut start, &mut cur),
-                _ => true,
+            let code = match self.step(&mut a) {
+                Step::Op(code) if add(&mut path, code, &a, &mut start, &mut cur) => code,
+                _ => {
+                    self.i = at;
+                    break;
+                }
             };
-            if stop {
-                self.i = at;
-                break;
-            }
+            points += match code {
+                C | V | Y => 3,
+                H => 0,
+                RE => 4,
+                _ => 1,
+            };
             ops += 1;
         }
         if path.is_empty() {
@@ -819,7 +825,7 @@ impl Scan<'_> {
         } else if path.len() < LONG {
             self.raw(from, self.i);
         } else {
-            self.items.push(Item::Path { path, ops, start, cur });
+            self.items.push(Item::Path { path, ops, points, start, cur });
         }
         self.done = self.i;
         true

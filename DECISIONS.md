@@ -454,9 +454,12 @@ Medianas de cinco vueltas alternadas, en ms, contra la rama de la 0.1.6.
   (`Limits::nested`), y una tanda de figuras caras la aplanaba un solo hilo mientras los demás esperaban: 2393506 perdía hasta un 50 % en casi todas
   sus páginas y 3949439·11 un 25 % en `ampliar`. Ahora `Limits::spare` deja partir la imagen que pesa más que todas las anteriores de la página, y
   `repeat::ahead` usa `pool::map`. 2393506·15, 8,5 → 5,4 (0.1.4: 5,6); 5233270·1, 11,4 → 7,8 (8,0); 3949439·11, 41 → 30 (33).
-- **Una marca suelta en el borde de una banda no se descarta** (`Layer::conflicts`): su vecina puede estar en la de al lado, y la costura entre dos
-  figuras se quedaba sin repasar. Pasaba ya cada 64 filas; con 16 se veía cuatro veces más. Cambian unos pocos píxeles de uno de cada diez PDF, y en
-  cinco de los seis que se miraron con `verdad.py` el error contra MuPDF y PDFium a 4x baja (6347380: 34 → 0 con PDFium); en 5760473 sube 1 nivel.
+- **Una marca suelta en el borde de una banda no se descarta si cuadra hasta el redondeo** (`Layer::conflicts`): su vecina puede estar en la de al
+  lado, y la costura entre dos figuras se quedaba sin repasar. Pasaba ya cada 64 filas; con 16 se veía cuatro veces más. Quedarse con todas las del
+  borde salía neutro en error, cambiaba el 37 % de los PDF y costaba 2 ms en 6152984·1: son casi todas fortuitas. Así cambian unos pocos píxeles
+  (4 por página de media) en el 21 %; en 43 que se miraron con `verdades.py` el error por canal en ellos va de 27,4 a 24,6 contra PDFium y de 14,3 a
+  15,7 contra MuPDF, y en las costuras rotas (6347380) de 34 a 0.
+- **Un JPX de muchas teselas también se reparte si va adelantado**: 1811795·14, 25,0 → 16,7; 1922368·87, 11,4 → 8,1.
 - **No gana, y no está**: adelantar también las figuras altas que se repiten (0760413·23 a 4000 px, dentro del ruido) y aplanar los trazos desde tres
   operadores en vez de seis (1359631·14, igual); empezar por las bandas con más trazado (con 16 filas ya da lo mismo); sumar las 29 muestras de una
   imagen girada en cuatro acumuladores, o de dos en dos canales en 64 bits (1 %: salen las mismas instrucciones por muestra); y no leer un formulario

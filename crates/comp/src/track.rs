@@ -7,6 +7,7 @@
 use super::Layer;
 use gr_base::{Coverage, FULL, IRect, Result, Rgba, Span};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -143,6 +144,8 @@ pub(super) struct Tracker {
     /// La figura en curso: su puesto en `found.figures`, más uno.
     me: u32,
     found: Conflicts,
+    /// Marcas de la primera y la última fila que cuadran hasta el redondeo.
+    rim: HashSet<(i32, i32)>,
     bytes: usize,
     /// Se agotó la memoria: ya no se apunta nada.
     off: bool,
@@ -265,7 +268,7 @@ impl Tracker {
                 }
             }
             let base = (self.owners[w] & !MARK) as usize * 64;
-            let Tracker { grid, edged, found, .. } = self;
+            let Tracker { grid, edged, found, rim, .. } = self;
             let (Some(seen), Some(word)) = (grid.get_mut(base..base + 64), edged.get_mut(w)) else { return };
             for j in from..to {
                 let (f, c) = (p.map_or(1., |v| v[j] * inv), q.map_or(1., |v| v[j]));
@@ -275,23 +278,27 @@ impl Tracker {
                     continue;
                 }
                 let own = (own * UNIT as f32 + 0.5) as u32;
-                // El mismo borde dos veces: en el relleno y en su recorte.
-                let mut hit = both && partial(f) && partial(c) && (f - c).abs() <= SAME;
                 let (first, s) = (1 << ((start + j) & 63), &mut seen[(start + j) & 63]);
                 if *word & first == 0 {
                     *word |= first;
                     *s = Seen { owner: me, sum: 0, last: 0 };
                 }
                 let (sum, last) = ((s.sum as u32 + own).min(u16::MAX as u32), s.last as u32);
-                // O en figuras que entre todas llenan el píxel: la suma llega a un entero; la última pareja, a
-                // 1, aunque antes pasara por aquí otro borde. O en dos figuras con la misma cobertura, una
-                // tapando a la otra (dos rellenos bajo un mismo recorte): el producto deja asomar la de abajo.
-                if s.owner & !MARK != me {
-                    let whole = sum > UNIT / 2 && (sum + TIE) % UNIT <= 2 * TIE;
-                    hit |= whole || (last + own).abs_diff(UNIT) <= TIE || last.abs_diff(own) <= TIE;
-                }
-                if hit {
+                // El mismo borde dos veces: en el relleno y en su recorte. O en figuras que entre todas llenan el
+                // píxel: la suma llega a un entero; la última pareja, a 1, aunque antes pasara por aquí otro borde. O
+                // en dos figuras con la misma cobertura, una tapando a la otra (dos rellenos bajo un mismo recorte): el
+                // producto deja asomar la de abajo.
+                let other = s.owner & !MARK != me;
+                let hit = |tie: u32| {
+                    let whole = || sum > UNIT / 2 && (sum + tie) % UNIT <= 2 * tie;
+                    let same = both && partial(f) && partial(c) && (f - c).abs() <= tie as f32 / UNIT as f32;
+                    same || other && (whole() || (last + own).abs_diff(UNIT) <= tie || last.abs_diff(own) <= tie)
+                };
+                if hit(TIE) {
                     found.events += 1;
+                    if (y == a.y0 || y == a.y1 - 1) && hit(1) {
+                        rim.insert((x + j as i32, y));
+                    }
                     if s.owner & MARK == 0 {
                         found.marks.push((x + j as i32, y));
                     }
@@ -336,7 +343,18 @@ impl Layer {
         let mut found = Conflicts::default();
         found.kept = KEPT.take();
         let owners = gr_base::try_vec(super::n_bits(self.area), 0)?;
-        let tracker = Tracker { area: self.area, grid, edged, owners, shared: 0, me: 0, found, bytes: 0, off: false };
+        let tracker = Tracker {
+            area: self.area,
+            grid,
+            edged,
+            owners,
+            shared: 0,
+            me: 0,
+            found,
+            rim: HashSet::new(),
+            bytes: 0,
+            off: false,
+        };
         self.tracker = Some(Arc::new(Mutex::new(tracker)));
         Ok(())
     }
@@ -354,8 +372,8 @@ impl Layer {
     ///
     /// Una marca sin otra al lado se descarta: un borde compartido las deja en fila, y una suelta es casi
     /// siempre una coincidencia fortuita de dos bordes que se cruzan, que no gana nada y cuesta aplanar otra
-    /// vez las dos figuras. En la primera y la última fila no se descarta: su vecina puede estar en la banda de al lado,
-    /// y la costura se vería. Tampoco se da por conflicto un píxel pintado además con `dab` o sin número: esa
+    /// vez las dos figuras. En la primera y la última fila, si cuadra hasta el redondeo, no se descarta: su vecina
+    /// puede estar en la banda de al lado, y la costura se vería. Tampoco se da por conflicto un píxel pintado además con `dab` o sin número: esa
     /// tinta no está entre las figuras y quien lo repasara la perdería.
     pub fn conflicts(&mut self) -> Option<Conflicts> {
         let t = self.tracker.take()?;
@@ -371,8 +389,7 @@ impl Layer {
                 inside && bit(&t.edged, at(x, y)) && t.grid[cell(at(x, y))].owner & MARK != 0
             };
             let near = |x: i32, y: i32| (-1..=1).any(|i| (-1..=1).any(|j| (i, j) != (0, 0) && marked(x + i, y + j)));
-            let rim = |y: i32| y == a.y0 || y == a.y1 - 1;
-            found.marks.retain(|&(x, y)| (rim(y) || near(x, y)) && !bit(&dabs, at(x, y)));
+            found.marks.retain(|&(x, y)| (near(x, y) || t.rim.contains(&(x, y))) && !bit(&dabs, at(x, y)));
             found.marks.sort_unstable_by_key(|&(x, y)| (y, x));
             // Sin copia, o nadie ha pintado encima (lo de antes sigue ahí) o no había nada.
             let before = |i: usize| {
@@ -473,6 +490,7 @@ mod tests {
         assert_eq!(marks(&[inner(&[0.3, 0.3, 0.6]), inner(&[0.7, 0.2, 0.0])]), []);
         // Salvo en el borde de la banda: la de al lado puede estar en la siguiente.
         assert_eq!(marks(&[(row(&[0.3, 0.3, 0.6]), None), (row(&[0.7, 0.2, 0.0]), None)]), [0]);
+        assert_eq!(marks(&[(row(&[0.3, 0.3, 0.6]), None), (row(&[0.702, 0.2, 0.0]), None)]), []);
         // Dos figuras con la misma cobertura (el mismo recorte para las dos), en los píxeles 1 y 2.
         let under = || (row(&[1.0, 1.0, 1.0, 0.0]), Some(row(&[1.0, 0.4, 0.7, 0.4])));
         assert_eq!(marks(&[under(), under()]), [1, 2]);

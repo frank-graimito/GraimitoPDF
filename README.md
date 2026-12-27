@@ -3,7 +3,7 @@
 > I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
 
 Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
-protocolo de [PDF Arena](https://pdf-arena.com/), donde el 26-12-2026 entró en primer lugar, con un 99,57 %.
+protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.5 va en primer lugar, con un 99,67 % (27-12-2026).
 
 ```sh
 cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.5 --locked graimito
@@ -25,24 +25,24 @@ No es un visor con ventana, no edita ni extrae texto.
 
 ## Cómo va
 
-Resultados oficiales de la 0.1.3 en PDF Arena, medidos por la arena el 27-12-2026, con las pruebas de ese día, en un M1 Pro de 32 GB.
+Resultados oficiales de la 0.1.5 en PDF Arena, medidos por la arena el 27-12-2026, con las pruebas de ese día, en un M1 Pro de 32 GB.
 
 | Prueba | Resultado |
 |---|---:|
-| **Nota** | **99,39 %** |
+| **Nota** | **99,67 %** |
 | Monstruos: las 16 sesiones | 16/16 |
 | Conformidad | 101/101 |
-| Ficheros hostiles | 150/152 y 150/150 de fuzzing |
+| Ficheros hostiles | 152/152 y 150/150 de fuzzing |
 | PDFs corrientes generados | 320/320 |
-| Páginas de la colección de pdf.js | 794/795 |
-| Páginas de PDFs de internet | 2.428/2.429 |
+| Páginas de la colección de pdf.js | 795/795 |
+| Páginas de PDFs de internet | 2.429/2.429 |
 | Interactividad | 99 % |
 | Fidelidad | 99 % |
-| Tiempo de las 16 sesiones | 13,5 s |
-| Memoria máxima en las 16 | 776 MB |
+| Tiempo de las 16 sesiones | 12,8 s |
+| Memoria máxima en las 16 | 818 MB |
 
-La 0.1.4 arregla los dos ficheros hostiles que faltan, y la 0.1.5, las dos páginas reales: en las dos, la rejilla de una tabla pintaba cada línea dos
-veces y nos salía más clara que pintada una.
+Lo que falta para el 100 % es velocidad (el documento gigante tarda 402 ms y la arena pide 300) y fidelidad en las letras muy pequeñas y en las rayas
+que se cruzan miles de veces.
 
 Son unas 49.000 líneas de Rust en 12 crates, más 8.900 de pruebas (453). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 

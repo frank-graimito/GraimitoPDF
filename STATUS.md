@@ -1,10 +1,9 @@
 # Estado de GraimitoPDF
-- **Medida oficial** (v0.1.5, 27-12-2026, M1 Pro de 32 GB, semilla 784017759, medida aparte del resto): **99,666 %**, primera al medirla y tercera
-  esa misma tarde (Tizona 0.1.3 99,784, H1st0ry 0.1.13 99,708, goPDF 0.1.8 99,562, Fiuu-Boom 0.4.0 99,274). R 16/16, C 101/101, E 152/152, P 320/320, D 3.224/3.224, Interactividad 98,84 y Fidelidad 99,49. Las 16
-  sesiones suman 12,75 s, con un máximo de 818 MB y una suma de `dif` de 1,145 (la 0.1.3: 13,53 s, 776 MB y 1,722 con otra semilla).
-  Lo que falta, según sus números: `pasar` 0,983, gigante 0,925 (402 ms; pide 300; la 0.1.3 hizo 351, con otra semilla y la máquina igual de libre: falta saber por qué), `abrir` 0,994 y
-  `ampliar` 0,996; en `dif`, Babel 0,249 y 0,199 y Ovillo 0,203.
-- **Fecha**: 27-12-2026. Rama `main`.
+- **Medida oficial** (v0.1.6, 28-12-2026, M1 Pro de 32 GB, semilla 106618008): **99,835 %**, primera al medirla y tercera esa mañana (PelicanoPDF 0.6.1 99,863,
+  emiPDF 1.1.0 99,844, Tizona 0.1.3 99,784, H1st0ry 0.1.13 99,708). R 16/16, C 101/101, E 199/199, P 320/320, D 3.220/3.220, Interactividad 99,72 y Fidelidad 99,455,
+  la mejor. Las 16 sesiones suman 15,06 s, con un máximo de 585 MB y una suma de `dif` de 1,220 (la 0.1.5: 99,666 %, 12,75 s, 818 MB y 1,145, con otra semilla).
+  Lo que falta, según sus números: gigante 0,962 (348 ms; pide 300), `pasar` 0,998 (cuatro páginas), `abrir` y `ampliar` 1,000; en `dif`, Babel 0,291 y 0,263 y Ovillo 0,159.
+- **Fecha**: 28-12-2026. Rama `main`.
 - **Hito**: versión 0.1.6: los hilos libres ayudan al que interpreta la página, bandas de 16 filas, y tono exacto en los dientes más finos que
   el píxel (`DECISIONS.md`, desde «Páginas corrientes: los hilos libres ayudan»). La 0.1.5 fue la de la raya pintada dos veces y la 0.1.4, la de la entrada hostil.
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las

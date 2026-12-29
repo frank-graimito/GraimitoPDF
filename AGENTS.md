@@ -41,3 +41,43 @@ Salidas de órdenes recortadas (`| tail`), nada de volcar ficheros enteros. No r
 `cargo fmt --all`, `clippy` sin avisos en tu crate y pruebas en verde. Commit en tu rama con mensaje en español y las líneas
 de atribución de tu herramienta; **no hagas push ni PR**: integra el coordinador. Informe final de ≤ 25 líneas: qué
 funciona, cómo se comprobó (orden y resultado), números, qué falta y qué salió mal.
+
+## Machine Resource Coordination
+
+This machine is shared with other projects and is managed by Chronos,
+the central machine resource coordinator.
+
+You MUST request authorization from Chronos before executing:
+
+- Performance benchmarks
+- Load and stress tests
+- Intensive test suites
+- Large compilations
+- CPU-intensive workloads
+- Memory-intensive workloads
+- Disk-intensive workloads
+- Any operation that may interfere with another project's measurements
+
+Wait for an explicit GRANTED response before starting.
+
+If your request is QUEUED, continue working on compatible lightweight
+tasks such as code review, implementation, documentation, planning or
+research.
+
+Prepare everything necessary before requesting exclusive access.
+
+Once granted:
+
+- Start the workload promptly.
+- Maintain the required heartbeat.
+- Report unexpected resource contention.
+- Release the allocation immediately after completion.
+- Report completion even when the workload fails.
+
+Never bypass Chronos.
+Never assume the machine is available.
+Never hold exclusive access while reasoning, editing or planning.
+
+Respect all scheduling decisions and project priorities.
+
+To reach Chronos: `orca orchestration send --to bot:Chronos --type question --subject '<project>: <workload>' --body '<command, expected duration, resources needed>'`

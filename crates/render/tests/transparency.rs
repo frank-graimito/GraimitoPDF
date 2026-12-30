@@ -571,6 +571,9 @@ fn repeated_groups_blend_by_points() {
     for (x, y) in [(10, 10), (20, 35), (37, 21)] {
         assert!(img.at(x, y).iter().all(|v| v.abs_diff(128) < 16), "{:?}", img.at(x, y));
     }
+    // Muchas copias pequeñas no van a puntos: cada una pagaría sus texturas y se perdería la página.
+    let doc = pdf("/Resources << /XObject << /F 5 0 R >> >>", &"q .2 0 0 .2 0 0 cm /F Do Q ".repeat(300), &objs);
+    interpret(&doc, &doc.page(0).unwrap(), 100, 100, &Budget::new(1 << 30, 1 << 30)).unwrap();
 }
 
 #[test]

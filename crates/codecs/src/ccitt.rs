@@ -328,15 +328,16 @@ pub fn decode(data: &[u8], p: &Params) -> Result<Bitmap> {
 /// Como [`decode`], con lo que ha costado, salga o no: 25 ns por byte leído, 20 por fila y 0,2 por cada byte que sale.
 pub fn decode_counted(data: &[u8], p: &Params) -> (Result<Bitmap>, u64) {
     let (mut bits, mut rows, mut wrote) = (Bits { d: data, at: 0 }, 0, 0);
-    let done = lines(&mut bits, p, (&mut rows, &mut wrote));
+    let done = lines(&mut bits, p, false, (&mut rows, &mut wrote));
     (done, (bits.at / 8) as u64 * 25 + u64::from(rows) * 20 + wrote as u64 / 5)
 }
 
 /// Los bytes que ocupa la imagen, sin contar y contando el cierre de bloque que pueda seguir a la última línea, y lo
-/// que ha costado mirarlo, como en [`decode_counted`]. `false`: está rota, o no están todas sus líneas.
+/// que ha costado mirarlo, como en [`decode_counted`]. `false`: está rota, o no están todas sus líneas. No pasa de la primera
+/// rota: buscar la siguiente llevaría hasta el final de otra imagen, o del contenido entero.
 pub fn end(data: &[u8], p: &Params) -> (bool, [usize; 2], u64) {
     let (mut bits, mut rows, mut wrote) = (Bits { d: data, at: 0 }, 0, 0);
-    let done = lines(&mut bits, p, (&mut rows, &mut wrote));
+    let done = lines(&mut bits, p, true, (&mut rows, &mut wrote));
     let first = bits.at.div_ceil(8);
     // Siete ceros de relleno y el blanco que sigue también parecen un fin de línea: por eso se dan los dos.
     while bits.eol() {
@@ -346,8 +347,8 @@ pub fn end(data: &[u8], p: &Params) -> (bool, [usize; 2], u64) {
     (whole, [first, bits.at.div_ceil(8)], (bits.at / 8) as u64 * 25 + u64::from(rows) * 20 + wrote as u64 / 5)
 }
 
-/// Deja en `rows` y en `wrote` las filas que ha leído y los bytes que ha escrito.
-fn lines(bits: &mut Bits, p: &Params, (rows, wrote): (&mut u32, &mut usize)) -> Result<Bitmap> {
+/// Deja en `rows` y en `wrote` las filas que ha leído y los bytes que ha escrito. `strict`: una línea rota es un error.
+fn lines(bits: &mut Bits, p: &Params, strict: bool, (rows, wrote): (&mut u32, &mut usize)) -> Result<Bitmap> {
     let columns = if p.columns == 0 { 1728 } else { p.columns };
     // Un byte por cada ocho muestras. La lista de cambios de una fila sigue limitada por su ancho.
     let stride = (columns as usize).div_ceil(8);
@@ -394,6 +395,9 @@ fn lines(bits: &mut Bits, p: &Params, (rows, wrote): (&mut u32, &mut usize)) -> 
         let line = if one_d { line_1d(bits, &mut cur, columns) } else { line_2d(bits, &prev, &mut cur, columns) };
         if line.is_err() && bits.done() && cur.is_empty() {
             break; // solo quedaba relleno
+        }
+        if strict {
+            line.clone()?;
         }
         // A la salida: blanco, y cada par de cambios es una carrera negra.
         p.limits.check_pixels(stride as u32, *rows + 1)?;

@@ -25,7 +25,8 @@ use crate::texture::{Placed, Texture, exact_side, side};
 use gr_base::{Budget, Error, FillRule, Matrix, Path, Point, Rect, Result};
 use gr_comp::Mode;
 use gr_doc::{Dict, Lexer, Obj, Stream, Token};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::mem::take;
 use std::sync::Arc;
 
 /// Trabajo de mirar un recurso o un `Do` al hacer el plan.
@@ -57,8 +58,12 @@ const DEEPER: u64 = 3;
 /// formularios repetidos se les da.
 const LEAST: f64 = 512.0;
 const MAX_LEAST: usize = 24;
-/// Copias que no caben en una textura de puntos y se ejecutan en su sitio.
+/// Copias que no caben en una textura de puntos y se ejecutan en su sitio, y lo que puede ocupar la cinta con ellas.
 const MAX_LOOSE: usize = 256;
+const MAX_TAPE: u64 = 64 << 20;
+/// Qué parte de la página ocupa al menos un grupo que va a puntos. De los pequeños puede haber miles, cada uno pagaría
+/// todas sus texturas, y ahí no se nota.
+const PART: usize = 16;
 /// Capas de un formulario sin /Group, y estados heredados distintos que se recuerdan de cada uno.
 const MAX_LAYERS: usize = 8;
 const MAX_STATES: usize = 16;
@@ -80,9 +85,16 @@ pub(crate) struct Cache {
     plans: HashMap<u32, Arc<Plan>>,
     /// Por estado heredado; `None` si hay que ejecutarlo.
     drawn: HashMap<Key, Vec<State>>,
-    /// Trabajo que lleva la página en puntos, y copias ejecutadas en su sitio en el dibujo que se está haciendo.
+    /// Trabajo que lleva la página en puntos, y los formularios con los que no sirve.
     points: u64,
+    skip: HashSet<u32>,
+    /// Del dibujo a puntos que se está haciendo: copias ejecutadas en su sitio, memoria y trabajo de la página al empezar, y
+    /// si se funde algo con un modo que no es lineal.
     loose: usize,
+    from: (u64, u64),
+    mixed: bool,
+    /// Lo que se está interpretando lleva trazos de grosor 0, que miden un píxel a cualquier escala.
+    hair: bool,
 }
 
 type State = (GState, Option<Arc<Drawn>>);
@@ -102,6 +114,8 @@ struct Drawn {
     layers: Vec<(Arc<Texture>, Option<Blend>)>,
     /// Espacio del formulario → muestras de la textura.
     grid: Matrix,
+    /// Lado en puntos con el que se dibujó, si lleva trazos de grosor 0: a otra escala no vale.
+    hair: Option<f64>,
 }
 
 /// Lo que un formulario hereda y puede cambiar su dibujo. Las tintas, solo si son lisas.
@@ -276,10 +290,16 @@ impl Interp<'_> {
             v.x.hypot(v.y)
         };
         let (pw, ph) = (long(bw, 0.0), long(0.0, bh));
-        let points = self.fx.points;
-        if points && pw.max(ph) > MAX_SIDE {
-            self.fx.nest.loose += 1;
-            if self.fx.nest.loose > MAX_LOOSE {
+        let work = self.fx.points.clone();
+        let points = work.is_some();
+        if points {
+            self.fx.nest.loose += usize::from(pw.max(ph) > MAX_SIDE);
+            // Interpretar se paga con lo de la página, que tiene que llegar para dibujarla si esto no sale.
+            let (nest, spent) = (&self.fx.nest, self.budget.used().1);
+            if nest.loose > MAX_LOOSE
+                || self.on_tape().saturating_sub(nest.from.0) > MAX_TAPE
+                || spent - nest.from.1 > (crate::MAX_WORK - nest.from.1) / 8
+            {
                 return Err(Error::Limit("copias a puntos"));
             }
         }
@@ -318,18 +338,26 @@ impl Interp<'_> {
         let single = group.is_some() || (outer.mode == Mode::Normal && outer.smask.is_none());
         let key = (s.id.num, if own { 0 } else { std::ptr::from_ref(res) as usize }, w, h, single, points);
         let known = self.fx.nest.drawn.get(&key).map_or(&[][..], |v| v);
-        let drawn = match known.iter().find(|(g, _)| same(g, &state)) {
+        // Con el lado mínimo comparten textura escalas muy distintas.
+        let fits = |d: &Option<Arc<Drawn>>| {
+            let hair = d.as_ref().and_then(|d| d.hair).filter(|_| points);
+            hair.is_none_or(|side| (0.5..=2.0).contains(&(pw.max(ph) / side)))
+        };
+        let drawn = match known.iter().find(|(g, d)| fits(d) && same(g, &state)) {
             Some((_, d)) => d.clone(),
+            None if known.len() >= MAX_STATES && points => return Err(Error::Limit("estados a puntos")),
             None if known.len() >= MAX_STATES => return Ok(false),
             None => {
                 let (kx, ky) = (w as f64 / bw, h as f64 / bh);
                 let grid = Matrix::new(kx, 0.0, 0.0, ky, -bbox.x0 * kx, -bbox.y0 * ky);
-                let d = match group {
+                let mut d = match group {
                     Some((true, ..)) => None, // knockout
-                    _ => self
-                        .compile(s, res, &state, group, single, &grid, (w, h), points.then_some((1, self.budget)))?
-                        .map(Arc::new),
+                    _ => self.compile(s, res, &state, group, single, &grid, (w, h), work.map(|b| (1, b)))?,
                 };
+                if let Some(Drawn { hair: Some(side), .. }) = &mut d {
+                    *side = pw.max(ph);
+                }
+                let d = d.map(Arc::new);
                 if points && d.is_none() {
                     return Err(Error::Limit("textura de puntos")); // sin ella, las copias se ejecutarían una a una
                 }
@@ -339,6 +367,7 @@ impl Interp<'_> {
             }
         };
         let Some(drawn) = drawn else { return Ok(false) };
+        self.fx.nest.hair |= drawn.hair.is_some();
         let Some(inv) = ctm.invert().map(|m| m.then(&drawn.grid)) else { return Ok(false) };
         for (texture, blend) in &drawn.layers {
             self.budget.work(PLACE)?;
@@ -376,18 +405,24 @@ impl Interp<'_> {
         Ok(true)
     }
 
-    /// El grupo de más afuera, fundido punto a punto y promediado en los píxeles que ocupa. `false`: no se puede o no
-    /// cabe, y va como cualquier otro.
+    /// El grupo de más afuera, fundido punto a punto y promediado en los píxeles que ocupa. `false`: no se puede, no cabe o
+    /// no hace falta, y va como cualquier otro. Lo que se intente no se nota después: ni ocupa ni gasta de la página más
+    /// que lo que cuesta interpretarlo.
     fn points(&mut self, s: &Arc<Stream>, res: &Dict, ctm: &Matrix, bbox: Rect) -> Result<bool> {
         let group = self.group_attributes(&s.dict)?.filter(|g| !g.0 && g.1); // aislado y sin knockout
         let mut state = self.gs.clone();
         if group.is_none() || state.fill.paint.solid().is_none() || state.stroke.paint.solid().is_none() {
             return Ok(false);
         }
+        let Some((w, h, _)) = self.target else { return Ok(false) };
         let seen = bbox.transform(ctm).pixels(self.visible());
         let size = (seen.width(), seen.height());
-        let long = size.0.max(size.1);
-        if size.0 * size.1 > MAX_AREA || long * TRIAL > MAX_ROW {
+        let (area, long) = (size.0 * size.1, size.0.max(size.1));
+        if area > MAX_AREA
+            || area.saturating_mul(PART) < w * h
+            || long * TRIAL > MAX_ROW
+            || self.fx.nest.skip.contains(&s.id.num)
+        {
             return Ok(false);
         }
         let blend = Blend {
@@ -398,42 +433,33 @@ impl Interp<'_> {
         };
         (state.blend, state.alpha_fill, state.alpha_stroke) = (Mode::Normal, 1.0, 1.0);
         let back = Matrix::new(1.0, 0.0, 0.0, 1.0, -seen.x0 as f64, -seen.y0 as f64);
-        let shared = self.fx.shared.clone();
-        let left = MAX_POINTS - self.fx.nest.points;
-        let work = Budget::part(1, left);
         let mut best: Option<Arc<Texture>> = None;
         let mut fine = TRIAL;
-        loop {
-            let before = shared.mem.used().0;
-            self.fx.nest.loose = 0;
-            let drawn = match self.compile(s, res, &state, group, true, &ctm.then(&back), size, Some((fine, &work))) {
-                Ok(d) => d.and_then(|d| d.layers.into_iter().next()).map(|l| l.0),
-                Err(Error::Limit(_)) => None,
-                Err(e) => return Err(e),
-            };
-            // Las de dentro, que ocupan mucho, no se guardan.
-            self.fx.nest.drawn.retain(|k, _| !k.5);
-            let used = shared.mem.used().0 - before;
-            shared.mem.give(used - drawn.as_ref().map_or(0, |t| t.bytes));
-            let done = drawn.is_none() || fine > TRIAL;
-            if drawn.is_some() {
-                shared.mem.give(best.map_or(0, |t| t.bytes));
-                best = drawn;
+        while best.is_none() {
+            let left = MAX_POINTS - self.fx.nest.points;
+            let most = if fine == TRIAL { left / 8 } else { left };
+            let work = Arc::new(Budget::part(1, most));
+            let grid = ctm.then(&back);
+            let drawn =
+                self.attempt(|it| it.compile(s, res, &state, group, true, &grid, size, Some((fine, work.clone()))))?;
+            let one = work.used().1.min(most);
+            self.fx.nest.points += one;
+            if fine > TRIAL {
+                // Si no ha cabido, quizá con menos.
+                (best, fine) = (drawn, fine / 2);
+            } else {
+                // El primer dibujo solo dice lo que cuesta un punto y si sirve de algo: con tan pocos se ve peor.
+                let costs = |n: usize| DEEPER * one * (n * n) as u64 / (TRIAL * TRIAL) as u64;
+                fine = if drawn.is_some() && self.fx.nest.mixed { POINTS } else { TRIAL };
+                while fine > TRIAL && (costs(fine) > left - one || long * fine > MAX_ROW) {
+                    fine -= 4;
+                }
             }
-            if done {
-                break;
-            }
-            let one = work.used().1;
-            fine = POINTS;
-            let costs = |n: usize| DEEPER * one * (n * n) as u64 / (TRIAL * TRIAL) as u64;
-            while fine > TRIAL && (costs(fine) > left - one || long * fine > MAX_ROW) {
-                fine -= 4;
-            }
-            if fine == TRIAL {
-                break;
+            if fine <= TRIAL && best.is_none() {
+                self.fx.nest.skip.insert(s.id.num);
+                return Ok(false);
             }
         }
-        self.fx.nest.points += work.used().1.min(left);
         let Some(texture) = best else { return Ok(false) };
         let b = texture.bounds;
         let mut path = Path::new();
@@ -450,6 +476,27 @@ impl Interp<'_> {
         Ok(true)
     }
 
+    /// Dibuja a puntos sin dejar rastro: las texturas y las máscaras que se hacen por el camino ocupan mucho y no valen
+    /// para nada más. `None`: no cabe.
+    fn attempt(&mut self, run: impl FnOnce(&mut Self) -> Result<Option<Drawn>>) -> Result<Option<Arc<Texture>>> {
+        let shared = self.fx.shared.clone();
+        let (mem, from) = (shared.mem.used().0, (self.on_tape(), self.budget.used().1));
+        let fx = &mut self.fx;
+        let kept =
+            (take(&mut fx.nest.drawn), take(&mut fx.periods), take(&mut fx.tilings), take(&mut fx.masks), fx.masked);
+        (fx.nest.loose, fx.nest.from, fx.nest.mixed) = (0, from, false);
+        let drawn = match run(self) {
+            Ok(d) => d.and_then(|d| d.layers.into_iter().next()).map(|l| l.0),
+            Err(Error::Limit(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let fx = &mut self.fx;
+        (fx.nest.drawn, fx.periods, fx.tilings, fx.masks, fx.masked) = kept;
+        shared.mem.give(shared.mem.used().0 - mem - drawn.as_ref().map_or(0, |t| t.bytes));
+        self.budget.give(self.on_tape().saturating_sub(from.0));
+        Ok(drawn)
+    }
+
     /// Interpreta el formulario en la rejilla de su textura y lo dibuja. `None`: su resultado depende de lo
     /// que tenga debajo, o no cabe.
     #[allow(clippy::too_many_arguments)]
@@ -462,7 +509,7 @@ impl Interp<'_> {
         single: bool,
         grid: &Matrix,
         size: (usize, usize),
-        points: Option<(usize, &Budget)>,
+        points: Option<(usize, Arc<Budget>)>,
     ) -> Result<Option<Drawn>> {
         let plan = self.fx.plan.clone();
         // Sin modos no lineales dentro, lo que vale una muestra es una integral: afinar acerca al valor exacto.
@@ -471,17 +518,19 @@ impl Interp<'_> {
         while fine > 1 && size.0 * size.1 * fine * fine > MAX_FINE {
             fine /= 2;
         }
-        let (fine, work) = points.unwrap_or((fine, self.budget));
+        let work = points.as_ref().map(|p| p.1.clone());
+        let fine = points.map_or(fine, |p| p.0);
         let (own, k) = (*grid, fine as f64);
         let grid = &own.then(&Matrix::new(k, 0.0, 0.0, k, 0.0, 0.0));
         let area = Rect { x0: 0.0, y0: 0.0, x1: (size.0 * fine) as f64, y1: (size.1 * fine) as f64 };
         // La textura se comparte entre escalas próximas: vale la del primer uso.
         let zoom = (grid.det() / state.ctm.det()).abs().sqrt();
+        let outer = std::mem::take(&mut self.fx.nest.hair);
         let mut tape = self.aside(*grid, Some(area), |it| {
             it.tape.pixel = Some(it.tape.pixel.unwrap_or(1.) * zoom);
             it.fx.plan = plan;
-            it.fx.points = points.is_some();
-            it.tape.points = points.is_some();
+            it.tape.points = work.is_some();
+            it.fx.points = work.clone();
             it.gs = GState { ctm: *grid, home: *grid, clip: None, ..state.clone() };
             it.form_on(s, res, Some(*grid))
         })?;
@@ -491,6 +540,10 @@ impl Interp<'_> {
             tape.marks.pop();
         }
         let blends = || tape.blends().any(|b| b.mode != Mode::Normal);
+        let nest = &mut self.fx.nest;
+        nest.mixed |= blends();
+        let hair = nest.hair || tape.orders.iter().any(|o| matches!(&o.shape, Shape::Stroke(s) if s.width <= 0.0));
+        nest.hair = outer || hair;
         let isolated = group.is_some_and(|g| g.1);
         let mut layers = Vec::new();
         let mut draw = |tape: &Tape, blend| match Texture::draw(
@@ -500,7 +553,7 @@ impl Interp<'_> {
             fine,
             None,
             &self.fx.shared.mem,
-            work,
+            work.as_deref().unwrap_or(self.budget),
         ) {
             Ok(t) => {
                 layers.push((Arc::new(t), blend));
@@ -529,6 +582,6 @@ impl Interp<'_> {
                 }
             }
         }
-        Ok(Some(Drawn { layers, grid: own }))
+        Ok(Some(Drawn { layers, grid: own, hair: hair.then_some(0.0) }))
     }
 }

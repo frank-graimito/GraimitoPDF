@@ -68,6 +68,11 @@ impl Procedures {
 }
 
 impl Interp<'_> {
+    /// Se está pintando una letra Type 3.
+    pub(crate) fn in_glyph(&self) -> bool {
+        self.type3.active
+    }
+
     pub(in crate::interp) fn char_op(&mut self, op: &[u8], ops: &[Obj]) -> bool {
         if matches!(op, b"d0" | b"d1") {
             self.type3.width = ops.first().and_then(number);

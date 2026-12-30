@@ -447,7 +447,8 @@ impl Font {
                 } else if let Some(map) = &c.gids {
                     sfnt::word(map, 2 * usize::from(cid)).unwrap_or(0)
                 } else if let Source::PostScript(p) = &self.source {
-                    p.cids.get(&cid).copied().unwrap_or(cid)
+                    // Una fuente de CIDs a la que le falta uno pinta el 0 (§9.7.6.3); una que no lo es no tiene lista.
+                    p.cids.get(&cid).copied().unwrap_or(if p.cids.is_empty() { cid } else { 0 })
                 } else {
                     cid
                 };

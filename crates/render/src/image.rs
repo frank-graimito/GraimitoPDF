@@ -679,7 +679,7 @@ fn inline_end(
             let int = |k: &[u8], v: i64| Ok(params.and_then(|p| p.int(k)).unwrap_or(v));
             let flag = |k: &[u8], v: bool| Ok(params.and_then(|p| p.get(k)?.as_bool()).unwrap_or(v));
             let (whole, [bare, closed], ns) = ccitt::end(d, &fax(head, int, flag, Limits::default())?);
-            budget.work(ns)?;
+            budget.work(price(ns))?;
             exhausted = closed >= d.len();
             whole.then_some(if check(bare)?.is_some() { bare } else { closed })
         }
@@ -820,7 +820,8 @@ impl Interp<'_> {
 
     fn draw_image(&mut self, dict: &Arc<Dict>, data: Data, res: &Dict) -> Result<()> {
         self.budget.work(100)?;
-        let ctm = if self.tape.direct { whole(self.gs.ctm) } else { self.gs.ctm };
+        // Una letra Type 3 no: un guion saldría más gordo que el resto de la línea.
+        let ctm = if self.tape.direct && !self.in_glyph() { whole(self.gs.ctm) } else { self.gs.ctm };
         let unit = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
         let place = Place { ctm, area: self.visible() };
         if self.layers_hidden() || unit.transform(&ctm).pixels(place.area).is_empty() {

@@ -4,7 +4,7 @@ use crate::color::reading;
 use crate::interp::Interp;
 use crate::state::GState;
 use crate::tape::{Blend, Group, Mark, Tape};
-use gr_base::{Error, FillRule, IRect, Matrix, Path, Point, Rect, Result, Seg};
+use gr_base::{Budget, Error, FillRule, IRect, Matrix, Path, Point, Rect, Result, Seg};
 use gr_comp::Mode;
 use gr_doc::{Dict, Doc, Obj, Ref, Stream};
 use std::collections::HashMap;
@@ -94,8 +94,8 @@ pub(crate) struct Fx {
     pub(crate) inside: bool,
     /// Lo que se sabe del árbol de formularios que se está ejecutando (nested.rs).
     pub(crate) plan: Option<Arc<crate::nested::Plan>>,
-    /// Una muestra de esta textura es un punto: se funde sin promediar nada antes.
-    pub(crate) points: bool,
+    /// Una muestra de esta textura es un punto, que se funde sin promediar nada antes: el trabajo del que se paga.
+    pub(crate) points: Option<Arc<Budget>>,
     pub(crate) nest: crate::nested::Cache,
     pub(crate) shared: Arc<crate::tile::Shared>,
     /// Mosaicos de la página que se dibujan por franjas.

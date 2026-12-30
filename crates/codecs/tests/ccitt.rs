@@ -105,6 +105,10 @@ fn end_of_image() {
     let (whole, ends, _) = ccitt::end(&data, &p);
     assert_eq!((whole, ends), (true, [2, 5]));
     assert!(!ccitt::end(&data[..1], &p).0);
+    // Una de grupo 3 a la que le faltan líneas no sigue leyendo lo que haya detrás en el contenido.
+    data = [0, 0xFF].repeat(50_000); // ni código ni fin de línea
+    let (whole, _, ns) = ccitt::end(&data, &Params { k: 0, columns: 1728, rows: 900, ..p });
+    assert!(!whole && ns < 100_000, "{ns}");
 }
 
 #[test]

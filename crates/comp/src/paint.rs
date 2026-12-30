@@ -1,10 +1,13 @@
 use super::{BLOCK, Blend, Layer, Mode, Pixel, coverage, track};
+use crate::mode::{lum, set_lum_to};
 use gr_base::{Coverage, IRect, Paint, Result, Rgba};
 
 impl Blend<'_> {
+    #[inline(always)]
     pub(super) fn constant(&self) -> f32 {
         self.alpha.clamp(0., 1.)
     }
+    #[inline(always)]
     pub(super) fn factor(&self, x: i32, y: i32) -> f32 {
         self.constant() * self.soft_mask.map_or(1., |m| m.at(x, y))
     }
@@ -104,9 +107,20 @@ impl Layer {
         fn each(dst: &mut [Rgba], src: impl Iterator<Item = Rgba>, both: impl Fn(f32, f32, f32, f32) -> f32) {
             for (d, s) in dst.iter_mut().zip(src) {
                 let (ab, a) = (d[3], s[3]);
-                *d = std::array::from_fn(|c| (1. - ab) * s[c] + (1. - a) * d[c] + both(d[c], s[c], ab, a));
+                let mixed = |c: usize| if c < 3 { both(d[c], s[c], ab, a) } else { ab * a };
+                *d = std::array::from_fn(|c| (1. - ab) * s[c] + (1. - a) * d[c] + mixed(c));
             }
         }
+        // Los que miran los tres canales a la vez.
+        #[inline(always)]
+        fn whole(dst: &mut [Rgba], src: impl Iterator<Item = Rgba>, both: impl Fn(Rgba, Rgba) -> [f32; 3]) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                let [r, g, b] = both(*d, s);
+                let (mixed, ab, a) = ([r, g, b, d[3] * s[3]], d[3], s[3]);
+                *d = std::array::from_fn(|c| (1. - ab) * s[c] + (1. - a) * d[c] + mixed[c]);
+            }
+        }
+        let rgb = |p: Rgba, k: f32| [p[0] * k, p[1] * k, p[2] * k];
         if self.knockout || !self.shape.is_empty() || !self.backdrop.is_empty() {
             return false;
         }
@@ -115,6 +129,10 @@ impl Layer {
             Mode::Screen => |b, s, ab, a| b * a + s * ab - b * s,
             Mode::Darken => |b, s, ab, a| (b * a).min(s * ab),
             Mode::Lighten => |b, s, ab, a| (b * a).max(s * ab),
+            // En CMYK su negro no se funde como los demás canales.
+            Mode::Difference | Mode::Exclusion | Mode::Luminosity | Mode::Color if self.space.is_none() => {
+                |_, _, _, _| 0.
+            }
             _ => return false,
         };
         if self.space.is_some() {
@@ -131,6 +149,10 @@ impl Layer {
             Mode::Multiply => each(dst, src, |b, s, _, _| b * s),
             Mode::Screen => each(dst, src, |b, s, ab, a| b * a + s * ab - b * s),
             Mode::Darken => each(dst, src, |b, s, ab, a| (b * a).min(s * ab)),
+            Mode::Difference => each(dst, src, |b, s, ab, a| (b * a - s * ab).abs()),
+            Mode::Exclusion => each(dst, src, |b, s, ab, a| b * a + s * ab - 2. * b * s),
+            Mode::Luminosity => whole(dst, src, |b, s| set_lum_to(rgb(b, s[3]), lum(rgb(s, b[3])), b[3] * s[3])),
+            Mode::Color => whole(dst, src, |b, s| set_lum_to(rgb(s, b[3]), lum(rgb(b, s[3])), b[3] * s[3])),
             _ => each(dst, src, |b, s, ab, a| (b * a).max(s * ab)),
         }
         true

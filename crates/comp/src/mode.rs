@@ -39,17 +39,22 @@ fn set_sat(c: Rgb, reference: Rgb) -> Rgb {
 }
 
 fn set_lum(c: Rgb, reference: Rgb) -> Rgb {
-    let delta = lum(reference) - lum(c);
+    set_lum_to(c, lum(reference), 1.)
+}
+
+/// `c` con otra luminosidad, en una escala que acaba en `top`: así vale también con colores premultiplicados.
+pub(crate) fn set_lum_to(c: Rgb, to: f32, top: f32) -> Rgb {
+    let delta = to - lum(c);
     let mut c = c.map(|v| v + delta);
     let l = lum(c);
     let (lo, hi) = range(c);
     if lo < 0. && l > lo {
         c = c.map(|v| l + (v - l) * l / (l - lo));
     }
-    if hi > 1. && hi > l {
-        c = c.map(|v| l + (v - l) * (1. - l) / (hi - l));
+    if hi > top && hi > l {
+        c = c.map(|v| l + (v - l) * (top - l) / (hi - l));
     }
-    c.map(|v| v.clamp(0., 1.))
+    c.map(|v| v.max(0.).min(top))
 }
 
 fn hard_light(b: f32, s: f32) -> f32 {

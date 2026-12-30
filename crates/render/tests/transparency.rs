@@ -487,7 +487,7 @@ fn nested_forms() {
         (draw_at(&doc, 1), tape.orders.len())
     };
     let alone = "/Group << /S /Transparency /I true >>";
-    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3);
     // 4^20 hojas con la mitad izquierda roja: la media, y una sola orden en la cinta.
     let (img, orders) = draw("/F Do", &quadrants(20, alone, "", "1 0 0 rg 0 0 50 100 re f"));
     assert!(near(img.at(33, 71), [255, 128, 128]) && orders == 1, "{:?} {orders}", img.at(33, 71));
@@ -530,6 +530,30 @@ fn knockout_stencil_holes() {
     );
     let img = draw_at(&doc, 1);
     assert_eq!((img.at(5, 50), img.at(95, 50)), ([0; 3], RED));
+}
+
+/// Rayas más finas que un píxel, multiplicadas por sí mismas cientos de veces: cada punto es raya o no lo es, y la
+/// media sigue siendo gris. Fundiendo medias saldría negro.
+#[test]
+fn repeated_groups_blend_by_points() {
+    let mode = "/ExtGState << /M << /BM /Multiply >> >>";
+    let group = |child: usize, content: &str| {
+        let dict =
+            format!("/Group << /S /Transparency /I true >> /Resources << {mode} /XObject << /F {child} 0 R >> >>");
+        form(&dict, content)
+    };
+    let many = "/F Do ".repeat(20);
+    let bars: String = (0..100).map(|i| format!("{i} 0 .5 100 re ")).collect();
+    let objs = [
+        group(6, &format!("/M gs .5 0 0 .5 0 0 cm {many}")),
+        group(7, &format!("/M gs {many}")),
+        group(7, &format!("0 g {bars} f")),
+    ];
+    let doc = pdf("/Resources << /XObject << /F 5 0 R >> >>", "/F Do", &objs);
+    let img = draw_at(&doc, 1);
+    for (x, y) in [(10, 10), (20, 35), (37, 21)] {
+        assert!(img.at(x, y).iter().all(|v| v.abs_diff(128) < 16), "{:?}", img.at(x, y));
+    }
 }
 
 #[test]

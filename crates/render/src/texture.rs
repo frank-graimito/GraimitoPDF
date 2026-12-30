@@ -37,11 +37,13 @@ pub(crate) struct Texture {
     pub(crate) bounds: IRect,
     opaque: bool,
     mean: Rgba,
+    /// Lo que se ha cobrado por ella.
+    pub(crate) bytes: u64,
 }
 
 impl Texture {
     /// Dibuja `tape`, que ya viene en muestras de la textura, una vez por cada desplazamiento. La cinta va
-    /// `fine` veces más fina (potencia de dos) y se promedia. `whole`, si está, es lo mismo con figuras lisas y tendría
+    /// `fine` veces más fina y se promedia. `whole`, si está, es lo mismo con figuras lisas y tendría
     /// que ser opaca entera: donde no lo es, cada muestra recupera lo que le falta.
     pub(crate) fn draw(
         tape: &Tape,
@@ -57,7 +59,8 @@ impl Texture {
         let texels = (w * h) as u64;
         // La suma geométrica de cada eje reducido no llega al doble.
         let factor = (1 + usize::from(nx > 1)) * (1 + usize::from(ny > 1));
-        mem.take(8 * texels.max(texels / (fine * fine) as u64 * factor as u64))?;
+        let bytes = 8 * texels / (fine * fine) as u64 * factor as u64;
+        mem.take(bytes)?;
         let all = IRect::new(0, 0, w as i32, h as i32);
         let few = shifts.len() <= FEW;
         let outlines = Arc::default();
@@ -65,9 +68,9 @@ impl Texture {
         let ready: Vec<Prepared> = if few { shifts.iter().map(make).collect::<Result<_>>()? } else { Vec::new() };
         let whole = whole.map(|t| Ok::<_, Error>((t, t.prepare(&Matrix::IDENTITY, all, work)?))).transpose()?;
         let dust = tape.dust();
-        let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64) } else { h };
-        let mut top = gr_paint::blank::<[u16; 4]>(w * h)?;
-        let parts: Vec<_> = top.chunks_mut(rows * w).map(Mutex::new).collect();
+        let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64).next_multiple_of(fine) } else { h };
+        let mut top = gr_paint::blank::<[u16; 4]>(w / fine * (h / fine))?;
+        let parts: Vec<_> = top.chunks_mut(rows / fine * (w / fine)).map(Mutex::new).collect();
         let bands = work.spread(parts.len(), |b, work| {
             let area = IRect::new(0, (b * rows) as i32, w as i32, ((b + 1) * rows).min(h) as i32);
             let mut layers = vec![Layer::new(area)?];
@@ -91,7 +94,13 @@ impl Texture {
                 tape.draw_whole(pre, area, &Matrix::IDENTITY, &mut covers, 0, work)?;
             }
             let mut out = parts[b].lock().unwrap_or_else(PoisonError::into_inner);
-            store(&layers[0], covers.first(), &mut out)
+            if fine == 1 {
+                return store(&layers[0], covers.first(), &mut out);
+            }
+            let mut band = try_vec(w * area.height(), [0u16; 4])?;
+            let found = store(&layers[0], covers.first(), &mut band)?;
+            average(&band, w, fine, &mut out);
+            Ok(found)
         });
         drop(parts);
         let bands = bands?;
@@ -102,15 +111,11 @@ impl Texture {
             opaque &= o;
         }
         let mean = sum.map(|v| (v / texels as f64 / 65535.0) as f32);
-        let mut first = (w, h, top);
-        for _ in 0..fine.trailing_zeros() {
-            first = halve(&first, true, true)?;
-        }
-        let levels = pyramid(first)?;
+        let levels = pyramid((w / fine, h / fine, top))?;
         let b = if ready.len() == 1 { ready[0].bounds } else { all };
         let k = fine as i32;
         let bounds = IRect::new(b.x0 / k, b.y0 / k, (b.x1 + k - 1) / k, (b.y1 + k - 1) / k);
-        Ok(Texture { levels, bounds, opaque, mean })
+        Ok(Texture { levels, bounds, opaque, mean, bytes })
     }
 }
 
@@ -151,6 +156,21 @@ fn restore(p: &mut [u16; 4], q: u16) {
     if a > 0.0 && q > 0.0 && q < 65535.0 {
         let k = 65535.0 / q.max(a);
         *p = p.map(|v| (v as f32 * k + 0.5).min(65535.0) as u16);
+    }
+}
+
+/// La media de cada cuadro de `n` × `n` muestras de `px`, de `w` por fila.
+fn average(px: &[[u16; 4]], w: usize, n: usize, out: &mut [[u16; 4]]) {
+    let all = (n * n) as u32;
+    let mut sums = vec![[0u32; 4]; w / n];
+    for (rows, out) in px.chunks_exact(w * n).zip(out.chunks_exact_mut(w / n)) {
+        sums.fill([all / 2; 4]);
+        for row in rows.chunks_exact(w) {
+            for (sum, cell) in sums.iter_mut().zip(row.chunks_exact(n)) {
+                *sum = cell.iter().fold(*sum, |s, p| std::array::from_fn(|c| s[c] + p[c] as u32));
+            }
+        }
+        out.iter_mut().zip(&sums).for_each(|(o, s)| *o = s.map(|v| (v / all) as u16));
     }
 }
 
@@ -224,11 +244,29 @@ impl Placed {
         Placed { level, inv, wrap, within: wrap, taps: (taps(inv.a.hypot(inv.b)), taps(inv.c.hypot(inv.d))), texture }
     }
 
+    /// Cada píxel es un punto ([`scatter`]): la muestra en la que cae, sin promediar.
+    pub(crate) fn point(texture: Arc<Texture>, inv: &Matrix) -> Placed {
+        Placed { texture, level: 0, inv: *inv, wrap: false, within: false, taps: (0, 0) }
+    }
+
     /// Lo que ocupa una muestra del nivel que se lee, en muestras del mayor.
     pub(crate) fn texel(&self) -> (f64, f64) {
         let ((w0, h0, _), (w, h, _)) = (&self.texture.levels[0], &self.texture.levels[self.level]);
         ((w0 / w) as f64, (h0 / h) as f64)
     }
+}
+
+/// Dónde cae el punto de un píxel, en él. Es siempre el mismo, para que todo lo que se funde ahí se mire en el mismo
+/// sitio, y no es justo el centro: con copias a media escala caería siempre en la raya entre dos muestras, y del mismo
+/// lado. Lejos del centro habría más ruido.
+#[inline(always)]
+fn scatter(x: i32, y: i32) -> (f64, f64) {
+    let mut h = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77).rotate_left(13);
+    h = (h ^ h >> 15).wrapping_mul(0x2c1b_3c6d);
+    h = (h ^ h >> 12).wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    let near = |v: u32| 0.5 + (v as f64 - 32767.5) / (32.0 * 65536.0);
+    (near(h & 0xffff), near(h >> 16))
 }
 
 /// Suma `weight · p` a `sum`.
@@ -316,6 +354,19 @@ impl Paint for Placed {
             out[to..].fill([0.0; 4]);
             let line = &px[v as usize * w + (u + from as i64) as usize..];
             out[from..to].iter_mut().zip(line).for_each(|(o, p)| *o = p.map(|v| v as f32 * scale));
+            return;
+        }
+        if nx == 0 {
+            let c = m.apply(Point { x: x as f64, y: y as f64 });
+            for (i, o) in out.iter_mut().enumerate() {
+                let (dx, dy) = scatter(x.wrapping_add(i as i32), y);
+                let dx = i as f64 + dx;
+                let (u, v) = (c.x + dx * m.a + dy * m.c, c.y + dx * m.b + dy * m.d);
+                // También descarta lo que no sea un número.
+                let inside = u >= 0.0 && u < w as f64 && v >= 0.0 && v < h as f64;
+                *o =
+                    if inside { px[v as usize * w + u as usize].map(|v| v as f32 * (1.0 / 65535.0)) } else { [0.0; 4] };
+            }
             return;
         }
         if m.b == 0.0 && m.c == 0.0 && 2 * w * (ny + 1) < out.len() * nx * ny {
@@ -530,7 +581,8 @@ mod tests {
         let px: Vec<[u16; 4]> =
             (0..4096).map(|i| if (i % 64 < 32) == (i / 64 < 32) { [u16::MAX; 4] } else { [0; 4] }).collect();
         let levels = pyramid((64, 64, px)).unwrap();
-        let texture = Arc::new(Texture { levels, bounds: crate::tape::NOWHERE, opaque: false, mean: [0.5; 4] });
+        let texture =
+            Arc::new(Texture { levels, bounds: crate::tape::NOWHERE, opaque: false, bytes: 0, mean: [0.5; 4] });
         Placed::new(texture, &m, wrap, density, fit)
     }
 

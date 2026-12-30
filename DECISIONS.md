@@ -617,6 +617,8 @@ final. Entra cuando el contenido lo pide: grupos repetidos más de 256 veces y a
 |---|---:|---:|
 | Fractal | 2,415 | 0,432 |
 | Infinito, portada / al azar / honda | 1,277 / 0,974 / 0,630 | 0,282 / 0,225 / 0,142 |
+| Fractal a 1000 px, con menos puntos en la referencia | 2,413 | 0,605 |
+| Infinito a 1000 px | 0,987 / 0,770 / 0,546 | 0,431 / 0,339 / 0,189 |
 
 La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0,31.
 
@@ -630,7 +632,8 @@ La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0
   sumo 1/64 de muestra, siempre igual para el mismo sitio. Con 1/8 o más el ruido sube (0,470 y 0,565 en el Fractal).
 - **Las máscaras suaves** se dibujan solo donde se usan, y ahí cuatro veces más gruesas: son degradados.
 - Difference, Exclusion, Luminosity y Color tienen fórmula directa en premultiplicado: dos divisiones menos por punto.
-- **Cuesta** unos 11 s en el Fractal en un M2 (antes 2), con un tope de 90.
+- **Cuesta** 6,4 s en el Fractal y de 2 a 6 s en cada página del Infinito a 1000 px en un M2 (antes, menos de 0,3), con un tope de 90. Un PDF pensado para
+  agotar el cupo tarda unos 18 s y acaba con el mismo error limpio que antes.
 
 ### Tiras de imagen de menos de un píxel
 

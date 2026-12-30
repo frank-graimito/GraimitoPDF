@@ -7,7 +7,8 @@
   de imagen de menos de un píxel (`DECISIONS.md`, «0.1.7: las reglas del 30-12-2026»).
 - **La 0.1.7, medida aquí** (M2 de 8 GB, casos de la arena en 3e543aaf, semilla 344430630): Texto 177/177, Conformidad 238/239, Estabilidad 277/277, Corrientes 408/408.
   Con otras dos semillas: 736113116 y 271828182, Texto, Conformidad y Estabilidad dan lo mismo. PDFs reales: las 3.216 páginas de siempre, bien, y 600 PDF al
-  azar de la misma colección, 1.330 páginas de 1.330. Monstruos 99,07 (los `dif` suman 2,39; antes, 4,94). Con la fórmula de la arena sale un 99,6
+  azar de la misma colección, 1.330 páginas de 1.330. Monstruos 98,9 (los `dif` suman 2,87 a 1000 px; la 0.1.6, 6,03
+  aquí y 4,94 en la medida oficial). Interactividad, igual que la 0.1.6 en tres vueltas alternadas. Con la fórmula de la arena sale entre un 99,4 y un 99,6
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
 - **Corrección** (reglas de la arena en 677daf0, semilla oficial 344430630): C 101/101, E 152/152, P 320/320 y D 3.216 de las 3.216 páginas que los
@@ -42,8 +43,11 @@
   nosotros no. Medido el 25-12.
 - **Otras semillas**: con las reglas de hoy, 730291 (0.1.4) y 550127 (0.1.2) dan C 99/99, E 142/142 y P 320/320. Con versiones y reglas anteriores (E de 127), otras siete
   (31337, 8675309, 27182818, 4242, 161803, 602214 y 137035), también completas. Se generan con `semilla.sh` y se miden con `GRAIMITO_ARENA`.
-- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (452 pruebas), las 26 de
+- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (453 pruebas), las 26 de
   `cargo test -p gr-codecs -- --ignored` (con `GRAIMITO_PY`, un Python con Pillow) y `bench/puerta.py --autotest`.
+- **Entrada hostil** (0.1.7): 645 PDF de ataque, ninguno en señal; el peor tarda 22,5 s y dos paran por memoria (4,1 GB), como antes. De 2.112 estropeados al azar, y al menos
+  otros 1.888 hechos contra el código nuevo, ninguno se cae. **Se sabe y se queda**: uno (`DeviceN` con números estropeados) gasta 30 s sin que el presupuesto lo
+  cuente y acaba con el error limpio de tiempo; la 0.1.6 hace lo mismo.
 - **Entrada hostil** (0.1.6): los mismos 637 PDF, ninguno en señal; los dos que pasan de 30 s con la máquina ocupada dan a solas el mismo error y en
   el mismo tiempo que la 0.1.5. De los 155 casos que dejaron las revisiones de la 0.1.6 no se pierde ninguno y tres se dibujan por primera vez. **Con la 0.1.4**: de los 637 PDF que dejaron los ataques, 392 se dibujan y 245 dan un error limpio; ninguno acaba en señal. Repetidos a solas
   los 26 más caros, el más lento tarda 23 s y dos llegan a la red de seguridad, los dos por memoria (4,1 GB). Con la máquina ocupada otros ocho
@@ -81,6 +85,6 @@
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.
-- **Próxima acción**: lo que diga la medida oficial de la 0.1.7. Quedan `type3_modo` (se falla a propósito) y el parecido del Fractal, el Infinito, Babel y el Ovillo.
+- **Próxima acción**: lo que diga la medida oficial de la 0.1.7. Cobrar el `DeviceN` que gasta 30 s. Quedan `type3_modo` (se falla a propósito) y el parecido del Fractal, el Infinito, Babel y el Ovillo.
   Las ramas de velocidad que se empezaron para la 0.1.7 no puntúan con las reglas nuevas y no se integran.
 - **Sin hacer**: fuentes CMYK directas dentro de grupos.

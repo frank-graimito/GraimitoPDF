@@ -36,13 +36,13 @@ con los casos de la semilla 344430630; con otras dos semillas, Texto, Conformida
 | Ficheros hostiles | 277/277 | 277/277 |
 | PDFs corrientes generados | 408/408 | 408/408 |
 | PDFs reales | 99,86 % | 1.330/1.330 (600 al azar) |
-| Monstruos | 98,07 % | 99,07 % |
+| Monstruos | 98,07 % | 98,9 % |
 | Interactividad | 99,88 % | sin medir |
 
 Lo que falta: `type3_modo`, una prueba de Conformidad que se deja fallar a propósito porque acertarla estropea dos páginas reales, y parecido en los monstruos
 (el Fractal, el Infinito y Babel). Donde se cruzan los guiones más finos que el píxel de un trazo con cientos de miles, el tono sale más claro de la cuenta.
 
-Son unas 50.700 líneas de Rust en 12 crates, más 9.200 de pruebas (478). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+Son unas 50.700 líneas de Rust en 12 crates, más 9.200 de pruebas (479). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
 cargo test --workspace                                                  # 442; hace falta python3

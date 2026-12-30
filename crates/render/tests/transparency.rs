@@ -549,6 +549,88 @@ fn knockout_translucent_pattern() {
     assert!(r.abs_diff(128) < 2 && g < 2 && b.abs_diff(128) < 2, "{r} {g} {b}");
 }
 
+/// Y da lo mismo que su color con la misma opacidad, se pinte lo que se pinte con él.
+#[test]
+fn knockout_pattern_matches_its_ink() {
+    let ink = "/H gs 0 0 1 rg 0 0 1 RG";
+    let stencil = "q 60 0 0 60 20 20 cm BI /W 2 /H 2 /IM true /BPC 1 /F /AHx ID 4080> EI Q";
+    let square = "20.4 20.4 60.3 60.3 re f";
+    for (side, figure, subgroup) in [
+        (1.0, stencil, false),
+        (30.0, stencil, false),
+        (1.0, "BT /F 9 Tf 25 50 Td (HMHMHM) Tj ET", false),
+        (1.0, "BT /F 60 Tf 5 20 Td (HM) Tj ET", false),
+        (1.0, "4 w BT 1 Tr /F 60 Tf 5 20 Td (HM) Tj ET", false),
+        (7.3, "0 0 100 100 re f", false),
+        (1.0, square, false),
+        (1.0, square, true),
+    ] {
+        let cell = stream(
+            &format!(
+                "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {side} {side}] /XStep {side} /YStep {side} \
+                 /Resources << {STATES} >>"
+            ),
+            &format!("{ink} 0 0 {side} {side} re f"),
+        );
+        let page = |color: &str| {
+            let res = format!(
+                "/Resources << {STATES} /Pattern << /P 6 0 R >> /XObject << /G 7 0 R >> \
+                 /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+            );
+            let inner = format!("{color} {figure}");
+            let last = if subgroup { "/G Do" } else { &inner };
+            let knockout =
+                form(&format!("/Group << /S /Transparency /K true >> {res}"), &format!("0 1 0 rg {square} {last}"));
+            let group = form(&format!("{GROUP} {res}"), &inner);
+            let doc = pdf(
+                "/Resources << /XObject << /K 5 0 R >> >>",
+                "1 0 0 rg 0 0 100 100 re f /K Do",
+                &[knockout, cell.clone(), group],
+            );
+            render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: None }).unwrap()
+        };
+        let (tiled, plain) = (page("/Pattern cs /P scn /Pattern CS /P SCN"), page(ink));
+        let worst = tiled.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 2, "{worst}: {side} {figure} {subgroup}");
+    }
+}
+
+/// Las formas de los mosaicos no quitan el sitio a las pinturas: caben seis de 32 MB, y la página sale.
+#[test]
+fn knockout_shapes_have_their_own_memory() {
+    let mut objs = vec![String::new()];
+    let (mut names, mut content) = (String::new(), String::from("[90 10] 0 d 100 w "));
+    for i in 0..6 {
+        names += &format!("/P{i} {} 0 R ", i + 6);
+        content += &format!("/Pattern CS /P{i} SCN 0 50 m 100 50 l S ");
+        objs.push(tiling(70, "", "/H gs 0 0 1 rg 0 0 40 70 re f"));
+    }
+    objs[0] = form(&format!("/Group << /S /Transparency /K true >> /Resources << /Pattern << {names} >> >>"), &content);
+    draw_at(&pdf("/Resources << /XObject << /K 5 0 R >> >>", "/K Do", &objs), 1);
+}
+
+/// Que un mosaico opaco no necesita otra forma se averigua una vez, no en cada uso.
+#[test]
+fn knockout_opaque_pattern_is_read_once() {
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Matrix [.8 .6 -.6 .8 0 0]",
+        &("0 0 5 5 re f ".to_string() + &"q Q ".repeat(20000)),
+    );
+    let group = form(
+        "/Group << /S /Transparency /K true >> /Resources << /Pattern << /P 6 0 R >> >>",
+        "/Pattern cs /P scn 0 0 40 40 re f",
+    );
+    let work = |uses: usize| {
+        let content: String = (0..uses).map(|i| format!("q 1 0 0 1 {i} 0 cm /K Do Q ")).collect();
+        let doc = pdf("/Resources << /XObject << /K 5 0 R >> >>", &content, &[group.clone(), cell.clone()]);
+        let budget = Budget::new(1 << 30, 1 << 30);
+        interpret(&doc, &doc.page(0).unwrap(), 100, 100, &budget).unwrap();
+        budget.used().1
+    };
+    let (one, many) = (work(1), work(20));
+    assert!(many < 2 * one, "{one} {many}");
+}
+
 /// Rayas más finas que un píxel, multiplicadas por sí mismas cientos de veces: cada punto es raya o no lo es, y la
 /// media sigue siendo gris. Fundiendo medias saldría negro.
 #[test]

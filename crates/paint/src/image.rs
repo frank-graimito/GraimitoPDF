@@ -1329,6 +1329,16 @@ impl Stencil {
     pub fn new(mask: Plane<1>, ink: Arc<dyn Paint>) -> Self {
         Stencil { mask, ink }
     }
+
+    /// Deja lo que cae en la máscara.
+    fn cut(&self, x: i32, y: i32, out: &mut [Rgba]) {
+        let mut a = [[0.0]; BATCH];
+        for (b, out) in out.chunks_mut(BATCH).enumerate() {
+            let a = &mut a[..out.len()];
+            self.mask.row(x.wrapping_add((b * BATCH) as i32), y, a);
+            out.iter_mut().zip(&*a).for_each(|(o, &[a])| o.iter_mut().for_each(|v| *v *= a));
+        }
+    }
 }
 
 impl Paint for Stencil {
@@ -1337,12 +1347,15 @@ impl Paint for Stencil {
             Some(c) => out.fill(c),
             None => self.ink.row(x, y, out),
         }
-        let mut a = [[0.0]; BATCH];
-        for (b, out) in out.chunks_mut(BATCH).enumerate() {
-            let a = &mut a[..out.len()];
-            self.mask.row(x.wrapping_add((b * BATCH) as i32), y, a);
-            out.iter_mut().zip(&*a).for_each(|(o, &[a])| o.iter_mut().for_each(|v| *v *= a));
+        self.cut(x, y, out);
+    }
+
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        let own = self.ink.shape(x, y, out);
+        if own {
+            self.cut(x, y, out);
         }
+        own
     }
 
     fn cost(&self) -> u64 {

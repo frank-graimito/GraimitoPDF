@@ -49,16 +49,30 @@ const SAME: f32 = 1.0 / 256.0;
 /// Trabajo de aplanar una figura que compensa por cada píxel que la necesita: el de componerlo 64 veces.
 const WORTH: u64 = 64 * N as u64;
 
+/// Lo que da una pintura en un píxel: su color y su forma (`Paint::shape`).
+type Color = (Rgba, f32);
+
 /// La pintura de una orden en la capa de muestras: la fila `j` es el píxel `j`, con un solo color.
 struct Flat<'a> {
-    colors: &'a [Rgba],
+    colors: &'a [Color],
     first: usize,
     paint: &'a dyn Paint,
 }
 
+impl Flat<'_> {
+    fn at(&self, y: i32) -> Color {
+        self.colors.get((y as usize).wrapping_sub(self.first)).copied().unwrap_or_default()
+    }
+}
+
 impl Paint for Flat<'_> {
     fn row(&self, _x: i32, y: i32, out: &mut [Rgba]) {
-        out.fill(self.colors.get((y as usize).wrapping_sub(self.first)).copied().unwrap_or_default());
+        out.fill(self.at(y).0);
+    }
+
+    fn shape(&self, _x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        out.fill([self.at(y).1; 4]);
+        true
     }
 
     fn solid(&self) -> Option<Rgba> {
@@ -111,7 +125,7 @@ struct Stripe {
     open: Vec<bool>,
     depth: usize,
     cover: Option<Coverage>,
-    colors: Vec<Rgba>,
+    colors: Vec<Color>,
 }
 
 /// Un píxel de la tanda que cubre una orden, con su área exacta y el sitio en `want` si lo cubre a medias.
@@ -136,7 +150,7 @@ struct Pass<'a> {
     cuts: Vec<u64>,
     /// Lo que dan las pinturas en los píxeles que se ven. Las evalúa el hilo de la banda: una [`crate::texture::Strips`]
     /// dibuja, y cobra, la franja en cada hilo que se la pide.
-    colors: Vec<Rgba>,
+    colors: Vec<Color>,
     /// Operadores de los contornos de `steps`.
     size: usize,
     /// Recorte más fino que la rejilla: conservar la cobertura inicial de estos píxeles.
@@ -283,7 +297,7 @@ impl Stripe {
     fn compose(
         &mut self,
         steps: &[Step],
-        (hits, cuts, colors): (&[Hit], &[u64], &[Rgba]),
+        (hits, cuts, colors): (&[Hit], &[u64], &[Color]),
         samples: &[(u64, u64, bool)],
         masks: &HashMap<usize, Mask>,
     ) -> Result<()> {
@@ -336,7 +350,7 @@ impl Stripe {
             let direct = solid.filter(|_| self.depth == 0 && own.mode == gr_comp::Mode::Normal && own.smask.is_none());
             if solid.is_none() {
                 self.colors.clear();
-                self.colors.resize(b - a, [0.0; 4]);
+                self.colors.resize(b - a, Color::default());
             }
             let cuts = d.clip.map(|k| &cuts[k + first..]);
             let colors = if solid.is_none() { &colors[d.colors + first..] } else { &[] };
@@ -552,12 +566,15 @@ impl<'a> Pass<'a> {
             let colors = self.colors.len();
             if order.paint.solid().is_none() {
                 for (n, h) in self.hits[hits..].iter().enumerate() {
-                    let mut color = [[0.0; 4]];
+                    let (mut color, mut form) = ([[0.0; 4]], [[0.0; 4]]);
                     if clip.is_none_or(|k| self.cuts[k + n] != 0) {
                         let (x, y) = at[h.0 as usize];
                         order.paint.row(x, y, &mut color);
+                        if !order.paint.shape(x, y, &mut form) {
+                            form = color;
+                        }
                     }
-                    self.colors.extend(color);
+                    self.colors.push((color[0], form[0][3]));
                 }
             }
             let mask = self.mask(&order.blend, slots, &mut masks)?;

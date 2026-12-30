@@ -146,6 +146,10 @@ impl Paint for Late {
         }
     }
 
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        self.0.get().is_some_and(|p| p.shape(x, y, out))
+    }
+
     fn solid(&self) -> Option<Rgba> {
         self.0.get()?.solid()
     }

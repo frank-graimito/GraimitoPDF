@@ -267,7 +267,7 @@ impl Interp<'_> {
 
     /// Pone el formulario como textura, dibujándola si es la primera vez. `false`: no se puede.
     fn place(&mut self, s: &Arc<Stream>, res: &Dict) -> Result<bool> {
-        if self.fx.knockout || self.fx.uncolored || self.layers_hidden() {
+        if self.fx.knockout || self.fx.shaped || self.fx.uncolored || self.layers_hidden() {
             return Ok(false);
         }
         if self.running.contains(&s.id.num) {

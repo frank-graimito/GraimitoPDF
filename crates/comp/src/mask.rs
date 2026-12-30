@@ -8,6 +8,8 @@ pub struct Mask {
     outside: f32,
     /// En el repaso, las muestras de una fila comparten el valor del píxel.
     by_row: bool,
+    /// Cada valor es el de un cuadro de `1 << shift` píxeles de lado.
+    shift: u32,
 }
 
 // NaN cuenta como 0.
@@ -62,7 +64,12 @@ impl Mask {
         for (i, v) in values.iter_mut().enumerate() {
             *v = f(i);
         }
-        Ok(Self { area, values, outside, by_row: false })
+        Ok(Self { area, values, outside, by_row: false, shift: 0 })
+    }
+
+    /// La misma, si se ha dibujado `1 << shift` veces más pequeña que lo que tapa.
+    pub fn enlarged(self, shift: u32) -> Self {
+        Self { shift, ..self }
     }
 
     /// La máscara vista desde una rejilla de muestras: la fila `j` repite `n` veces el valor del píxel `at[j]`.
@@ -73,14 +80,16 @@ impl Mask {
         for (v, &(x, y)) in values.iter_mut().zip(at) {
             *v = self.at(x, y);
         }
-        Ok(Self { area, values, outside: self.outside, by_row: true })
+        Ok(Self { area, values, outside: self.outside, by_row: true, shift: 0 })
     }
 
     pub(super) fn uniform_rows(&self, area: IRect) -> bool {
         self.by_row && self.area.intersect(area) == area
     }
 
+    #[inline]
     pub fn at(&self, x: i32, y: i32) -> f32 {
+        let (x, y) = (x >> self.shift, y >> self.shift);
         if x < self.area.x0 || x >= self.area.x1 || y < self.area.y0 || y >= self.area.y1 {
             return self.outside;
         }

@@ -25,6 +25,13 @@ const MAX_CLIPS_CACHED: usize = 256;
 /// Máscaras suaves que una banda recuerda a la vez. ponytail: al pasarse se olvidan todas y la siguiente
 /// que se use se vuelve a dibujar; si un PDF alterna más de estas, tocará una caché por uso reciente.
 const MAX_MASKS_CACHED: usize = 8;
+const COARSE: u32 = 2;
+
+/// `r` en una rejilla `1 << shift` veces más gruesa.
+fn coarse(r: IRect, shift: u32) -> IRect {
+    let up = |v: i32| (v + (1 << shift) - 1) >> shift;
+    IRect::new(r.x0 >> shift, r.y0 >> shift, up(r.x1), up(r.y1))
+}
 
 /// Estado de fusión de una orden.
 #[derive(Clone)]
@@ -198,6 +205,8 @@ pub struct Tape {
     pub(crate) ahead: Arc<crate::repeat::Ahead>,
     /// Muestras de esta superficie por píxel final. En la página vale uno.
     pub(crate) pixel: Option<f64>,
+    /// Lleva muchos puntos por píxel (nested.rs): a sus máscaras suaves les sobran, y van `1 << COARSE` veces más pequeñas.
+    pub(crate) points: bool,
 }
 
 /// Figura lista para una escala: contorno en píxeles de esa escala, regla, caja y cómo se rasteriza.
@@ -627,11 +636,14 @@ impl Canvas {
         let mut pre = tape.prepare(&m, page, budget)?;
         // Los grupos abiertos en otra época pueden cerrarse en esta, y su máscara no está en la cinta.
         if let Some(band) = self.bands.first() {
+            let mut late = HashMap::new();
             for sm in lock(band).open.iter().filter_map(|g| g.blend.smask.as_ref()) {
-                if let Entry::Vacant(e) = pre.masks.entry(Arc::as_ptr(sm) as usize) {
+                if let Entry::Vacant(e) = late.entry(Arc::as_ptr(sm) as usize) {
                     e.insert(sm.tape.prepare_with(&m, page, pre.outlines.clone(), budget)?);
                 }
             }
+            // También las que ya estuvieran: aquellas solo llegan hasta donde las usa esta cinta.
+            pre.masks.extend(late);
         }
         // Lo que quede abierto en cada banda hasta la época siguiente.
         let kept = Budget::part(1, 0);
@@ -1041,11 +1053,28 @@ impl Tape {
             groups[at] = page;
         }
         // Las máscaras de dentro de otras las acota y las cobra quien las crea (mask.rs).
-        let mut masks = HashMap::new();
-        for sm in self.blends().filter_map(|b| b.smask.as_ref()) {
-            if let Entry::Vacant(e) = masks.entry(Arc::as_ptr(sm) as usize) {
-                e.insert(sm.tape.prepare_with(m, page, outlines.clone(), budget)?);
+        // Solo hacen falta donde se usan.
+        let mut masks: HashMap<usize, Prepared> = HashMap::new();
+        let mut used: HashMap<usize, IRect> = HashMap::new();
+        let shift = self.coarseness();
+        let small = m.then(&shrink(1 << shift));
+        let boxed =
+            shapes.iter().map(|s| s.as_ref().map_or(NOWHERE, |s| s.2)).zip(self.orders.iter().map(|o| &o.blend));
+        let begun = |(area, (_, mark)): (&IRect, &'_ (u32, Mark))| match mark {
+            Mark::Begin(g) => g.blend.smask.clone().map(|sm| (*area, sm)),
+            _ => None,
+        };
+        let begun = groups.iter().zip(&self.marks).filter_map(begun);
+        for (area, sm) in boxed.filter_map(|(area, b)| Some((area, b.smask.clone()?))).chain(begun) {
+            let key = Arc::as_ptr(&sm) as usize;
+            let all = used.entry(key).or_insert(NOWHERE);
+            *all = union(*all, area);
+            if let Entry::Vacant(e) = masks.entry(key) {
+                e.insert(sm.tape.prepare_with(&small, coarse(page, shift), outlines.clone(), budget)?);
             }
+        }
+        for (key, pre) in &mut masks {
+            pre.bounds = pre.bounds.intersect(coarse(used[key], shift));
         }
         let opaque = shapes.iter().map(|_| OnceLock::new()).collect();
         let mut pre = Prepared {
@@ -1161,6 +1190,10 @@ impl Tape {
         any.then_some(self)
     }
 
+    fn coarseness(&self) -> u32 {
+        if self.points { COARSE } else { 0 }
+    }
+
     /// Estados de fusión de las órdenes y de los grupos.
     pub(crate) fn blends(&self) -> impl Iterator<Item = &Blend> {
         let groups = self.marks.iter().filter_map(|(_, m)| if let Mark::Begin(g) = m { Some(&g.blend) } else { None });
@@ -1216,7 +1249,10 @@ impl Tape {
                     masks.clear();
                 }
                 let pre = pre.masks.get(&key).ok_or(Error::Limit("máscara"))?;
-                masks.insert(key, sm.render(pre, area, back, layers, free, budget)?);
+                let shift = self.coarseness();
+                let back = shrink(1 << shift).invert().unwrap_or(Matrix::IDENTITY).then(back);
+                let drawn = sm.render(pre, coarse(area, shift), &back, layers, free, budget)?;
+                masks.insert(key, drawn.enlarged(shift));
             }
             Ok::<_, Error>(Some(key))
         };

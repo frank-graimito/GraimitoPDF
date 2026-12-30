@@ -50,7 +50,7 @@ type PeriodKey = (u32, usize, usize, Option<[u32; 3]>, bool);
 /// Dentro de cuántas máscaras suaves puede estar la de una máscara: dibujarlas es recursivo.
 pub(crate) const MAX_MASKS: usize = 32;
 /// Hasta dónde se mira alrededor de una textura.
-const FAR: f64 = 16384.0;
+const FAR: f64 = 65536.0;
 
 /// Órdenes y marcas de un grupo no aislado que se miran para saber si depende de lo que tiene debajo.
 const MAX_LOOK: usize = 4096;
@@ -94,6 +94,8 @@ pub(crate) struct Fx {
     pub(crate) inside: bool,
     /// Lo que se sabe del árbol de formularios que se está ejecutando (nested.rs).
     pub(crate) plan: Option<Arc<crate::nested::Plan>>,
+    /// Una muestra de esta textura es un punto: se funde sin promediar nada antes.
+    pub(crate) points: bool,
     pub(crate) nest: crate::nested::Cache,
     pub(crate) shared: Arc<crate::tile::Shared>,
     /// Mosaicos de la página que se dibujan por franjas.
@@ -197,6 +199,7 @@ impl Interp<'_> {
             std::mem::take(&mut fx.uncolored),
             std::mem::take(&mut fx.tiled),
             fx.plan.take(),
+            std::mem::take(&mut fx.points),
             fx.inside,
             fx.page,
         );
@@ -211,7 +214,7 @@ impl Interp<'_> {
         let tape = std::mem::replace(&mut self.tape, outer.0);
         self.gs = outer.1;
         let fx = &mut self.fx;
-        (fx.knockout, fx.uncolored, fx.tiled, fx.plan, fx.inside, fx.page) = flags;
+        (fx.knockout, fx.uncolored, fx.tiled, fx.plan, fx.points, fx.inside, fx.page) = flags;
         r.map(|_| tape)
     }
 

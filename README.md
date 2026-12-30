@@ -26,23 +26,23 @@ No es un visor con ventana, no edita ni extrae texto.
 ## Cómo va
 
 Resultados oficiales de la 0.1.6 en PDF Arena, con las pruebas del 30-12-2026, en un M1 Pro de 32 GB. La columna de la 0.1.7 es de aquí (M2 de 8 GB,
-con los casos de la semilla 344430630): la oficial la dará la arena.
+con los casos de la semilla 344430630; con otras dos semillas, Texto, Conformidad y los hostiles dan lo mismo): la oficial la dará la arena.
 
 | Prueba | 0.1.6, oficial | 0.1.7, medida aquí |
 |---|---:|---:|
 | **Nota** | **97,81 %** | sin medir |
-| Texto, letra a letra | 175/177 | @T@ |
-| Conformidad | 235/239 | @C@ |
-| Ficheros hostiles | 277/277 | @E@ |
-| PDFs corrientes generados | 408/408 | @P@ |
-| PDFs reales | 99,86 % | @D@ |
-| Monstruos | 98,07 % | @M@ |
+| Texto, letra a letra | 175/177 | 177/177 |
+| Conformidad | 235/239 | 238/239 |
+| Ficheros hostiles | 277/277 | 277/277 |
+| PDFs corrientes generados | 408/408 | 408/408 |
+| PDFs reales | 99,86 % | 1.330/1.330 (600 al azar) |
+| Monstruos | 98,07 % | 99,07 % |
 | Interactividad | 99,88 % | sin medir |
 
 Lo que falta: `type3_modo`, una prueba de Conformidad que se deja fallar a propósito porque acertarla estropea dos páginas reales, y parecido en los monstruos
 (el Fractal, el Infinito y Babel). Donde se cruzan los guiones más finos que el píxel de un trazo con cientos de miles, el tono sale más claro de la cuenta.
 
-Son unas 50.000 líneas de Rust en 12 crates, más 9.200 de pruebas (468). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+Son unas 50.700 líneas de Rust en 12 crates, más 9.200 de pruebas (478). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
 cargo test --workspace                                                  # 442; hace falta python3

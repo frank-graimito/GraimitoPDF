@@ -1,12 +1,13 @@
 # Estado de GraimitoPDF
 - **Medida oficial** (v0.1.6, vuelta a medir el 30-12-2026 con las reglas nuevas, M1 Pro de 32 GB): **97,809 %**, segunda (emiPDF 1.2.0 97,918, Tizona 0.1.3
-  97,790, H1st0ry 0.1.13 97,205, Nova 0.6.0 96,868). Texto 175/177, Conformidad 235/239, Estabilidad 277/277, Corrientes 408/408, PDFs reales 99,856, Monstruos
+  97,790, ZigZagPdf 0.2.5 97,648, H1st0ry 0.1.13 97,205). Texto 175/177, Conformidad 235/239, Estabilidad 277/277, Corrientes 408/408, PDFs reales 99,856, Monstruos
   98,072 e Interactividad 99,880. Con las reglas del 28-12 era un 99,835 %.
 - **Fecha**: 30-12-2026. Rama `main`.
 - **Hito**: versión 0.1.7: las dos páginas de Texto y tres de las cuatro pruebas de Conformidad que faltaban, los grupos repetidos fundidos punto a punto y las tiras
   de imagen de menos de un píxel (`DECISIONS.md`, «0.1.7: las reglas del 30-12-2026»).
-- **La 0.1.7, medida aquí** (M2 de 8 GB, casos de la arena en 3e543aaf, semilla 344430630): Texto @T@, Conformidad @C@, Estabilidad @E@, Corrientes @P@.
-  Con otras dos semillas: @S@.
+- **La 0.1.7, medida aquí** (M2 de 8 GB, casos de la arena en 3e543aaf, semilla 344430630): Texto 177/177, Conformidad 238/239, Estabilidad 277/277, Corrientes 408/408.
+  Con otras dos semillas: 736113116 y 271828182, Texto, Conformidad y Estabilidad dan lo mismo. PDFs reales: las 3.216 páginas de siempre, bien, y 600 PDF al
+  azar de la misma colección, 1.330 páginas de 1.330. Monstruos 99,07 (los `dif` suman 2,39; antes, 4,94). Con la fórmula de la arena sale un 99,6
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
 - **Corrección** (reglas de la arena en 677daf0, semilla oficial 344430630): C 101/101, E 152/152, P 320/320 y D 3.216 de las 3.216 páginas que los
@@ -41,7 +42,7 @@
   nosotros no. Medido el 25-12.
 - **Otras semillas**: con las reglas de hoy, 730291 (0.1.4) y 550127 (0.1.2) dan C 99/99, E 142/142 y P 320/320. Con versiones y reglas anteriores (E de 127), otras siete
   (31337, 8675309, 27182818, 4242, 161803, 602214 y 137035), también completas. Se generan con `semilla.sh` y se miden con `GRAIMITO_ARENA`.
-- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (442 pruebas), las 23 de
+- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (452 pruebas), las 26 de
   `cargo test -p gr-codecs -- --ignored` (con `GRAIMITO_PY`, un Python con Pillow) y `bench/puerta.py --autotest`.
 - **Entrada hostil** (0.1.6): los mismos 637 PDF, ninguno en señal; los dos que pasan de 30 s con la máquina ocupada dan a solas el mismo error y en
   el mismo tiempo que la 0.1.5. De los 155 casos que dejaron las revisiones de la 0.1.6 no se pierde ninguno y tres se dibujan por primera vez. **Con la 0.1.4**: de los 637 PDF que dejaron los ataques, 392 se dibujan y 245 dan un error limpio; ninguno acaba en señal. Repetidos a solas

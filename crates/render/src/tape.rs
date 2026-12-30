@@ -29,7 +29,8 @@ const COARSE: u32 = 2;
 
 /// `r` en una rejilla `1 << shift` veces más gruesa.
 fn coarse(r: IRect, shift: u32) -> IRect {
-    let up = |v: i32| (v + (1 << shift) - 1) >> shift;
+    // Sin sumar: `v` puede ser `i32::MAX`, que es «sin límite».
+    let up = |v: i32| (v >> shift) + i32::from(v & ((1 << shift) - 1) != 0);
     IRect::new(r.x0 >> shift, r.y0 >> shift, up(r.x1), up(r.y1))
 }
 
@@ -1575,6 +1576,11 @@ impl Tape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coarse_grid_reaches_the_limit() {
+        assert_eq!(coarse(IRect::new(-5, 0, i32::MAX, 5), 2), IRect::new(-2, 0, 1 << 29, 2));
+    }
 
     /// En el repaso ayudan otros hilos, pero las pinturas las evalúa el de la banda: las que dibujan por franjas recuerdan
     /// las suyas en cada hilo, y cobrarían otra vez la misma.

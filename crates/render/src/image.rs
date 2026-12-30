@@ -920,9 +920,10 @@ impl Interp<'_> {
 
     /// Estarcido con un mosaico de pocas casillas como tinta: se repiten bajo una máscara con su forma, y `true`.
     /// Como `Paint`, el mosaico pediría la textura de un periodo entero, que puede ser mucho mayor que la celda.
+    /// Donde cuenta la forma no: una máscara es opacidad, y los huecos borrarían lo de debajo.
     fn tile_stencil(&mut self, dict: &Arc<Dict>, data: Data, res: &Dict, place: &Place, square: &Path) -> Result<bool> {
         let gs = &self.gs;
-        if gs.smask.is_some() || !gs.fill_tiling.as_ref().is_some_and(|t| same(&gs.fill.paint, t)) {
+        if self.shaped() || gs.smask.is_some() || !gs.fill_tiling.as_ref().is_some_and(|t| same(&gs.fill.paint, t)) {
             return Ok(false);
         }
         let ink = std::mem::replace(&mut self.gs.fill.paint, Arc::new(Solid([0.0, 0.0, 0.0, 1.0])));

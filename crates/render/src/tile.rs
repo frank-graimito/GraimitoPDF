@@ -35,6 +35,8 @@ const COARSE: (f64, f64) = (8.0, 1.0);
 const STRIPED: usize = 1 << 16;
 /// Memoria de todas las texturas de una página.
 const MAX_TEXTURES: u64 = 256 << 20;
+/// Y, aparte, la de sus formas: no pueden quitarle el sitio a una pintura.
+const MAX_FORMS: u64 = MAX_TEXTURES / 2;
 /// Trabajo para dibujar una textura (celdas solapadas incluidas).
 pub(crate) const MAX_TEXTURE_WORK: u64 = 1 << 32;
 
@@ -42,6 +44,7 @@ pub(crate) const MAX_TEXTURE_WORK: u64 = 1 << 32;
 /// ([`Prepared::weight`](crate::tape::Prepared::weight)) y las filas de las bandas de la página, cuando se sepan.
 pub(crate) struct Shared {
     pub(crate) mem: Budget,
+    pub(crate) forms: Budget,
     pub(crate) weight: std::sync::atomic::AtomicUsize,
     pub(crate) rows: std::sync::atomic::AtomicI32,
     pub(crate) failed: OnceLock<Error>,
@@ -51,6 +54,7 @@ impl Default for Shared {
     fn default() -> Self {
         Shared {
             mem: Budget::new(MAX_TEXTURES, u64::MAX),
+            forms: Budget::new(MAX_FORMS, u64::MAX),
             weight: Default::default(),
             rows: Default::default(),
             failed: OnceLock::new(),
@@ -77,13 +81,18 @@ pub(crate) struct Tiling {
     step: [f64; 2],
     /// La pintura, cuando hace falta como tal: `Interp::ready`.
     paint: OnceLock<Placed>,
-    /// Y su forma, si no es la alfa de `paint`: la pide un grupo knockout.
+    /// Y su forma, si no es la alfa de `paint` y cabe: la pide un grupo knockout.
     form: OnceLock<Option<Placed>>,
 }
 
 impl Tiling {
-    fn place(&self, p: Placed, form: bool) {
-        _ = if form { self.form.set(Some(p)).is_ok() } else { self.paint.set(p).is_ok() };
+    /// Deja puesta la pintura, o su forma.
+    fn place(&self, p: Option<Placed>, form: bool) {
+        if form {
+            _ = self.form.set(p);
+        } else if let Some(p) = p {
+            _ = self.paint.set(p);
+        }
     }
 
     /// Las casillas parten el plano: cada una llega justo hasta la siguiente.
@@ -234,7 +243,7 @@ impl Interp<'_> {
         if t.paint.get().is_none() && !t.bbox.is_empty() {
             self.texture(t, false)?;
         }
-        if self.fx.knockout && t.form.get().is_none() && !t.bbox.is_empty() {
+        if self.shaped() && t.form.get().is_none() && !t.bbox.is_empty() {
             self.texture(t, true)?;
         }
         Ok(())
@@ -268,21 +277,28 @@ impl Interp<'_> {
                     .map(|n| (n % (i1 - i0 + 1.0) as usize, n / (i1 - i0 + 1.0) as usize))
                     .map(|(i, j)| shift(pt((i0 + i as f64) * w as f64, (j0 + j as f64) * h as f64)))
                     .collect();
-                let mut tape = self.cell(t, &grid)?;
-                if form {
-                    let Some(bare) = tape.bare() else {
-                        _ = t.form.set(None);
-                        return Ok(());
-                    };
-                    tape = bare;
-                }
-                let x = Arc::new(Texture::draw(&tape, (w, h), &shifts, 1, None, &self.fx.shared.mem, self.budget)?);
+                let tape = self.cell(t, &grid)?;
+                let x = self.drawn(tape, (w, h), &shifts, form)?;
                 self.fx.periods.insert(key, x.clone());
                 x
             }
         };
-        t.place(Placed::new(texture, &t.inv.then(&grid), true, density, true), form);
+        t.place(texture.map(|x| Placed::new(x, &t.inv.then(&grid), true, density, true)), form);
         Ok(())
+    }
+
+    /// La textura de `tape`, o la de su forma: `None` si es la alfa de la pintura, o si no cabe y se toma por ella.
+    fn drawn(&self, tape: Tape, size: (usize, usize), shifts: &[Matrix], form: bool) -> Result<Option<Arc<Texture>>> {
+        let shared = &self.fx.shared;
+        if !form {
+            return Ok(Some(Arc::new(Texture::draw(&tape, size, shifts, 1, None, &shared.mem, self.budget)?)));
+        }
+        let Some(tape) = tape.bare() else { return Ok(None) };
+        match Texture::draw(&tape, size, shifts, 1, None, &shared.forms, self.budget) {
+            Ok(x) => Ok(Some(Arc::new(x))),
+            Err(Error::Limit(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Un periodo enorme no cabe a resolución útil. La pintura se comparte entre recortes,
@@ -302,7 +318,7 @@ impl Interp<'_> {
             return Ok(false);
         }
         let area = Rect { x0: 0., y0: 0., x1: w as f64, y1: h as f64 };
-        let mut tape = self.aside(Matrix::IDENTITY, Some(area), |it| {
+        let tape = self.aside(Matrix::IDENTITY, Some(area), |it| {
             for j in 0..ny {
                 for i in 0..nx {
                     let v = t.m.apply_vec(pt((i0 + i as f64) * t.step[0], (j0 + j as f64) * t.step[1]));
@@ -311,20 +327,12 @@ impl Interp<'_> {
             }
             Ok(())
         })?;
-        if form {
-            let Some(bare) = tape.bare() else {
-                _ = t.form.set(None);
-                return Ok(true);
-            };
-            tape = bare;
-        }
-        let tex = Texture::draw(&tape, (w, h), &[Matrix::IDENTITY], 1, None, &self.fx.shared.mem, self.budget);
-        let tex = match tex {
+        let tex = match self.drawn(tape, (w, h), &[Matrix::IDENTITY], form) {
             Ok(tex) => tex,
             Err(Error::Limit(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        t.place(Placed::new(Arc::new(tex), &shift(pt(-x, -y)), false, 1, false), form);
+        t.place(tex.map(|tex| Placed::new(tex, &shift(pt(-x, -y)), false, 1, false)), form);
         Ok(true)
     }
 
@@ -482,8 +490,11 @@ impl Interp<'_> {
             }
             Ok(())
         })?;
-        // Una celda con modos de fusión necesita ver el fondo que hay en la página.
-        if !fits || tape.blends().any(|b| b.mode != gr_comp::Mode::Normal) {
+        // Una celda con modos de fusión necesita ver el fondo que hay en la página, y la forma de una translúcida, si hace
+        // falta, no sale de aquí.
+        let shaped = self.shaped();
+        let clear = |b: &Blend| shaped && !b.shape_alpha && (b.alpha != 1.0 || b.smask.is_some());
+        if !fits || tape.blends().any(|b| b.mode != gr_comp::Mode::Normal || clear(b)) {
             return Ok(false);
         }
         // Lo mismo con casillas lisas: como cualquier relleno que llegue al borde, tapado por él y por /BBox.

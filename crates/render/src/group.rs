@@ -45,7 +45,7 @@ pub(crate) fn covers(path: &Path, ctm: &Matrix, area: IRect) -> bool {
 
 /// Flujo del mosaico, espacio en que se instala y, sin color propio, el que le toca.
 type TilingKey = (u32, [u64; 6], Option<[u32; 3]>);
-/// Textura de un periodo: flujo, lados y color.
+/// Textura de un periodo: flujo, lados, color y si es la de su forma.
 type PeriodKey = (u32, usize, usize, Option<[u32; 3]>, bool);
 /// Dentro de cuántas máscaras suaves puede estar la de una máscara: dibujarlas es recursivo.
 pub(crate) const MAX_MASKS: usize = 32;
@@ -76,6 +76,8 @@ pub(crate) struct Fx {
     /// La capa en la que se está pintando es de un grupo knockout: ahí cada orden es un elemento, así
     /// que ningún grupo hijo puede deshacerse en sus órdenes.
     pub(crate) knockout: bool,
+    /// Y la de alguno de los de fuera: véase [`Interp::shaped`].
+    pub(crate) shaped: bool,
     /// Máscaras suaves ya interpretadas, por diccionario (que retiene cada una) y CTM, y lo que se cobró por la cinta de
     /// cada una.
     pub(crate) masks: HashMap<(usize, [u64; 6]), (Arc<crate::state::SoftMask>, u64)>,
@@ -86,7 +88,8 @@ pub(crate) struct Fx {
     pub(crate) masking: usize,
     /// Mosaicos ya vistos, por flujo, espacio en el que se usan y color (los que no traen el suyo).
     pub(crate) tilings: HashMap<TilingKey, Arc<crate::tile::Tiling>>,
-    pub(crate) periods: HashMap<PeriodKey, Arc<crate::texture::Texture>>,
+    /// `None`: la forma es la alfa de la pintura, o no cabe.
+    pub(crate) periods: HashMap<PeriodKey, Option<Arc<crate::texture::Texture>>>,
     /// Se está ejecutando la celda de un mosaico en su casilla, y cuántas van dentro de otra.
     pub(crate) tiled: bool,
     pub(crate) nested: usize,
@@ -118,7 +121,8 @@ pub(crate) struct Open {
     /// Necesita capa pase lo que pase dentro.
     forced: bool,
     isolated: bool,
-    outer_knockout: bool,
+    /// `Fx::knockout` y `Fx::shaped` de fuera.
+    outer: (bool, bool),
 }
 
 impl Blend {
@@ -196,6 +200,7 @@ impl Interp<'_> {
         let fx = &mut self.fx;
         let flags = (
             std::mem::take(&mut fx.knockout),
+            std::mem::take(&mut fx.shaped),
             std::mem::take(&mut fx.uncolored),
             std::mem::take(&mut fx.tiled),
             fx.plan.take(),
@@ -214,7 +219,7 @@ impl Interp<'_> {
         let tape = std::mem::replace(&mut self.tape, outer.0);
         self.gs = outer.1;
         let fx = &mut self.fx;
-        (fx.knockout, fx.uncolored, fx.tiled, fx.plan, fx.points, fx.inside, fx.page) = flags;
+        (fx.knockout, fx.shaped, fx.uncolored, fx.tiled, fx.plan, fx.points, fx.inside, fx.page) = flags;
         r.map(|_| tape)
     }
 
@@ -229,13 +234,21 @@ impl Interp<'_> {
             epoch: self.tape.epoch,
             forced,
             isolated,
-            outer_knockout: self.fx.knockout,
+            outer: (self.fx.knockout, self.fx.shaped),
         };
         // Solo un grupo aislado tiene espacio propio (§11.7.2).
         let group = Group { isolated, knockout, cmyk: cmyk && isolated, blind: false, blend };
         self.tape.marks.push((at, if forced || isolated { Mark::Begin(group) } else { Mark::Skip }));
+        self.fx.shaped |= self.fx.knockout;
         self.fx.knockout = knockout;
         Ok(open)
+    }
+
+    /// Lo que se pinte ahora borra según su forma lo que haya debajo. Lo primero de un grupo knockout no tiene qué borrar.
+    pub(crate) fn shaped(&self) -> bool {
+        let tape = &self.tape;
+        let first = || matches!(tape.marks.last(), Some((at, Mark::Begin(_))) if *at as usize == tape.orders.len());
+        self.fx.shaped || self.fx.knockout && !first()
     }
 
     /// Cierra el grupo, o lo deshace si no hacía falta capa: devuelto con Normal, alfa 1 y sin máscara,
@@ -243,7 +256,7 @@ impl Interp<'_> {
     /// algún modo de fusión, que es lo único que mira el fondo.
     pub(crate) fn end_group(&mut self, open: Option<Open>) {
         let Some(open) = open else { return };
-        self.fx.knockout = open.outer_knockout;
+        (self.fx.knockout, self.fx.shaped) = open.outer;
         let tape = &mut self.tape;
         if open.epoch != tape.epoch {
             // Empezó en una época ya dibujada, y se dibujó con capa si podía hacer falta.

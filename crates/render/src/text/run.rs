@@ -321,6 +321,21 @@ impl Paint for Mask {
 
     fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
         self.ink.row(x, y, out);
+        self.cut(x, y, out);
+    }
+
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        let own = self.ink.shape(x, y, out);
+        if own {
+            self.cut(x, y, out);
+        }
+        own
+    }
+}
+
+impl Mask {
+    /// Deja lo que cae en las letras.
+    fn cut(&self, x: i32, y: i32, out: &mut [Rgba]) {
         let a = self.strip.area;
         let values = self.strip.ink.values();
         for (i, px) in out.iter_mut().enumerate() {

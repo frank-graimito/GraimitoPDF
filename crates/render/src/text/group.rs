@@ -13,6 +13,16 @@ impl Paint for TextPaint {
             *pixel = self.0.rgba(x + i as i32, y);
         }
     }
+
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        let Some(shape) = self.0.shape() else { return false };
+        let a = self.0.area();
+        for (x, pixel) in (x..).zip(out) {
+            let inside = x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1;
+            *pixel = [if inside { shape[(y - a.y0) as usize * a.width() + (x - a.x0) as usize] } else { 0. }; 4];
+        }
+        true
+    }
 }
 
 impl Interp<'_> {
@@ -24,6 +34,7 @@ impl Interp<'_> {
         // Lo que se sale de la página o del recorte no se ve, y a 4000 px podría no caber en una capa.
         let page = self.visible().intersect(IRect::new(0, 0, side, side));
         let mut area = IRect::new(side, side, 0, 0);
+        let shaped = self.shaped();
         let orders = &mut self.tape.orders[first..];
         for o in &mut *orders {
             let bounds = match &mut o.shape {
@@ -54,11 +65,18 @@ impl Interp<'_> {
             return Ok(());
         }
         let pixels = (area.width() * area.height()) as u64;
-        self.budget.take(32 * pixels)?;
-        let mut layer = Layer::default();
-        layer.begin_group(&Layer::new(area)?, area, Group { isolated: true, knockout: true, ..Group::default() })?;
-        self.budget.give(16 * pixels);
-        // La forma del texto viaja en la alfa de TextPaint. La opacidad común se aplica al devolverlo.
+        let size = if shaped { 20 } else { 16 };
+        self.budget.take(2 * size * pixels)?;
+        let (mut under, mut layer) = (Layer::default(), Layer::default());
+        if shaped {
+            under.reset_with_shape(area)?
+        } else {
+            under.reset(area)?
+        }
+        layer.begin_group(&under, area, Group { isolated: true, knockout: true, ..Group::default() })?;
+        drop(under);
+        self.budget.give(size * pixels);
+        // La forma del texto viaja en la alfa de TextPaint, y aparte si hace falta. La opacidad común se aplica al devolverlo.
         let alpha = orders[0].blend.alpha;
         let common = orders.iter().all(|o| o.blend.alpha == alpha);
         for o in &*orders {

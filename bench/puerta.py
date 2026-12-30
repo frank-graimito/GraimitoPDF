@@ -26,6 +26,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -50,7 +51,7 @@ BIN_DEFECTO = os.path.join(REPO, 'target', 'fast', 'graimito')
 PY = os.path.expanduser('~/Projects/pdf-arena-ref/venv/bin/python')
 A_LA_VEZ = 3
 MEMORIA_GB = 4
-EJES_TODOS = ('C', 'E', 'P', 'D', 'R', 'I')
+EJES_TODOS = ('C', 'E', 'P', 'T', 'D', 'R', 'I')
 F_SESIONES = 14  # todas menos abismo y malla
 R_SESIONES = 16
 RUIDO_TIEMPO = 0.15  # un tiempo empeora si sube más de un 15 % y al menos el mínimo
@@ -212,6 +213,31 @@ def medir_p(binario, patron, breve):
                 print(f'  P p{i:02d} {r["clase"]}', file=sys.stderr, flush=True)
     bien = sum(1 for r in casos.values() if r.get('clase') == 'bien')
     return {'eje': 'P', 'n': bien, 'de': len(ids), 'casos': casos, 'no_medido': [],
+            'semilla': indice['semilla'], 'lado': indice['lado']}
+
+
+def medir_t(binario, patron, breve):
+    """Texto: cada página, letra a letra, con el juez de la arena."""
+    import texto  # las copias de la arena anteriores al 30-12-2026 no lo traen
+    corpus = texto.CORPUS
+    with open(os.path.join(corpus, 'indice.json')) as f:
+        indice = json.load(f)
+    arena.LADO = indice['lado']
+    ids = [p['n'] for p in indice['paginas'] if casa(f'p{p["n"]:02d}', patron)]
+
+    def uno(i):
+        estado, img, _ = texto.dibujar('lector', i, corpus)
+        clase, bien, letras, mal = texto.juzgar(img, corpus, i)
+        return i, {'clase': estado or clase, 'letras': letras, 'bien': bien, 'mal': mal}
+
+    casos = {}
+    with ThreadPoolExecutor(A_LA_VEZ) as ex:
+        for i, r in ex.map(uno, ids):
+            casos[f'p{i:02d}'] = r
+            if not breve:
+                print(f'  T p{i:02d} {r["clase"]} {r["mal"] or ""}', file=sys.stderr, flush=True)
+    bien = sum(1 for r in casos.values() if r['clase'] == 'bien')
+    return {'eje': 'T', 'n': bien, 'de': len(ids), 'casos': casos, 'no_medido': [],
             'semilla': indice['semilla'], 'lado': indice['lado']}
 
 
@@ -523,27 +549,20 @@ def _frac_f(reg_r):
 
 
 def nota_estimada(ejes):
-    """Misma fórmula que la arena, solo con lo medido. Un eje sin medir no entra en la media."""
+    """La fórmula de la arena desde el 30-12-2026, solo con lo medido: la media de Monstruos, Interactividad,
+    Estabilidad y Conformidad, por Corrientes, por Texto y por PDFs reales."""
     def frac(eje, clave_n='n', clave_de='de'):
         r = ejes.get(eje)
         if not r or not r.get(clave_de):
             return None
         return r[clave_n] / r[clave_de]
 
-    r = frac('R')
-    e = frac('E')
-    c = frac('C')
-    f = _frac_f(ejes.get('R'))
-    i = (ejes.get('I') or {}).get('nota')
-    d = frac('D')
-    p = frac('P')
-    luce = [x for x in (r, e, c, f, i) if x is not None]
-    basico = [x for x in (d, p) if x is not None]
+    luce = [_frac_f(ejes.get('R')), (ejes.get('I') or {}).get('nota'), frac('E'), frac('C')]
+    luce = [x for x in luce if x is not None]
+    basico = [x for x in map(frac, 'PTD') if x is not None]
     if not luce and not basico:
         return None
-    lv = sum(luce) / len(luce) if luce else 1.0
-    bv = sum(basico) / len(basico) if basico else 1.0
-    return round(100.0 * lv * bv, 3)
+    return round(100.0 * (sum(luce) / len(luce) if luce else 1.0) * math.prod(basico), 3)
 
 
 def _fallos_eje(nombre, reg):
@@ -580,6 +599,8 @@ def _fallos_eje(nombre, reg):
                 mot = f'{val} dif={c["dif"]}'
             if nombre == 'P' and c.get('dif') is not None:
                 mot = f'{val} {c["dif"]}%'
+            if nombre == 'T' and c.get('mal'):
+                mot = f'{val} {c["mal"]}'
             if nombre == 'D':
                 extra = []
                 if c.get('jueces'):
@@ -642,7 +663,7 @@ def informe_texto(reg, breve=False):
     """Texto determinista a partir de un registro ya medido (sin fechas)."""
     lineas = []
     ejes = reg.get('ejes') or {}
-    for nombre in ('C', 'E', 'P', 'D', 'R', 'F', 'I'):
+    for nombre in ('C', 'E', 'P', 'T', 'D', 'R', 'F', 'I'):
         fuente = ejes.get('R') if nombre == 'F' else ejes.get(nombre)
         lin = linea_eje(nombre, fuente)
         if lin:
@@ -830,6 +851,9 @@ def medir(args):
     if 'P' in ejes_pedidos:
         print('midiendo P…', file=sys.stderr, flush=True)
         ejes['P'] = medir_p(binario, args.solo, args.breve)
+    if 'T' in ejes_pedidos:
+        print('midiendo T…', file=sys.stderr, flush=True)
+        ejes['T'] = medir_t(binario, args.solo, args.breve)
     if 'D' in ejes_pedidos:
         print('midiendo D…', file=sys.stderr, flush=True)
         ejes['D'] = medir_d(binario, args.solo, args.breve)

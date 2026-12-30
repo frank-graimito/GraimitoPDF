@@ -69,6 +69,20 @@ impl Paint for Warp<'_> {
         }
     }
 
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        struct Form<'a>(&'a dyn Paint);
+        impl Paint for Form<'_> {
+            fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
+                self.0.shape(x, y, out);
+            }
+        }
+        let own = self.0.shape(0, 0, &mut []);
+        if own {
+            Warp(&Form(self.0), self.1).row(x, y, out);
+        }
+        own
+    }
+
     fn solid(&self) -> Option<Rgba> {
         self.0.solid()
     }
@@ -294,6 +308,9 @@ impl Paint for Known<'_> {
     }
     fn cost(&self) -> u64 {
         self.0.cost()
+    }
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        self.0.shape(x, y, out)
     }
 }
 
@@ -1128,6 +1145,20 @@ impl Tape {
         let (made, cost) = crate::repeat::flats(&first, &self.single, &self.ahead);
         let work = PREPARE * first.len() as u64 + cost;
         (which.iter().map(|&at| made.get(at).cloned().flatten()).collect(), work)
+    }
+
+    /// Sin opacidades: la alfa que deja es la forma (§11.3.7.2). `None` si ya lo era.
+    pub(crate) fn bare(mut self) -> Option<Tape> {
+        let groups =
+            self.marks.iter_mut().filter_map(|(_, m)| if let Mark::Begin(g) = m { Some(&mut g.blend) } else { None });
+        let mut any = false;
+        for b in self.orders.iter_mut().map(|o| &mut o.blend).chain(groups) {
+            // Con `AIS`, la constante y la máscara son forma.
+            if !b.shape_alpha && (b.alpha != 1. || b.smask.is_some()) {
+                (b.alpha, b.smask, any) = (1., None, true);
+            }
+        }
+        any.then_some(self)
     }
 
     /// Estados de fusión de las órdenes y de los grupos.

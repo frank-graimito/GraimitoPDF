@@ -397,6 +397,22 @@ mod tests {
         assert_eq!(count(&px, GREEN), 0);
     }
 
+    /// La capa apagada puede estar en la apariencia y no en la anotación.
+    #[test]
+    fn appearance_oc() {
+        let px = draw(
+            "/OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >>",
+            "/MediaBox [0 0 100 100] /Annots [6 0 R]",
+            "1 0 0 rg 0 0 100 100 re f",
+            &[
+                "<< /Type /OCG /Name (C) >>",
+                "<< /Type /Annot /Subtype /Stamp /Rect [0 0 100 100] /AP << /N 7 0 R >> >>",
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /OC 5 0 R /Length 31 >>\nstream\n0 0 1 rg 0 0 100 100 re f\nendstream",
+            ],
+        );
+        assert_eq!(count(&px, RED), 100 * 100);
+    }
+
     #[test]
     fn ve_cycle_finishes() {
         let extra = [

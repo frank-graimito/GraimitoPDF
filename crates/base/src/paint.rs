@@ -24,6 +24,12 @@ pub trait Paint: Send + Sync {
         8
     }
 
+    /// Como `row`, pero la alfa que deja es la forma y no la opacidad (§11.3.7.2): son distintas en una celda
+    /// translúcida. `false`: la de `row` ya vale como forma.
+    fn shape(&self, _x: i32, _y: i32, _out: &mut [Rgba]) -> bool {
+        false
+    }
+
     /// Cambia el color si es plano, para no estrenar otra pintura. `false`: no lo es.
     fn recolor(&mut self, _color: Rgba) -> bool {
         false

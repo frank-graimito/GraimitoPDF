@@ -316,20 +316,7 @@ fn codec(loader: &Loader, (name, parms): &Codec, data: &[u8], head: &Head, cost:
             Ok(Raster { reduced: (head.shrink > 1).then_some((head.shrink, full)), ..image(i) })
         }
         b"CCITTFaxDecode" | b"CCF" => {
-            let size = |v: i64| u32::try_from(v).unwrap_or(0);
-            let rows = size(int(b"Rows", 0)?);
-            let height = size(head.height as i64);
-            let end_of_block = flag(b"EndOfBlock", true)?;
-            let params = ccitt::Params {
-                k: int(b"K", 0)?.clamp(-1, 1 << 20) as i32,
-                columns: size(int(b"Columns", 1728)?),
-                rows: if rows == 0 || end_of_block { height } else { rows.min(height) },
-                end_of_line: flag(b"EndOfLine", false)?,
-                encoded_byte_align: flag(b"EncodedByteAlign", false)?,
-                end_of_block,
-                black_is_1: flag(b"BlackIs1", false)?,
-                limits,
-            };
+            let params = fax(head, int, flag, limits)?;
             // Columns y Rows gobiernan el filtro. Los bytes se leen con el paso y alto de la imagen.
             let (decoded, ns) = ccitt::decode_counted(data, &params);
             count(ns);
@@ -361,6 +348,29 @@ fn codec(loader: &Loader, (name, parms): &Codec, data: &[u8], head: &Head, cost:
         }
         _ => Err(Error::Unsupported("filtro de imagen")),
     }
+}
+
+/// Los /DecodeParms de CCITTFaxDecode, que se leen con `int` y `flag` (§7.4.6).
+fn fax(
+    head: &Head,
+    int: impl Fn(&[u8], i64) -> Result<i64>,
+    flag: impl Fn(&[u8], bool) -> Result<bool>,
+    limits: Limits,
+) -> Result<ccitt::Params> {
+    let size = |v: i64| u32::try_from(v).unwrap_or(0);
+    let rows = size(int(b"Rows", 0)?);
+    let height = size(head.height as i64);
+    let end_of_block = flag(b"EndOfBlock", true)?;
+    Ok(ccitt::Params {
+        k: int(b"K", 0)?.clamp(-1, 1 << 20) as i32,
+        columns: size(int(b"Columns", 1728)?),
+        rows: if rows == 0 || end_of_block { height } else { rows.min(height) },
+        end_of_line: flag(b"EndOfLine", false)?,
+        encoded_byte_align: flag(b"EncodedByteAlign", false)?,
+        end_of_block,
+        black_is_1: flag(b"BlackIs1", false)?,
+        limits,
+    })
 }
 
 /// Filtros genéricos de una imagen en línea. Suma a `cost` lo que ha costado deshacerlos, salga o no. ponytail: repite el
@@ -664,6 +674,14 @@ fn inline_end(
             budget.work((used + produced) as u64)?;
             exhausted = used + 4 >= d.len();
             complete.then_some(used)
+        }
+        Some(b"CCITTFaxDecode" | b"CCF") => {
+            let int = |k: &[u8], v: i64| Ok(params.and_then(|p| p.int(k)).unwrap_or(v));
+            let flag = |k: &[u8], v: bool| Ok(params.and_then(|p| p.get(k)?.as_bool()).unwrap_or(v));
+            let (whole, [bare, closed], ns) = ccitt::end(d, &fax(head, int, flag, Limits::default())?);
+            budget.work(ns)?;
+            exhausted = closed >= d.len();
+            whole.then_some(if check(bare)?.is_some() { bare } else { closed })
         }
         Some(f) => {
             let decoded = match f {

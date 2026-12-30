@@ -282,7 +282,8 @@ impl Font {
         let enc = match (spec.encoding.as_str(), choice.style) {
             ("", 12) => "SymbolEncoding",
             ("", 13) => "ZapfDingbatsEncoding",
-            ("", _) if self.substitute && !choice.standard => "WinAnsiEncoding",
+            // Sin /Encoding, una no simbólica usa la estándar (tabla 112). Si no dice lo que es, la de Windows.
+            ("", _) if self.substitute && !choice.standard && spec.descriptor.flags & 32 == 0 => "WinAnsiEncoding",
             (s, _) => s,
         };
         let mut diff = [None; 256];
@@ -317,9 +318,10 @@ impl Font {
                     (u16::from(c), None)
                 }
                 Source::PostScript(p) => {
+                    // La codificación de una incrustada es la suya, se llame como se llame (§9.6.5.2).
                     let built_in = diff[code].is_none()
                         && !matches!(
-                            enc,
+                            if self.substitute { enc } else { &spec.encoding },
                             "WinAnsiEncoding"
                                 | "MacRomanEncoding"
                                 | "MacExpertEncoding"

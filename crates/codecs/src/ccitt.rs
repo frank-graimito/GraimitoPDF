@@ -332,6 +332,20 @@ pub fn decode_counted(data: &[u8], p: &Params) -> (Result<Bitmap>, u64) {
     (done, (bits.at / 8) as u64 * 25 + u64::from(rows) * 20 + wrote as u64 / 5)
 }
 
+/// Los bytes que ocupa la imagen, sin contar y contando el cierre de bloque que pueda seguir a la última línea, y lo
+/// que ha costado mirarlo, como en [`decode_counted`]. `false`: está rota, o no están todas sus líneas.
+pub fn end(data: &[u8], p: &Params) -> (bool, [usize; 2], u64) {
+    let (mut bits, mut rows, mut wrote) = (Bits { d: data, at: 0 }, 0, 0);
+    let done = lines(&mut bits, p, (&mut rows, &mut wrote));
+    let first = bits.at.div_ceil(8);
+    // Siete ceros de relleno y el blanco que sigue también parecen un fin de línea: por eso se dan los dos.
+    while bits.eol() {
+        bits.at += usize::from(p.k > 0);
+    }
+    let whole = done.is_ok() && rows == p.rows && first <= data.len();
+    (whole, [first, bits.at.div_ceil(8)], (bits.at / 8) as u64 * 25 + u64::from(rows) * 20 + wrote as u64 / 5)
+}
+
 /// Deja en `rows` y en `wrote` las filas que ha leído y los bytes que ha escrito.
 fn lines(bits: &mut Bits, p: &Params, (rows, wrote): (&mut u32, &mut usize)) -> Result<Bitmap> {
     let columns = if p.columns == 0 { 1728 } else { p.columns };

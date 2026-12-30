@@ -10,12 +10,13 @@ const RANGE: u64 = 100;
 /// Por `usecmap`: buscar un CMap predefinido son 11 µs, esté o no.
 const NAMED: u64 = 7500;
 
+/// Con `STEP` 1 los valores de un rango van seguidos; con 0, todo el rango tiene el mismo.
 #[derive(Default)]
-pub(crate) struct Ranges(BTreeMap<u32, (u32, u32)>);
-impl Ranges {
+pub(crate) struct Ranges<const STEP: u32 = 1>(BTreeMap<u32, (u32, u32)>);
+impl<const STEP: u32> Ranges<STEP> {
     /// Devuelve cuántos rangos ha puesto y quitado: uno que cae dentro de otro lo parte en tres.
     fn insert(&mut self, lo: u32, hi: u32, value: u32) -> u64 {
-        if hi < lo || value.checked_add(hi - lo).is_none() {
+        if hi < lo || value.checked_add((hi - lo) * STEP).is_none() {
             return 1;
         }
         let mut changes = 1;
@@ -26,7 +27,7 @@ impl Ranges {
             self.0.remove(&a);
             changes += 1 + u64::from(b > hi) + u64::from(a < lo);
             if b > hi {
-                self.0.insert(hi + 1, (b, v + (hi + 1 - a)));
+                self.0.insert(hi + 1, (b, v + (hi + 1 - a) * STEP));
             }
             if a < lo {
                 self.0.insert(a, (lo - 1, v));
@@ -38,7 +39,7 @@ impl Ranges {
     }
     fn get(&self, code: u32) -> Option<u32> {
         let (&start, &(end, base)) = self.0.range(..=code).next_back()?;
-        (code <= end).then(|| base + (code - start))
+        (code <= end).then(|| base + (code - start) * STEP)
     }
 }
 
@@ -48,6 +49,8 @@ pub(crate) struct CMap {
     identity: bool,
     spaces: [Ranges; 4],
     maps: [Ranges; 4],
+    /// Lo que se pinta con los códigos sin CID (§9.7.6.3).
+    notdef: [Ranges<0>; 4],
     predefined: Vec<Packed>,
     reverse: Option<Packed>,
 }
@@ -159,7 +162,8 @@ impl CMap {
                 first.get_or_insert((code, i + 1, 0));
             }
             if self.spaces[i].get(code).is_some() || (first.is_none() && self.maps[i].get(code).is_some()) {
-                let cid = self.get(i + 1, code).and_then(|c| u16::try_from(c).ok()).unwrap_or(0);
+                let cid = self.get(i + 1, code).or_else(|| self.notdef[i].get(code));
+                let cid = cid.and_then(|c| u16::try_from(c).ok()).unwrap_or(0);
                 return (code, i + 1, cid);
             }
         }
@@ -168,7 +172,8 @@ impl CMap {
 
     /// Bytes que ocupan sus rangos, con los nodos del árbol a medio llenar.
     pub(crate) fn tables(&self) -> usize {
-        self.spaces.iter().chain(&self.maps).map(|r| 32 * r.0.len()).sum()
+        let notdef = self.notdef.iter().map(|r| r.0.len());
+        self.spaces.iter().chain(&self.maps).map(|r| r.0.len()).chain(notdef).sum::<usize>() * 32
     }
 
     /// Trabajo por byte de texto, en unidades de `Budget`: de partirlo en códigos y de buscarlos. Cada mitad que se
@@ -180,7 +185,8 @@ impl CMap {
         let tried = if self.spaces.iter().all(|s| s.0.is_empty()) { &self.maps } else { &self.spaces };
         let packed =
             self.predefined.iter().chain(&self.reverse).flat_map(|p| p.ranges.iter().map(|r| r.len() / 8).max());
-        (3 * own(tried), own(&self.maps) + packed.map(halves).sum::<u64>())
+        let notdef = self.notdef.iter().map(|r| halves(r.0.len())).sum::<u64>();
+        (3 * own(tried), own(&self.maps) + notdef + packed.map(halves).sum::<u64>())
     }
 
     /// Suma a `work` lo que cuesta, en unidades de `Budget`, se lea entero o no.
@@ -209,9 +215,13 @@ impl CMap {
                         self.inherit(name);
                     }
                 }
-                b"begincodespacerange" | b"begincidchar" | b"beginbfchar" | b"begincidrange" | b"beginbfrange" => {
-                    mode = token
-                }
+                b"begincodespacerange"
+                | b"begincidchar"
+                | b"beginbfchar"
+                | b"begincidrange"
+                | b"beginbfrange"
+                | b"beginnotdefchar"
+                | b"beginnotdefrange" => mode = token,
                 t if t.starts_with(b"end") => mode = b"",
                 t if t.starts_with(b"<") && !mode.is_empty() => {
                     let Some((lo, n)) = hex(t) else { continue };
@@ -230,7 +240,11 @@ impl CMap {
                         continue;
                     }
                     let Some(dst) = tokens.next() else { break };
-                    if dst == b"[" {
+                    if mode.starts_with(b"beginnotdef") {
+                        if let Some(v) = destination(dst) {
+                            *work += RANGE * self.notdef[n - 1].insert(lo, hi, v);
+                        }
+                    } else if dst == b"[" {
                         for (code, value) in (lo..=hi).zip(tokens.by_ref()) {
                             if value == b"]" {
                                 break;

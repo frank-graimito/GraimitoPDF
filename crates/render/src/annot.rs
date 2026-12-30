@@ -54,6 +54,9 @@ impl Interp<'_> {
         }
         let Some(rect) = self.rect_of(dict)? else { return Ok(()) };
         let Some(stream) = self.appearance(dict)? else { return Ok(()) };
+        if !self.listed_visible(&stream.dict)? {
+            return Ok(());
+        }
         let Some(aa) = self.fit_appearance(&stream.dict, rect)? else { return Ok(()) };
         let norotate = if flags & NO_ROTATE != 0 { norotate_matrix(rect, page.rotate) } else { Matrix::IDENTITY };
         self.gs = GState::new(norotate.then(&aa).then(&self.base));

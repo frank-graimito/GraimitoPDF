@@ -119,6 +119,13 @@ fn mixed_vertical_and_inherited() {
     );
     assert_eq!(v[2].gid, 0);
     assert_eq!(v[3].code_len, 1);
+    // Lo que no tiene letra sale con la que diga `notdefrange`, la misma para todo el tramo (§9.7.6.3).
+    let mut m = CMap::default();
+    let source = b"1 begincodespacerange <0000><FFFF> endcodespacerange 1 begincidrange <0010><0012> 7 endcidrange \
+        1 beginnotdefrange <0000><00FF> 3 endnotdefrange 1 beginnotdefchar <0100> 4 endnotdefchar";
+    m.parse(source, &mut 0).unwrap();
+    let cids = [[0, 17], [0, 32], [0, 200], [1, 0], [1, 1]].map(|c| m.next(&c).2);
+    assert_eq!(cids, [8, 3, 3, 4, 0]);
     let mut m = CMap::default();
     m.parse(b"/Identity-V usecmap 1 begincidrange <0010><0020> 7 endcidrange", &mut 0).unwrap();
     assert_eq!(m.next(&[0, 17]), (17, 2, 8));
@@ -268,6 +275,20 @@ fn cid_and_global_subr() {
     data[37..40].copy_from_slice(&[32, 29, 11]);
     let font = Font::load(&embedded(&data), &mut 0).unwrap();
     assert!(font.outline(1).is_none());
+}
+
+/// Una incrustada que dice llamarse Symbol no es la Symbol estándar: manda la codificación de su programa.
+#[test]
+fn embedded_symbol_keeps_its_encoding() {
+    let mut d =
+        b"%!PS\n/Encoding 256 array\ndup 97 /B put\nreadonly def /lenIV -1 def /CharStrings 2 dict begin ".to_vec();
+    for name in ["A", "B"] {
+        d.extend(format!("/{name} 7 RD ").as_bytes());
+        d.extend([139, 139, 21, 149, 139, 5, 14]);
+        d.extend(b" ND ");
+    }
+    let spec = FontSpec { subtype: "Type1".into(), base_font: "Symbol".into(), encoding: "".into(), ..embedded(&d) };
+    assert_eq!(Font::load(&spec, &mut 0).unwrap().decode(b"a").next().unwrap().gid, 1);
 }
 
 #[test]

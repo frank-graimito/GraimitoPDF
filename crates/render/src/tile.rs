@@ -77,9 +77,15 @@ pub(crate) struct Tiling {
     step: [f64; 2],
     /// La pintura, cuando hace falta como tal: `Interp::ready`.
     paint: OnceLock<Placed>,
+    /// Y su forma, si no es la alfa de `paint`: la pide un grupo knockout.
+    form: OnceLock<Option<Placed>>,
 }
 
 impl Tiling {
+    fn place(&self, p: Placed, form: bool) {
+        _ = if form { self.form.set(Some(p)).is_ok() } else { self.paint.set(p).is_ok() };
+    }
+
     /// Las casillas parten el plano: cada una llega justo hasta la siguiente.
     fn tight(&self) -> bool {
         let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b;
@@ -126,6 +132,12 @@ impl Paint for Tiling {
 
     fn cost(&self) -> u64 {
         self.paint.get().map_or(0, |p| p.cost())
+    }
+
+    fn shape(&self, x: i32, y: i32, out: &mut [Rgba]) -> bool {
+        let Some(Some(form)) = self.form.get() else { return false };
+        form.row(x, y, out);
+        true
     }
 }
 
@@ -200,7 +212,7 @@ impl Interp<'_> {
             }
             _ => (Rect::EMPTY, Matrix::IDENTITY, Matrix::IDENTITY, [1.0; 2]),
         };
-        Ok(Tiling { stream, res, color, m, inv, bbox, step, paint: OnceLock::new() })
+        Ok(Tiling { stream, res, color, m, inv, bbox, step, paint: OnceLock::new(), form: OnceLock::new() })
     }
 
     /// Tamaño del periodo en píxeles y muestras por píxel que pide esta superficie.
@@ -219,13 +231,21 @@ impl Interp<'_> {
 
     /// La textura de `t`, compartida con los demás usos del mismo patrón a un tamaño parecido.
     fn resolve(&mut self, t: &Tiling) -> Result<()> {
-        if t.paint.get().is_some() || t.bbox.is_empty() {
-            return Ok(());
+        if t.paint.get().is_none() && !t.bbox.is_empty() {
+            self.texture(t, false)?;
         }
+        if self.fx.knockout && t.form.get().is_none() && !t.bbox.is_empty() {
+            self.texture(t, true)?;
+        }
+        Ok(())
+    }
+
+    /// Deja lista la pintura de `t`, o su forma.
+    fn texture(&mut self, t: &Tiling, form: bool) -> Result<()> {
         let density = if self.fx.inside { DENSITY.1 } else { DENSITY.0 };
         let (px, py) = self.period(t);
         let coarse = if self.fx.inside { COARSE.1 } else { COARSE.0 };
-        if px.max(py) * coarse > MAX_SIDE && self.page_pattern(t)? {
+        if px.max(py) * coarse > MAX_SIDE && self.page_pattern(t, form)? {
             return Ok(());
         }
         let (w, h) = (side(px * density as f64, MAX_SIDE), side(py * density as f64, MAX_SIDE));
@@ -234,7 +254,7 @@ impl Interp<'_> {
         // bordes de las celdas caen entre muestras y no dejan costura.
         let (kx, ky) = (w as f64 / sx, h as f64 / sy);
         let grid = Matrix::new(kx, 0.0, 0.0, ky, -t.bbox.x0 * kx, -t.bbox.y0 * ky);
-        let key = (t.stream.id.num, w, h, t.color.map(|c| c.map(f32::to_bits)));
+        let key = (t.stream.id.num, w, h, t.color.map(|c| c.map(f32::to_bits)), form);
         let texture = match self.fx.periods.get(&key) {
             Some(x) => x.clone(),
             None => {
@@ -248,19 +268,26 @@ impl Interp<'_> {
                     .map(|n| (n % (i1 - i0 + 1.0) as usize, n / (i1 - i0 + 1.0) as usize))
                     .map(|(i, j)| shift(pt((i0 + i as f64) * w as f64, (j0 + j as f64) * h as f64)))
                     .collect();
-                let tape = self.cell(t, &grid)?;
+                let mut tape = self.cell(t, &grid)?;
+                if form {
+                    let Some(bare) = tape.bare() else {
+                        _ = t.form.set(None);
+                        return Ok(());
+                    };
+                    tape = bare;
+                }
                 let x = Arc::new(Texture::draw(&tape, (w, h), &shifts, 1, None, &self.fx.shared.mem, self.budget)?);
                 self.fx.periods.insert(key, x.clone());
                 x
             }
         };
-        _ = t.paint.set(Placed::new(texture, &t.inv.then(&grid), true, density, true));
+        t.place(Placed::new(texture, &t.inv.then(&grid), true, density, true), form);
         Ok(())
     }
 
     /// Un periodo enorme no cabe a resolución útil. La pintura se comparte entre recortes,
     /// así que se dibujan las casillas de toda la superficie de destino.
-    fn page_pattern(&mut self, t: &Tiling) -> Result<bool> {
+    fn page_pattern(&mut self, t: &Tiling, form: bool) -> Result<bool> {
         let Some(page) = self.fx.page else { return Ok(false) };
         let (x, y) = (page.x0.floor(), page.y0.floor());
         let (w, h) = ((page.x1.ceil() - x) as usize, (page.y1.ceil() - y) as usize);
@@ -275,7 +302,7 @@ impl Interp<'_> {
             return Ok(false);
         }
         let area = Rect { x0: 0., y0: 0., x1: w as f64, y1: h as f64 };
-        let tape = self.aside(Matrix::IDENTITY, Some(area), |it| {
+        let mut tape = self.aside(Matrix::IDENTITY, Some(area), |it| {
             for j in 0..ny {
                 for i in 0..nx {
                     let v = t.m.apply_vec(pt((i0 + i as f64) * t.step[0], (j0 + j as f64) * t.step[1]));
@@ -284,13 +311,20 @@ impl Interp<'_> {
             }
             Ok(())
         })?;
+        if form {
+            let Some(bare) = tape.bare() else {
+                _ = t.form.set(None);
+                return Ok(true);
+            };
+            tape = bare;
+        }
         let tex = Texture::draw(&tape, (w, h), &[Matrix::IDENTITY], 1, None, &self.fx.shared.mem, self.budget);
         let tex = match tex {
             Ok(tex) => tex,
             Err(Error::Limit(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        _ = t.paint.set(Placed::new(Arc::new(tex), &shift(pt(-x, -y)), false, 1, false));
+        t.place(Placed::new(Arc::new(tex), &shift(pt(-x, -y)), false, 1, false), form);
         Ok(true)
     }
 

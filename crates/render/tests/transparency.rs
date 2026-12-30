@@ -532,6 +532,23 @@ fn knockout_stencil_holes() {
     assert_eq!((img.at(5, 50), img.at(95, 50)), ([0; 3], RED));
 }
 
+/// Miles de casillas translúcidas van con una textura: en un grupo knockout quitan lo de debajo igual que una.
+#[test]
+fn knockout_translucent_pattern() {
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /Resources << /ExtGState << /A << /ca .5 >> >> >>",
+        "/A gs 0 0 1 rg 0 0 1 1 re f",
+    );
+    let group = form(
+        "/Group << /S /Transparency /K true >> /Resources << /Pattern << /P 6 0 R >> >>",
+        "0 1 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f",
+    );
+    let img = draw("/XObject << /K 5 0 R >>", "1 0 0 rg 0 0 100 100 re f /K Do", &[group, cell]);
+    let [r, g, b] = img.at(50, 50);
+    assert!(r.abs_diff(128) < 2 && g < 2 && b.abs_diff(128) < 2, "{r} {g} {b}");
+}
+
 #[test]
 fn nested_form_ink_bounds() {
     let mut all = quadrants(4, "", "", "0 0 1 1 re f");

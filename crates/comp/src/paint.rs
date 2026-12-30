@@ -207,6 +207,7 @@ pub fn paint(
     let mut watch = watch.as_ref().map(track::lock);
     let top = watch.as_mut().zip(label).map_or(1., |(t, l)| t.begin(l, figure));
     let unknown = label.is_none() && !layer.dabs.is_empty();
+    let mut forms = vec![[0.; 4]; if plain || solid.is_some() { 0 } else { samples.len() }];
     coverage::runs(area, figure, clip, false, |x, y, n, p, q| {
         // Un tramo entero y sin recorte a medias no tiene bordes que apuntar.
         if let Some(t) = &mut watch
@@ -290,15 +291,17 @@ pub fn paint(
             if layer.space.is_none() && layer.closed(start + offset, blend.mode, scaled, std::iter::empty()) {
                 continue;
             }
-            for (j, &rgba) in row.iter().enumerate() {
-                let j = offset + j;
+            let formed = !forms.is_empty() && source.shape(x + offset as i32, y, &mut forms[..row.len()]);
+            for (i, &rgba) in row.iter().enumerate() {
+                let j = offset + i;
                 let coverage = p.map_or(1., |v| v[j]) * q.map_or(1., |v| v[j]);
                 let factor = blend.factor(x + j as i32, y);
                 if plain {
                     over(&mut layer.pixels[start + j], rgba.map(|v| v * (factor * coverage)));
                 } else {
                     let src = ready.unwrap_or_else(|| Pixel { rgba, k: 0. }.convert(None, layer.space));
-                    let shape = if solid.is_some() { coverage } else { coverage * rgba[3] };
+                    let form = if formed { forms[i][3] } else { rgba[3] };
+                    let shape = if solid.is_some() { coverage } else { coverage * form };
                     let f = if blend.shape_alpha { shape * factor } else { shape };
                     layer.compose(start + j, src, f, factor * coverage, blend.mode);
                 }

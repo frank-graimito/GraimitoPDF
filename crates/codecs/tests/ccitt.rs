@@ -96,6 +96,17 @@ fn known_g4_two_runs() {
     assert_eq!(unpack(&bm, true), vec![1, 1, 1, 1, 0, 0, 0, 0]);
 }
 
+/// Dónde acaba una imagen que no dice cuánto ocupa: su línea son 15 bits y el cierre de bloque, 24 más.
+#[test]
+fn end_of_image() {
+    let mut data = hex("26ae002002");
+    data.extend(b" EI Q");
+    let p = Params { k: -1, columns: 8, rows: 1, ..Params::default() };
+    let (whole, ends, _) = ccitt::end(&data, &p);
+    assert_eq!((whole, ends), (true, [2, 5]));
+    assert!(!ccitt::end(&data[..1], &p).0);
+}
+
 #[test]
 fn known_g4_white_black() {
     // Flujos G4 de Pillow 16×2: negro fax = muestra 1.

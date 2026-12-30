@@ -46,7 +46,7 @@ pub(crate) fn covers(path: &Path, ctm: &Matrix, area: IRect) -> bool {
 /// Flujo del mosaico, espacio en que se instala y, sin color propio, el que le toca.
 type TilingKey = (u32, [u64; 6], Option<[u32; 3]>);
 /// Textura de un periodo: flujo, lados y color.
-type PeriodKey = (u32, usize, usize, Option<[u32; 3]>);
+type PeriodKey = (u32, usize, usize, Option<[u32; 3]>, bool);
 /// Dentro de cuántas máscaras suaves puede estar la de una máscara: dibujarlas es recursivo.
 pub(crate) const MAX_MASKS: usize = 32;
 /// Hasta dónde se mira alrededor de una textura.

@@ -583,3 +583,49 @@ Seis rondas de lecturas independientes, y cada hallazgo repetido con su PDF: 48 
 - **Se queda**: el Gigapixel tarda 2,4 s en vez de 1,9 desde que la tercera vuelta del Abismo cambió el reparto del inflado (gasta 20 MB menos); queda para la 0.1.7. El umbral de lo enorme en `hair.rs` es más bajo con bandas de 16 filas (no empeora nada de lo medido); una página que se llena de franjas de
   medio píxel con modos de mezcla tarda 1,5 s en vez de 0,1, y sale mucho mejor; y una línea de grosor 0 con una matriz que estira más un eje que el otro no
   sale de 1 px, que ya pasaba.
+
+## 0.1.7: las reglas del 30-12-2026
+
+La nota pasa a ser media(Monstruos, Interactividad, Estabilidad, Conformidad) × Corrientes × Texto × PDFs reales. El tiempo ya no puntúa (hay un tope por
+prueba) y el Abismo pide 1.000 ms, que ya cumplíamos con 348: el trabajo de velocidad que había en ramas para esta versión no suma nada y se queda fuera.
+Lo que vale es no perder ni una página de Texto (0,56 puntos cada una), ni una prueba de Conformidad (0,10), y el parecido de los monstruos.
+
+- **Fuentes que mienten**: una incrustada que se llama Symbol usa su propia codificación, no la de Symbol; y una no simbólica sin fuente dentro ni
+  `/Encoding` va con StandardEncoding, no con la del sustituto.
+- **Códigos sin letra**: `notdefchar` y `notdefrange` de los CMaps, que se leían y se tiraban. El código que no está en ningún rango cae en el CID que digan.
+- **Mosaico en un grupo knockout** (§11.4.6): lo que quita de debajo depende de la forma, no de la opacidad. Con miles de casillas se pinta con una textura, y de
+  una textura translúcida no se puede saber qué parte es forma. Se dibuja otra vez sin opacidades y su alfa es la forma. Solo si hace falta.
+- **Capas en las apariencias**: `/OC` también puede ir en el flujo de la apariencia, no solo en la anotación.
+- **Fin de una imagen CCITT dentro del contenido**: se buscaba `EI` y los datos pueden llevarlo. Ahora dice dónde acaba el propio descodificador.
+- **`type3_modo` se deja mal a propósito**: la prueba pide que el modo de fusión de fuera no llegue al glifo Type 3. Hacerlo así rompe dos páginas de la
+  colección de pdf.js (`issue5421` y `type3_advance`), que pesan más, y la norma se lee mejor como lo hacemos (la propia arena tiene la duda abierta).
+
+### Fundir punto a punto los grupos repetidos
+
+El Fractal y el Infinito meten grupos aislados unos dentro de otros hasta sumar cientos de miles, con modos como Multiply o Difference. Cada grupo se guarda como
+una textura de medias, y ahí está el error: **fundir medias no es la media de lo fundido**. Con rayas más finas que el píxel, multiplicar
+una textura gris por sí misma da negro, y punto a punto da rayas. El `dif` del Fractal era de 2,4 por eso, con cualquier resolución de la textura.
+
+Ahora la copia de más afuera se dibuja con hasta 32 × 32 puntos por píxel, las texturas de dentro guardan puntos y se leen sin filtrar, y solo se promedia al
+final. Entra cuando el contenido lo pide: grupos repetidos más de 256 veces y algún modo no lineal.
+
+| `dif` (504 px, frente a 32 puntos de la referencia) | 0.1.6 | 0.1.7 |
+|---|---:|---:|
+| Fractal | 2,415 | 0,432 |
+| Infinito, portada / al azar / honda | 1,277 / 0,974 / 0,630 | 0,282 / 0,225 / 0,142 |
+
+La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0,31.
+
+- **Cuántos puntos**: se dibuja primero con 8 × 8, que sale barato y dice lo que cuesta de verdad, y luego con los más que quepan en un presupuesto aparte.
+  Cuenta trabajo, no tiempo. Estimarlo sin probar se quedaba corto o largo por diez.
+- **Leer justo en el centro engaña** cuando la escala es ½: el punto cae siempre en el mismo borde de dos muestras y gana una. Cada lectura se corre a lo
+  sumo 1/64 de muestra, siempre igual para el mismo sitio. Con 1/8 o más el ruido sube (0,470 y 0,565 en el Fractal).
+- **Las máscaras suaves** se dibujan solo donde se usan, y ahí cuatro veces más gruesas: son degradados.
+- Difference, Exclusion, Luminosity y Color tienen fórmula directa en premultiplicado: dos divisiones menos por punto.
+- **Cuesta** unos 11 s en el Fractal en un M2 (antes 2), con un tope de 90.
+
+### Tiras de imagen de menos de un píxel
+
+En un PDF sorpresa de la arena perdíamos dos páginas por un logotipo cortado en 4.488 imágenes de 0,12 px de alto. MuPDF, PDFium, Poppler y PDFKit llenan
+entero el píxel que toca cada una, que es la regla de §10.7.4; nosotros, la parte exacta, y las letras salían a la mitad de grosor. Ahora una imagen derecha de menos de
+un píxel de ancho o de alto llena los píxeles que toca. Solo eso: las de más de un píxel siguen con su borde exacto, y dentro de las texturas no se aplica.

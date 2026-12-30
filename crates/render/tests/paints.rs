@@ -339,6 +339,20 @@ fn inline_images() {
     assert_eq!(inline("/W 2 /H 2 /IM true /D [1 0]", &[0x40, 0x80]), [WHITE, [0; 3], [0; 3], WHITE]);
 }
 
+/// Tiras de imagen de menos de un píxel: llenan los que tocan, derechas o giradas un cuarto de vuelta.
+#[test]
+fn thin_images_fill_their_pixels() {
+    for (cm, at, clear) in [
+        ("40 0 0 .12 30 49.3", (50, 50), (50, 49)),
+        ("40 0 0 -.12 30 49.3", (50, 50), (50, 49)),
+        ("0 40 -.12 0 50.6 30", (50, 50), (49, 50)),
+        (".2 0 0 .2 50.3 49.3", (50, 50), (51, 50)),
+    ] {
+        let p = draw("", format!("q {cm} cm BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID 00> EI Q"), &[]);
+        assert_eq!((p.at(at.0, at.1), p.at(clear.0, clear.1)), ([0; 3], WHITE), "{cm}");
+    }
+}
+
 /// Una imagen grande con Flate se lee en flujo; tiene que dar lo mismo que sin comprimir, con cualquier predictor.
 #[test]
 fn streamed_equals_whole() {

@@ -3,16 +3,16 @@
 Motor PDF propio en Rust para competir en [PDF Arena](https://github.com/devruso-php-caca/pdf-arena). Sin MuPDF, PDFium
 ni otros motores. Documentación y comentarios en español; identificadores en inglés.
 
-**Objetivo**: corrección total (R 16/16, C 101/101, E 152/152, P 320/320, D 3.224/3.224) y la mejor Interactividad, que desde
-el 25-12-2026 es 3/4 PDFs corrientes de internet (pasar, abrir y ampliar) y 1/4 pergamino y Abismo; después, más fidelidad que
-nadie. Un caso perdido de C, E o P cuesta más que toda la fidelidad que queda por ganar. Metas
-internas: 16 sesiones en < 3 s y < 500 MB en un M1 Pro.
+**Objetivo**: la nota de la arena, que desde el 30-12-2026 es media(Monstruos, Interactividad, Estabilidad, Conformidad) × Corrientes × Texto × PDFs
+reales. El tiempo no puntúa: solo hay topes. Una página de Texto vale 0,56 puntos, una de Corrientes 0,25, una prueba de Conformidad 0,10, y bajar
+en 0,1 el `dif` de un monstruo, 0,01. Primero no perder ninguna página, después el parecido. Metas internas: 16 sesiones por debajo de 30 s y
+de 1 GB en un M1 Pro.
 
 ## Dónde está cada cosa
 - `ARCHITECTURE.md`: módulos, contratos, reglas numéricas. **Léelo antes de escribir código.**
 - `ROADMAP.md`: carriles y criterios. `STATUS.md`: estado comprobado. `DECISIONS.md`: qué se decidió y por qué.
-- `~/Projects/pdf-arena-ref/` (fuera de git): `arena/` (copia de la arena; **no la modifiques**), `arena2/` (las reglas nuevas y los PDFs de internet; igual), `arena/out/` (corpus y
-  respuestas, semilla local 714203), `h1st0ry/` (el líder, MIT/Apache) y `dossiers/*.md`: el análisis ya hecho. Lee solo
+- `~/Projects/pdf-arena-ref/` (fuera de git): `arena/` (copia de la arena; **no la modifiques**), `arena2/` (los PDFs de internet; igual), `arena3/` (las reglas del 30-12 y sus casos,
+  semilla 344430630; igual), `arena/out/` (corpus y respuestas, semilla local 714203), `h1st0ry/` (el líder, MIT/Apache) y `dossiers/*.md`: el análisis ya hecho. Lee solo
   el dosier que cite tu encargo; no releas las fuentes de la arena.
 
 ## Reglas

@@ -820,7 +820,7 @@ impl Interp<'_> {
 
     fn draw_image(&mut self, dict: &Arc<Dict>, data: Data, res: &Dict) -> Result<()> {
         self.budget.work(100)?;
-        let ctm = self.gs.ctm;
+        let ctm = if self.tape.direct { whole(self.gs.ctm) } else { self.gs.ctm };
         let unit = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
         let place = Place { ctm, area: self.visible() };
         if self.layers_hidden() || unit.transform(&ctm).pixels(place.area).is_empty() {
@@ -1636,6 +1636,28 @@ impl Loader<'_> {
             alpha: None,
             reduced: None,
         })
+    }
+}
+
+/// Una imagen derecha de menos de un píxel de ancho o de alto llena los píxeles que toca (§10.7.4), como en los motores
+/// maduros: hay programas que cortan un dibujo en miles de tiras así.
+fn whole(m: Matrix) -> Matrix {
+    let axis = |size: f64, at: f64| {
+        if size == 0.0 || size.abs() >= 1.0 {
+            return (size, at);
+        }
+        let (lo, hi) = (at.min(at + size), at.max(at + size));
+        let (lo, hi) = ((lo + 1e-3).floor().min(lo), (hi - 1e-3).ceil().max(hi));
+        if size > 0.0 { (hi - lo, lo) } else { (lo - hi, hi) }
+    };
+    if m.b == 0.0 && m.c == 0.0 {
+        let ((a, e), (d, f)) = (axis(m.a, m.e), axis(m.d, m.f));
+        Matrix { a, d, e, f, ..m }
+    } else if m.a == 0.0 && m.d == 0.0 {
+        let ((c, e), (b, f)) = (axis(m.c, m.e), axis(m.b, m.f));
+        Matrix { b, c, e, f, ..m }
+    } else {
+        m
     }
 }
 

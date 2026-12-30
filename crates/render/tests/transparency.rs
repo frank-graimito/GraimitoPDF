@@ -554,10 +554,12 @@ fn knockout_translucent_pattern() {
 fn knockout_pattern_matches_its_ink() {
     let ink = "/H gs 0 0 1 rg 0 0 1 RG";
     let stencil = "q 60 0 0 60 20 20 cm BI /W 2 /H 2 /IM true /BPC 1 /F /AHx ID 4080> EI Q";
+    let mask = stream("/Subtype /Image /Width 2 /Height 2 /ImageMask true /BitsPerComponent 1", "\x40\x40");
     let square = "20.4 20.4 60.3 60.3 re f";
     for (side, figure, subgroup) in [
         (1.0, stencil, false),
         (30.0, stencil, false),
+        (1.0, "q 60 0 0 60 20 20 cm /S Do Q", false),
         (1.0, "BT /F 9 Tf 25 50 Td (HMHMHM) Tj ET", false),
         (1.0, "BT /F 60 Tf 5 20 Td (HM) Tj ET", false),
         (1.0, "4 w BT 1 Tr /F 60 Tf 5 20 Td (HM) Tj ET", false),
@@ -574,7 +576,7 @@ fn knockout_pattern_matches_its_ink() {
         );
         let page = |color: &str| {
             let res = format!(
-                "/Resources << {STATES} /Pattern << /P 6 0 R >> /XObject << /G 7 0 R >> \
+                "/Resources << {STATES} /Pattern << /P 6 0 R >> /XObject << /G 7 0 R /S 8 0 R >> \
                  /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
             );
             let inner = format!("{color} {figure}");
@@ -585,7 +587,7 @@ fn knockout_pattern_matches_its_ink() {
             let doc = pdf(
                 "/Resources << /XObject << /K 5 0 R >> >>",
                 "1 0 0 rg 0 0 100 100 re f /K Do",
-                &[knockout, cell.clone(), group],
+                &[knockout, cell.clone(), group, mask.clone()],
             );
             render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: None }).unwrap()
         };

@@ -592,11 +592,15 @@ Lo que vale es no perder ni una página de Texto (0,56 puntos cada una), ni una 
 
 - **Fuentes que mienten**: una incrustada que se llama Symbol usa su propia codificación, no la de Symbol; y una no simbólica sin fuente dentro ni
   `/Encoding` va con StandardEncoding, no con la del sustituto.
-- **Códigos sin letra**: `notdefchar` y `notdefrange` de los CMaps, que se leían y se tiraban. El código que no está en ningún rango cae en el CID que digan.
+- **Códigos sin letra**: `notdefchar` y `notdefrange` de los CMaps, que se leían y se tiraban. El código que no está en ningún rango cae en el CID que digan,
+  y el CID que la fuente no trae, en su glifo 0 y no en el glifo que lleve ese número.
+- **Puntos en las esquinas**: en una línea de puntos (rayas de largo 0), el que caía justo en un vértice se perdía por redondeo.
 - **Mosaico en un grupo knockout** (§11.4.6): lo que quita de debajo depende de la forma, no de la opacidad. Con miles de casillas se pinta con una textura, y de
-  una textura translúcida no se puede saber qué parte es forma. Se dibuja otra vez sin opacidades y su alfa es la forma. Solo si hace falta.
+  una textura translúcida no se puede saber qué parte es forma. Se dibuja otra vez sin opacidades y su alfa es la forma. Solo si hace falta, y con su propio cupo de memoria:
+  con el de las pinturas, una página de seis mosaicos grandes se perdía.
 - **Capas en las apariencias**: `/OC` también puede ir en el flujo de la apariencia, no solo en la anotación.
-- **Fin de una imagen CCITT dentro del contenido**: se buscaba `EI` y los datos pueden llevarlo. Ahora dice dónde acaba el propio descodificador.
+- **Fin de una imagen CCITT dentro del contenido**: se buscaba `EI` y los datos pueden llevarlo. Ahora dice dónde acaba el propio descodificador,
+  que se para en la primera línea rota: buscando la siguiente se tragaba lo que venía detrás, hasta otra imagen.
 - **`type3_modo` se deja mal a propósito**: la prueba pide que el modo de fusión de fuera no llegue al glifo Type 3. Hacerlo así rompe dos páginas de la
   colección de pdf.js (`issue5421` y `type3_advance`), que pesan más, y la norma se lee mejor como lo hacemos (la propia arena tiene la duda abierta).
 
@@ -616,8 +620,12 @@ final. Entra cuando el contenido lo pide: grupos repetidos más de 256 veces y a
 
 La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0,31.
 
-- **Cuántos puntos**: se dibuja primero con 8 × 8, que sale barato y dice lo que cuesta de verdad, y luego con los más que quepan en un presupuesto aparte.
-  Cuenta trabajo, no tiempo. Estimarlo sin probar se quedaba corto o largo por diez.
+- **Cuántos puntos**: se dibuja primero con 8 × 8, que sale barato y dice lo que cuesta de verdad, y luego con los más que quepan. Cuenta trabajo, no tiempo.
+  Estimarlo sin probar se quedaba corto o largo por diez.
+- **No puede costar una página**: la primera versión perdía páginas que la 0.1.6 dibujaba (2.400 iconos con grupos, copias anidadas que no caben). Ahora es un
+  intento: lleva presupuesto y memoria aparte, no deja nada detrás y, si no cabe o no hay ningún modo no lineal, el grupo va como siempre. Los que ocupan menos
+  de 1/16 de la página ni lo intentan: pueden ser miles.
+- **Trazos de grosor 0**: miden un píxel a cualquier escala, así que su textura solo vale para copias de tamaño parecido.
 - **Leer justo en el centro engaña** cuando la escala es ½: el punto cae siempre en el mismo borde de dos muestras y gana una. Cada lectura se corre a lo
   sumo 1/64 de muestra, siempre igual para el mismo sitio. Con 1/8 o más el ruido sube (0,470 y 0,565 en el Fractal).
 - **Las máscaras suaves** se dibujan solo donde se usan, y ahí cuatro veces más gruesas: son degradados.
@@ -628,4 +636,4 @@ La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0
 
 En un PDF sorpresa de la arena perdíamos dos páginas por un logotipo cortado en 4.488 imágenes de 0,12 px de alto. MuPDF, PDFium, Poppler y PDFKit llenan
 entero el píxel que toca cada una, que es la regla de §10.7.4; nosotros, la parte exacta, y las letras salían a la mitad de grosor. Ahora una imagen derecha de menos de
-un píxel de ancho o de alto llena los píxeles que toca. Solo eso: las de más de un píxel siguen con su borde exacto, y dentro de las texturas no se aplica.
+un píxel de ancho o de alto llena los píxeles que toca. Solo eso: las de más de un píxel siguen con su borde exacto, y ni dentro de las texturas ni en las letras Type 3 se aplica.

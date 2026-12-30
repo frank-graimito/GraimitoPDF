@@ -365,6 +365,25 @@ fn closed_circle() {
     }
 }
 
+/// Una línea quebrada de puntos los pinta todos con cualquier fase: el redondeo no se salta los que caen tras una esquina.
+#[test]
+fn dots_survive_the_corners() {
+    let corners = [(3.0, 3.0), (10.0, 8.0), (17.0, 4.0), (24.0, 9.0), (29.0, 20.0)];
+    let mut p = Path::new();
+    p.move_to(pt(3.0, 3.0));
+    corners[1..].iter().for_each(|&(x, y)| p.line_to(pt(x, y)));
+    let len: f64 = corners.windows(2).map(|w| f64::hypot(w[1].0 - w[0].0, w[1].1 - w[0].1)).sum();
+    for (cap, one) in [(Cap::Round, std::f64::consts::PI * 0.5625), (Cap::Square, 2.25)] {
+        for i in 1..200 {
+            let phase = i as f64 * 4.3 / 200.0;
+            let s = StrokeStyle { width: 1.5, cap, dash: [0.0, 4.3].into(), phase, ..Default::default() };
+            let n = ((len + phase) / 4.3).floor();
+            let ink = total(&stroke(&p, &s, &Matrix::IDENTITY, AREA).unwrap());
+            assert!((ink - n * one).abs() < 0.05, "{cap:?} con fase {phase}: {ink} y no {}", n * one);
+        }
+    }
+}
+
 #[test]
 fn dashes_below_the_pixel() {
     let id = Matrix::IDENTITY;

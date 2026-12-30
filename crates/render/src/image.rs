@@ -1643,7 +1643,7 @@ impl Loader<'_> {
 /// maduros: hay programas que cortan un dibujo en miles de tiras así.
 fn whole(m: Matrix) -> Matrix {
     let axis = |size: f64, at: f64| {
-        if size == 0.0 || size.abs() >= 1.0 {
+        if !(size.abs() > 0.0 && size.abs() < 1.0) {
             return (size, at);
         }
         let (lo, hi) = (at.min(at + size), at.max(at + size));

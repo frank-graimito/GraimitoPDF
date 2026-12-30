@@ -1,11 +1,12 @@
 # Estado de GraimitoPDF
-- **Medida oficial** (v0.1.6, 28-12-2026, M1 Pro de 32 GB, semilla 106618008): **99,835 %**, primera al medirla y tercera esa mañana (PelicanoPDF 0.6.1 99,863,
-  emiPDF 1.1.0 99,844, Tizona 0.1.3 99,784, H1st0ry 0.1.13 99,708). R 16/16, C 101/101, E 199/199, P 320/320, D 3.220/3.220, Interactividad 99,72 y Fidelidad 99,455,
-  la mejor. Las 16 sesiones suman 15,06 s, con un máximo de 585 MB y una suma de `dif` de 1,220 (la 0.1.5: 99,666 %, 12,75 s, 818 MB y 1,145, con otra semilla).
-  Lo que falta, según sus números: gigante 0,962 (348 ms; pide 300), `pasar` 0,998 (cuatro páginas), `abrir` y `ampliar` 1,000; en `dif`, Babel 0,291 y 0,263 y Ovillo 0,159.
-- **Fecha**: 28-12-2026. Rama `main`.
-- **Hito**: versión 0.1.6: los hilos libres ayudan al que interpreta la página, bandas de 16 filas, y tono exacto en los dientes más finos que
-  el píxel (`DECISIONS.md`, desde «Páginas corrientes: los hilos libres ayudan»). La 0.1.5 fue la de la raya pintada dos veces y la 0.1.4, la de la entrada hostil.
+- **Medida oficial** (v0.1.6, vuelta a medir el 30-12-2026 con las reglas nuevas, M1 Pro de 32 GB): **97,809 %**, segunda (emiPDF 1.2.0 97,918, Tizona 0.1.3
+  97,790, H1st0ry 0.1.13 97,205, Nova 0.6.0 96,868). Texto 175/177, Conformidad 235/239, Estabilidad 277/277, Corrientes 408/408, PDFs reales 99,856, Monstruos
+  98,072 e Interactividad 99,880. Con las reglas del 28-12 era un 99,835 %.
+- **Fecha**: 30-12-2026. Rama `main`.
+- **Hito**: versión 0.1.7: las dos páginas de Texto y tres de las cuatro pruebas de Conformidad que faltaban, los grupos repetidos fundidos punto a punto y las tiras
+  de imagen de menos de un píxel (`DECISIONS.md`, «0.1.7: las reglas del 30-12-2026»).
+- **La 0.1.7, medida aquí** (M2 de 8 GB, casos de la arena en 3e543aaf, semilla 344430630): Texto @T@, Conformidad @C@, Estabilidad @E@, Corrientes @P@.
+  Con otras dos semillas: @S@.
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
 - **Corrección** (reglas de la arena en 677daf0, semilla oficial 344430630): C 101/101, E 152/152, P 320/320 y D 3.216 de las 3.216 páginas que los
@@ -79,6 +80,6 @@
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.
-- **Próxima acción** (0.1.7): el gigante por debajo de 300 ms, el Ovillo más deprisa, el tono de los guiones que se cruzan y las líneas de grosor 0 con
-  una matriz desigual. También el ruido del repaso por muestras donde se superponen dos marañas de líneas, y el Gigapixel, que ha perdido medio segundo.
+- **Próxima acción**: lo que diga la medida oficial de la 0.1.7. Quedan `type3_modo` (se falla a propósito) y el parecido del Fractal, el Infinito, Babel y el Ovillo.
+  Las ramas de velocidad que se empezaron para la 0.1.7 no puntúan con las reglas nuevas y no se integran.
 - **Sin hacer**: fuentes CMYK directas dentro de grupos.

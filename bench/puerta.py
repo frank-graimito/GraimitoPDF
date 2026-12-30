@@ -201,8 +201,10 @@ def medir_p(binario, patron, breve):
     paginas = indice['paginas']
     ids = [i for i in range(len(paginas)) if casa(f'p{i:02d}', patron) or casa(str(i), patron)]
 
+    entera = 'pagina' in paginas_corrientes.dibujar.__code__.co_varnames  # la arena del 28-12: también lleva su límite
+
     def uno(i):
-        clase, dif, _ = paginas_corrientes.dibujar('lector', i, paginas[i]['umbral'], corpus)
+        clase, dif = paginas_corrientes.dibujar('lector', i, paginas[i] if entera else paginas[i]['umbral'], corpus)[:2]
         return i, {'clase': clase, 'dif': dif, 'umbral': paginas[i]['umbral']}
 
     casos = {}

@@ -1021,8 +1021,10 @@ impl Dash {
         Some(Dash { period, phase, on, joined, alpha: (paint / period).min(1.0), cap: style.cap, metric })
     }
 
-    /// Primer tramo unido que acaba en `x` o después, como (periodo, índice).
+    /// Primer tramo unido que acaba en `x` o después, como (periodo, índice). `x` puede ser el principio de un guion con la fase
+    /// restada y vuelta a sumar: sin margen para ese redondeo se salta los de longitud cero, que son los puntos.
     fn find(&self, x: f64) -> (i64, usize) {
+        let x = x - x.abs() * 1e-12;
         let k = ((x - self.joined[0].0) / self.period).floor() as i64;
         for k in [k.saturating_sub(1), k] {
             let j = self.joined.partition_point(|iv| iv.1 + k as f64 * self.period < x);

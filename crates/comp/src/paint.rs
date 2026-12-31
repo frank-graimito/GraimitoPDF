@@ -41,7 +41,7 @@ impl Layer {
         }
     }
 
-    /// Una fila de 64 muestras en una capa RGB simple. Las máscaras de cobertura entera y parcial
+    /// Una fila de 64 muestras en una capa simple. Las máscaras de cobertura entera y parcial
     /// son disjuntas. Es la misma operación Normal que en `paint`, sin descomponer los bits en tramos.
     pub fn paint_samples(&mut self, row: usize, color: Rgba, alpha: f32, full: u64, tint: u64, value: f32) {
         debug_assert!(self.plain(Mode::Normal) && self.tracker.is_none() && self.area.width() == 64);
@@ -298,7 +298,7 @@ pub struct Direct<'a> {
 
 impl<'a> Direct<'a> {
     /// `area` es la caja de la figura, dentro de la banda. `None`, sin tocar nada, si lo que hay debajo no es de un
-    /// solo color o la capa no es una banda RGB corriente.
+    /// solo color o la capa no es una banda corriente.
     pub fn new(
         layer: &mut Layer,
         out: &'a mut [u8],
@@ -366,7 +366,7 @@ impl<'a> Direct<'a> {
 /// de la banda, con el papel en blanco) lo que saldría de componerla sobre lo que la capa tiene debajo: las mismas
 /// cuentas, sin escribir la capa ni apuntar bordes. Quien llama garantiza que nada más pinta después en sus
 /// píxeles, y al final resuelve con [`super::resolve_over_paper`]. `false`, sin pintar, si la capa no es una banda
-/// RGB corriente.
+/// corriente.
 pub fn paint_last(layer: &mut Layer, out: &mut [u8], figure: &Coverage, color: Rgba, alpha: f32) -> Result<bool> {
     let len = layer.pixels.len();
     if !layer.plain(Mode::Normal) || layer.due || out.len() != 3 * len {

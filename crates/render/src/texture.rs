@@ -95,10 +95,10 @@ impl Texture {
             }
             let mut out = parts[b].lock().unwrap_or_else(PoisonError::into_inner);
             if fine == 1 {
-                return store(&layers[0], covers.first(), &mut out);
+                return Ok(store(&layers[0], covers.first(), &mut out));
             }
             let mut band = try_vec(w * area.height(), [0u16; 4])?;
-            let found = store(&layers[0], covers.first(), &mut band)?;
+            let found = store(&layers[0], covers.first(), &mut band);
             average(&band, w, fine, &mut out);
             Ok(found)
         });
@@ -121,7 +121,7 @@ impl Texture {
 
 /// Guarda en 16 bits lo dibujado en `layer`. `cover`, si está, tendría que ser opaca entera: donde no lo es, cada muestra
 /// recupera lo que le falta. Devuelve la suma de las muestras y si son todas opacas.
-fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> Result<([f64; 4], bool)> {
+fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> ([f64; 4], bool) {
     let full = [(Some([1.0; 4]), &[][..])];
     let covers = cover.map(Layer::blocks).into_iter().flatten().chain(full.into_iter().cycle());
     let mut sum = [0f64; 4];
@@ -142,7 +142,7 @@ fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> Resu
         opaque &= few[3] == u16::MAX as u32 * block.len() as u32;
         sum = std::array::from_fn(|c| sum[c] + few[c] as f64);
     }
-    Ok((sum, opaque))
+    (sum, opaque)
 }
 
 fn narrow(p: &Rgba) -> [u16; 4] {
@@ -513,7 +513,8 @@ impl Strips {
         self.work.work(work.used().1)?;
         px.try_reserve(area.width() * area.height()).map_err(|_| Error::Limit("memoria"))?;
         px.resize(area.width() * area.height(), [0; 4]);
-        store(&layers[0], covers.first(), px).map(|_| ())
+        store(&layers[0], covers.first(), px);
+        Ok(())
     }
 }
 

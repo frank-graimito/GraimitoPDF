@@ -73,10 +73,8 @@ impl Mode {
         }
     }
 
-    // Para los modos no separables solo se usa con el complemento de K (§11.3.5.3).
-    pub(crate) fn channel(self, b: f32, s: f32) -> f32 {
+    fn channel(self, b: f32, s: f32) -> f32 {
         match self {
-            Self::Normal | Self::Luminosity => s,
             Self::Multiply => b * s,
             Self::Screen => b + s - b * s,
             Self::Overlay => hard_light(s, b),
@@ -112,7 +110,8 @@ impl Mode {
             }
             Self::Difference => (b - s).abs(),
             Self::Exclusion => b + s - 2. * b * s,
-            Self::Hue | Self::Saturation | Self::Color => b,
+            // Normal; los no separables no llegan aquí.
+            _ => s,
         }
     }
 }

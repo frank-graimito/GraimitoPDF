@@ -427,7 +427,7 @@ impl Layer {
         }
     }
 
-    /// Sustituye un píxel de una capa RGB sin forma (la de la banda) por un valor ya compuesto.
+    /// Sustituye un píxel de una capa sin forma (la de la banda) por un valor ya compuesto.
     pub fn set(&mut self, x: i32, y: i32, rgba: Rgba) {
         let a = self.area;
         if self.shape.is_empty() && x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1 {

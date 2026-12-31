@@ -640,3 +640,33 @@ La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0
 En un PDF sorpresa de la arena perdíamos dos páginas por un logotipo cortado en 4.488 imágenes de 0,12 px de alto. MuPDF, PDFium, Poppler y PDFKit llenan
 entero el píxel que toca cada una, que es la regla de §10.7.4; nosotros, la parte exacta, y las letras salían a la mitad de grosor. Ahora una imagen derecha de menos de
 un píxel de ancho o de alto llena los píxeles que toca. Solo eso: las de más de un píxel siguen con su borde exacto, y ni dentro de las texturas ni en las letras Type 3 se aplica.
+
+## 0.1.8: lo que perdió la 0.1.7 (31-12-2026)
+
+La 0.1.7 midió 99,345, sexta. Perdía seis pruebas de Conformidad de las 114 nuevas y una página de un PDF sorpresa.
+
+### Los grupos en CMYK se funden en RGB
+
+La página sorpresa es una foto gris en RGB con un degradado cian encima, en Multiply, dentro de una página con grupo `/DeviceCMYK`. Pasábamos la foto a tintas,
+fundíamos ahí y al volver sumábamos cian y negro (§10.4.2.3): los oscuros salían azules. Se probaron tres maneras en las 57 páginas reales, de 1.600 documentos, en
+que cambia algo:
+
+| Distancia media a | MuPDF | PDFium | Poppler | PDFKit | el más cercano |
+|---|---:|---:|---:|---:|---:|
+| Tintas, sumando el negro (0.1.7) | 4,28 | 5,23 | 7,13 | 7,40 | 4,28 |
+| Tintas, multiplicando por el negro | 3,92 | 5,23 | 7,24 | 7,34 | 4,20 |
+| **En RGB** | **3,91** | **5,00** | **7,08** | **7,28** | **4,10** |
+
+La norma pide fundir en el espacio del grupo, pero lo nuestro tampoco lo era: las pinturas ya llegaban convertidas a RGB y el reparto en tintas era inventado.
+La segunda arregla la foto y estropea otra página (de 7,3 a 11,8). La de la foto pasa de 14,5 a 6,4, con los jueces a entre 5 y 8 unos de otros. Se quita el modo por tintas del compositor, unas 290
+líneas menos, y en las demás páginas no cambia ni un byte.
+
+### Más de lo mismo
+
+- **Letras de un mismo objeto de texto** (/TK, §9.3.8): si una cadena translúcida pisa a otra anterior del mismo BT…ET, el objeto entero va en un grupo knockout.
+  Se decide al llegar a ET, así que el texto corriente no paga nada.
+- **Un recorte que contiene la figura no se aplica**: cobertura por cobertura dejaba a un cuarto un borde que valía la mitad.
+- **Fax mixto (K > 0) sin fines de línea**: el bit que dice el tipo de fila está siempre.
+- **Un comentario de cientos de megas** se salta sin guardarlo.
+- **Funciones muestreadas de muchas entradas**: las 2^16 esquinas se recorrían calculando cada una desde cero. De 16 en 16, veinte mil colores de
+  dieciséis tintas pasan de agotar los 30 s a dibujarse en 7.

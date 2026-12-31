@@ -87,4 +87,4 @@
   los tramos largos mirados son tablas de las normas.
 - **Próxima acción**: lo que diga la medida oficial de la 0.1.7. Cobrar el `DeviceN` que gasta 30 s. Quedan `type3_modo` (se falla a propósito) y el parecido del Fractal, el Infinito, Babel y el Ovillo.
   Las ramas de velocidad que se empezaron para la 0.1.7 no puntúan con las reglas nuevas y no se integran.
-- **Sin hacer**: fuentes CMYK directas dentro de grupos.
+- **Sin hacer**: fundir por tintas los grupos DeviceCMYK; van en RGB («0.1.8» en `DECISIONS.md`).

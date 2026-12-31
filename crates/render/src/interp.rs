@@ -144,7 +144,9 @@ impl Clip {
     /// ¿Es exactamente su caja?
     fn square(&self) -> bool {
         let m = &self.ctm;
-        (m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0)
+        // Se mira en cada figura: de un trazado largo, ni la caja.
+        self.path.len() <= 6
+            && (m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0)
             && crate::group::rectangle(&self.path, &self.path.bounds())
     }
 
@@ -687,17 +689,21 @@ impl<'a> Interp<'a> {
     /// de píxel recortado a sí mismo quedaría 1/625. El que heredó el formulario se queda: véase `repeat.rs`.
     fn cutting(&self, area: &gr_base::Rect) -> Option<u32> {
         const NEAR: f64 = 1e-6;
+        const DEEP: usize = 64;
         let outer = self.floor.checked_sub(1).and_then(|i| self.stack.get(i)?.clip);
         let mut at = self.gs.clip;
-        while at != outer
-            && let Some(c) = at.and_then(|i| self.tape.clips.get(i as usize))
-            && let b = c.bounds
-            && b.x0 <= area.x0 + NEAR
-            && b.y0 <= area.y0 + NEAR
-            && b.x1 >= area.x1 - NEAR
-            && b.y1 >= area.y1 - NEAR
-            && c.square()
-        {
+        if self.fx.tiled {
+            return at; // `tile::joined` deshace en los bordes lo que quitan los dos
+        }
+        // Con tope: cada figura de una página con miles de recortes anidados los recorrería todos.
+        for _ in 0..DEEP {
+            let Some(c) = at.filter(|_| at != outer).and_then(|i| self.tape.clips.get(i as usize)) else { break };
+            let b = c.bounds;
+            let inside =
+                b.x0 <= area.x0 + NEAR && b.y0 <= area.y0 + NEAR && b.x1 >= area.x1 - NEAR && b.y1 >= area.y1 - NEAR;
+            if !inside || !c.square() {
+                break;
+            }
             at = c.parent;
         }
         at
@@ -863,6 +869,7 @@ impl<'a> Interp<'a> {
                     self.stream(s, None, res, &mut rd).and_then(|()| self.finish_reading(&mut rd, res))
                 }
             };
+            let r = r.and_then(|()| self.knock_out()); // un objeto de texto sin `ET` acaba con su contenido
             self.end_group(g);
             r
         });

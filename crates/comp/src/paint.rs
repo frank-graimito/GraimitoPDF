@@ -1,4 +1,4 @@
-use super::{BLOCK, Blend, Layer, Mode, Pixel, coverage, track};
+use super::{BLOCK, Blend, Layer, Mode, coverage, straight, track};
 use crate::mode::{lum, set_lum_to};
 use gr_base::{Coverage, IRect, Paint, Result, Rgba};
 
@@ -37,8 +37,7 @@ impl Layer {
         if self.plain(Mode::Normal) {
             over(&mut self.pixels[i], color.map(|c| c * coverage));
         } else {
-            let src = Pixel { rgba: color, k: 0. }.convert(None, self.space);
-            self.compose(i, src, coverage, coverage, Mode::Normal);
+            self.compose(i, color, coverage, coverage, Mode::Normal);
         }
     }
 
@@ -51,7 +50,7 @@ impl Layer {
         // Todas las muestras a la vez: si eran iguales, lo siguen siendo.
         for (mask, a) in [(full, alpha), (tint, alpha * value)] {
             if mask == u64::MAX {
-                return self.wash(start..start + 64, Pixel { rgba: color.map(|v| v * a), k: 0. });
+                return self.wash(start..start + 64, color.map(|v| v * a));
             }
         }
         self.touch(start..start + 64);
@@ -90,19 +89,12 @@ impl Layer {
     }
 
     pub(super) fn plain(&self, mode: Mode) -> bool {
-        mode == Mode::Normal && !self.knockout && self.shape.is_empty() && self.space.is_none()
+        mode == Mode::Normal && !self.knockout && self.shape.is_empty()
     }
 
     /// Modos con forma cerrada en premultiplicado, válida para los cuatro canales y sin dividir por
-    /// alfa. `src` ya lleva cobertura y opacidad, y `inks`, que solo se mira en una capa CMYK, es su `k`. false: hace
-    /// falta [Layer::compose].
-    pub(super) fn closed(
-        &mut self,
-        start: usize,
-        mode: Mode,
-        src: impl Iterator<Item = Rgba> + Clone,
-        inks: impl Iterator<Item = f32>,
-    ) -> bool {
+    /// alfa. `src` ya lleva cobertura y opacidad. false: hace falta [Layer::compose].
+    pub(super) fn closed(&mut self, start: usize, mode: Mode, src: impl Iterator<Item = Rgba>) -> bool {
         #[inline(always)]
         fn each(dst: &mut [Rgba], src: impl Iterator<Item = Rgba>, both: impl Fn(f32, f32, f32, f32) -> f32) {
             for (d, s) in dst.iter_mut().zip(src) {
@@ -124,25 +116,6 @@ impl Layer {
         if self.knockout || !self.shape.is_empty() || !self.backdrop.is_empty() {
             return false;
         }
-        let both: fn(f32, f32, f32, f32) -> f32 = match mode {
-            Mode::Multiply => |b, s, _, _| b * s,
-            Mode::Screen => |b, s, ab, a| b * a + s * ab - b * s,
-            Mode::Darken => |b, s, ab, a| (b * a).min(s * ab),
-            Mode::Lighten => |b, s, ab, a| (b * a).max(s * ab),
-            // En CMYK su negro no se funde como los demás canales.
-            Mode::Difference | Mode::Exclusion | Mode::Luminosity | Mode::Color if self.space.is_none() => {
-                |_, _, _, _| 0.
-            }
-            _ => return false,
-        };
-        if self.space.is_some() {
-            // Antes que los demás canales, que cambian la alfa del fondo.
-            let below = self.black[start..].iter_mut().zip(&self.pixels[start..]);
-            for (((d, under), s), k) in below.zip(src.clone()).zip(inks) {
-                let (ab, a) = (under[3], s[3]);
-                *d = (1. - ab) * k + (1. - a) * *d + both(*d, k, ab, a);
-            }
-        }
         let dst = &mut self.pixels[start..];
         // Cada modo con su función, para que se resuelva al compilar.
         match mode {
@@ -153,39 +126,33 @@ impl Layer {
             Mode::Exclusion => each(dst, src, |b, s, ab, a| b * a + s * ab - 2. * b * s),
             Mode::Luminosity => whole(dst, src, |b, s| set_lum_to(rgb(b, s[3]), lum(rgb(s, b[3])), b[3] * s[3])),
             Mode::Color => whole(dst, src, |b, s| set_lum_to(rgb(s, b[3]), lum(rgb(b, s[3])), b[3] * s[3])),
-            _ => each(dst, src, |b, s, ab, a| (b * a).max(s * ab)),
+            Mode::Lighten => each(dst, src, |b, s, ab, a| (b * a).max(s * ab)),
+            _ => return false,
         }
         true
     }
 
     // src ya lleva su alfa intrínseca. Para una figura, la cobertura escala
     // tanto la forma como el color. Para un grupo ya está incluida en ambos.
-    pub(super) fn compose(&mut self, i: usize, mut src: Pixel, f: f32, factor: f32, mode: Mode) {
+    pub(super) fn compose(&mut self, i: usize, mut src: Rgba, f: f32, factor: f32, mode: Mode) {
         if let Some(v) = self.shape.get_mut(i) {
             *v = f + (1. - f) * *v;
         }
-        let a = src.rgba[3] * factor;
+        let a = src[3] * factor;
         let keep = 1. - if self.knockout { f } else { a };
         if mode != Mode::Normal && a > 0. {
             let b = self.base(i);
-            let ab = b.rgba[3];
+            let ab = b[3];
             if ab > 0. {
-                let intrinsic = src.rgba[3];
-                let mixed = mode.blend(b.straight(), src.straight());
-                for (v, c) in src.rgba[..3].iter_mut().zip(mixed) {
+                let intrinsic = src[3];
+                let mixed = mode.blend(straight(b), straight(src));
+                for (v, c) in src[..3].iter_mut().zip(mixed) {
                     *v = (1. - ab) * *v + ab * intrinsic * c;
-                }
-                if self.space.is_some() {
-                    let k = mode.channel((b.k / ab).clamp(0., 1.), (src.k / src.rgba[3]).clamp(0., 1.));
-                    src.k = (1. - ab) * src.k + ab * intrinsic * k;
                 }
             }
         }
-        for (d, s) in self.pixels[i].iter_mut().zip(src.rgba) {
+        for (d, s) in self.pixels[i].iter_mut().zip(src) {
             *d = s * factor + *d * keep;
-        }
-        if let Some(d) = self.black.get_mut(i) {
-            *d = src.k * factor + *d * keep;
         }
     }
 }
@@ -215,10 +182,7 @@ pub fn paint(
     let solid = source.solid();
     let plain = layer.plain(blend.mode);
     let simple = plain && blend.soft_mask.is_none();
-    let normal = blend.mode == Mode::Normal && !layer.knockout && layer.shape.is_empty() && blend.soft_mask.is_none();
     let alpha = blend.constant();
-    // Un color plano se convierte al espacio de la capa una vez por figura.
-    let ready = solid.map(|rgba| Pixel { rgba, k: 0. }.convert(None, layer.space));
     let opaque = simple && alpha == 1. && solid.is_none() && source.opaque();
     let mut samples = [[0.; 4]; 256];
     // En una figura estrecha cada fila son dos bordes y un interior de unos píxeles: se pide a la pintura una vez.
@@ -243,7 +207,7 @@ pub fn paint(
         }
         if simple && let Some(color) = solid {
             if p.is_none() && q.is_none() {
-                layer.wash(start..start + n, Pixel { rgba: color, k: 0. }.scale(alpha));
+                layer.wash(start..start + n, color.map(|v| v * alpha));
                 return Ok(());
             }
             layer.touch(start..start + n);
@@ -256,19 +220,6 @@ pub fn paint(
                 for (d, v) in dst.iter_mut().zip(p.or(q).unwrap_or_default()) {
                     over(d, color.map(|c| c * (alpha * v)));
                 }
-            }
-            return Ok(());
-        }
-        // Lo mismo en una capa CMYK: el color ya está convertido.
-        if normal && let Some(ink) = ready {
-            if p.is_none() && q.is_none() {
-                layer.wash(start..start + n, ink.scale(alpha));
-                return Ok(());
-            }
-            layer.touch(start..start + n);
-            for j in 0..n {
-                let coverage = p.map_or(1., |v| v[j]) * q.map_or(1., |v| v[j]);
-                layer.cover(start + j..start + j + 1, ink.scale(alpha * coverage));
             }
             return Ok(());
         }
@@ -309,8 +260,7 @@ pub fn paint(
                 let factor = blend.factor(x + j as i32, y);
                 rgba.map(|v| v * (factor * coverage))
             });
-            // Las tintas de una pintura están por convertir: en CMYK, píxel a píxel.
-            if layer.space.is_none() && layer.closed(start + offset, blend.mode, scaled, std::iter::empty()) {
+            if layer.closed(start + offset, blend.mode, scaled) {
                 continue;
             }
             let formed = !forms.is_empty() && source.shape(x + offset as i32, y, &mut forms[..row.len()]);
@@ -321,11 +271,10 @@ pub fn paint(
                 if plain {
                     over(&mut layer.pixels[start + j], rgba.map(|v| v * (factor * coverage)));
                 } else {
-                    let src = ready.unwrap_or_else(|| Pixel { rgba, k: 0. }.convert(None, layer.space));
                     let form = if formed { forms[i][3] } else { rgba[3] };
                     let shape = if solid.is_some() { coverage } else { coverage * form };
                     let f = if blend.shape_alpha { shape * factor } else { shape };
-                    layer.compose(start + j, src, f, factor * coverage, blend.mode);
+                    layer.compose(start + j, rgba, f, factor * coverage, blend.mode);
                 }
             }
         }

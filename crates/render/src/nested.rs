@@ -505,7 +505,7 @@ impl Interp<'_> {
         s: &Arc<Stream>,
         res: &Dict,
         state: &GState,
-        group: Option<(bool, bool, bool)>,
+        group: Option<(bool, bool)>,
         single: bool,
         grid: &Matrix,
         size: (usize, usize),
@@ -535,7 +535,7 @@ impl Interp<'_> {
             it.form_on(s, res, Some(*grid))
         })?;
         // La textura ya es la capa del grupo: sus propias marcas, la primera y la última, sobran.
-        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some() && !g.cmyk) {
+        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some()) {
             tape.marks[0].1 = Mark::Skip;
             tape.marks.pop();
         }

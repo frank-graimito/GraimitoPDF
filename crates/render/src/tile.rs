@@ -432,7 +432,7 @@ impl Interp<'_> {
         let before = (tape.orders.len(), tape.clips.len(), tape.marks.len(), self.on_tape(), self.fx.knockout);
         let stamped = self.stamped();
         let group =
-            if blend.plain() && !self.fx.knockout { None } else { Some(self.begin_group(false, false, false, blend)?) };
+            if blend.plain() && !self.fx.knockout { None } else { Some(self.begin_group(false, false, blend)?) };
         if !covers(figure.path, &figure.ctm, visible) {
             let ctm = std::mem::replace(&mut self.gs.ctm, figure.ctm);
             self.push_clip(figure.path.clone(), figure.rule)?;

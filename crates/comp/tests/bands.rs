@@ -1,5 +1,5 @@
 use gr_base::{Coverage, FULL, IRect, Paint, Rgba, Solid, Span};
-use gr_comp::{Blend, Cmyk, Group, Layer, Mask, Mode, Space, paint, product, resolve, union};
+use gr_comp::{Blend, Group, Layer, Mask, Mode, paint, product, resolve, union};
 
 const UNIT: IRect = IRect::new(0, 0, 1, 1);
 const RED: Solid = Solid([1., 0., 0., 1.]);
@@ -146,42 +146,10 @@ fn spread_matches_explicit_mask() {
         paint(&mut child, &Coverage::full(area), None, &RED, &Blend::default()).unwrap();
         paint(&mut child, &Coverage::full(IRect::new(0, 2, 9, 3)), None, &BLUE, &Blend::default()).unwrap();
         parent.end_group(&child, &Blend { soft_mask: Some(mask), alpha, ..Blend::default() }).unwrap();
-        parent.pixels().unwrap().to_vec()
+        parent.pixels().to_vec()
     };
     for alpha in [0.7, 1.] {
         assert_eq!(draw(&spread, alpha), draw(&mask, alpha));
-    }
-}
-
-#[test]
-fn cmyk_channels() {
-    // La tinta K reemplaza el mínimo común de CMY.
-    let cmyk = Cmyk {
-        from_rgb: |[r, g, b]| {
-            let t = r.max(g).max(b);
-            [t - r, t - g, t - b, 1. - t]
-        },
-        to_rgb: |[c, m, y, k]| [c, m, y].map(|v| 1. - v - k),
-    };
-    let c = Coverage::full(UNIT);
-    let mut parent = Layer::new(UNIT).unwrap();
-    let mut layer = Layer::default();
-    for (mode, expected) in [
-        (Mode::Normal, [0.5, 0.75, 0.75, 1.]),
-        (Mode::Multiply, [0., 0.375, 0.375, 1.]),
-        (Mode::Color, [0.25, 0.5, 0.5, 1.]),
-        (Mode::Luminosity, [0.5, 0.75, 0.75, 1.]),
-    ] {
-        layer
-            .begin_group(&parent, UNIT, Group { isolated: true, space: Space::Cmyk(cmyk), ..Group::default() })
-            .unwrap();
-        let paint_color = |layer: &mut Layer, p, mode| {
-            paint(layer, &c, None, &Solid(p), &Blend { mode, ..Blend::default() }).unwrap()
-        };
-        paint_color(&mut layer, [0.25, 0.5, 0.5, 1.], Mode::Normal);
-        paint_color(&mut layer, [0.5, 0.75, 0.75, 1.], mode);
-        parent.end_group(&layer, &Blend::default()).unwrap();
-        assert_eq!(parent.rgba(0, 0), expected);
     }
 }
 
@@ -274,47 +242,11 @@ fn hostile_transfer_tables_and_backdrops() {
 }
 
 #[test]
-fn cmyk_masks_and_inherited_spaces() {
-    // R = (1 − C)(1 − K) y su inversa con K máximo.
-    let cmyk = Cmyk {
-        from_rgb: |[r, g, b]| {
-            let t = r.max(g).max(b);
-            if t == 0. { [0., 0., 0., 1.] } else { [1. - r / t, 1. - g / t, 1. - b / t, 1. - t] }
-        },
-        to_rgb: |[c, m, y, k]| [c, m, y].map(|v| (1. - v) * (1. - k)),
-    };
-    // Grupo de máscara CMYK vacío: sin nada pintado vale lo mismo dentro que fuera de su caja (§11.5.3).
-    let page = Layer::new(UNIT).unwrap();
-    let mut group = Layer::default();
-    group.begin_group(&page, UNIT, Group { isolated: true, space: Space::Cmyk(cmyk), ..Group::default() }).unwrap();
-    let mask = Mask::luminosity(&group, [0.5, 0.25, 0.25], &[]).unwrap();
-    assert_eq!(mask.at(0, 0), mask.at(9, 9));
-    assert!((mask.at(0, 0) - 0.325).abs() < 1e-6, "{}", mask.at(0, 0));
-
-    // Un grupo no aislado hereda el espacio del padre aunque declare otro (§11.7.2).
-    let c = Coverage::full(UNIT);
-    let mut page = Layer::new(UNIT).unwrap();
-    paint(&mut page, &c, None, &Solid([0.5, 0.5, 0.5, 1.]), &Blend::default()).unwrap();
-    group.begin_group(&page, UNIT, Group { space: Space::Cmyk(cmyk), ..Group::default() }).unwrap();
-    paint(&mut group, &c, None, &Solid([0.8, 0.4, 0.4, 1.]), &Blend { mode: Mode::Multiply, ..Blend::default() })
-        .unwrap();
-    page.end_group(&group, &Blend::default()).unwrap();
-    assert_eq!(resolve(&page, 1).unwrap(), [102, 51, 51]);
-}
-
-#[test]
 fn repeated_neighbours_blend_like_lone_pixels() {
     // Al cerrar un grupo se aprovecha la cuenta del píxel anterior si nada cambia: uno a uno tiene que dar lo mismo.
-    let cmyk = Cmyk {
-        from_rgb: |[r, g, b]| {
-            let t = r.max(g).max(b);
-            [t - r, t - g, t - b, 1. - t]
-        },
-        to_rgb: |[c, m, y, k]| [c, m, y].map(|v| 1. - v - k),
-    };
     let area = IRect::new(0, 0, 90, 3);
     let inks = |n: i32| dense(area, move |x, y| ((x / n + y) % 3) as f32 / 2.);
-    let spec = Group { isolated: true, space: Space::Cmyk(cmyk), ..Group::default() };
+    let spec = Group { isolated: true, ..Group::default() };
     for mode in [Mode::Multiply, Mode::Overlay, Mode::Color] {
         let blend = Blend { mode, alpha: 0.7, ..Blend::default() };
         let run = |boxes: &[IRect]| {
@@ -327,7 +259,7 @@ fn repeated_neighbours_blend_like_lone_pixels() {
                 group.end_group(&child, &blend).unwrap();
             }
             page.end_group(&group, &Blend::default()).unwrap();
-            page.pixels().unwrap().to_vec()
+            page.pixels().to_vec()
         };
         let lone: Vec<_> = (0..270).map(|i| IRect::new(i % 90, i / 90, i % 90 + 1, i / 90 + 1)).collect();
         assert_eq!(run(&[area]), run(&lone));
@@ -365,17 +297,10 @@ fn sample_bits_match_normal_paint() {
     }
 }
 
-/// Los bloques de un solo color de una capa CMYK dan lo mismo que sus píxeles: las mismas órdenes en una capa ancha y en
+/// Los bloques de un solo color dan lo mismo que sus píxeles: las mismas órdenes en una capa ancha y en
 /// tiras donde no cabe ningún bloque entero. Y un grupo no aislado con todo Normal, lo mismo sin copiar el fondo.
 #[test]
-fn cmyk_blocks_match_pixels() {
-    let cmyk = Cmyk {
-        from_rgb: |[r, g, b]| {
-            let k = 1. - r.max(g).max(b);
-            [1. - r - k, 1. - g - k, 1. - b - k, k]
-        },
-        to_rgb: |[c, m, y, k]| [c, m, y].map(|v| 1. - (v + k).min(1.)),
-    };
+fn blocks_match_pixels() {
     let rect = |x0: i32, x1: i32, v: Option<f32>| {
         let area = IRect::new(x0, 0, x1, 2);
         let len = (x1 - x0) as u32;
@@ -387,7 +312,7 @@ fn cmyk_blocks_match_pixels() {
     let draw = |area: IRect, mode: Mode, blind: bool| {
         let mut page = Layer::new(area).unwrap();
         let mut group = Layer::default();
-        let spec = Group { isolated: true, space: Space::Cmyk(cmyk), ..Group::default() };
+        let spec = Group { isolated: true, ..Group::default() };
         group.begin_group(&page, area, spec).unwrap();
         let put = |to: &mut Layer, c: Coverage, color, alpha| {
             gr_comp::paint(to, &c, None, &Solid(color), &Blend { alpha, ..Blend::default() }).unwrap();

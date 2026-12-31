@@ -115,6 +115,18 @@ fn knockout_and_isolation() {
 }
 
 #[test]
+fn ink_groups_blend_like_rgb_ones() {
+    // Una foto RGB gris en una página con grupo DeviceCMYK, y encima una tinta en Multiply: el gris no se vuelve azul.
+    let draw = |cs: &str| {
+        let content = "0.4 g 0 0 100 100 re f /M gs 0.5 1 1 rg 20 20 60 60 re f";
+        draw_at(&pdf(&format!("/Group << /S /Transparency {cs} >> /Resources << {STATES} >>"), content, &[]), 1)
+    };
+    let img = draw("/CS /DeviceCMYK");
+    assert_eq!(img.at(50, 50), [51, 102, 102]);
+    assert_eq!(img.0, draw("").0);
+}
+
+#[test]
 fn fill_and_stroke_are_one_object() {
     // Trazo de 10 a media opacidad sobre relleno rojo: bajo el trazo no asoma el relleno (§11.7.4.4).
     let img = draw("", "/H gs 1 0 0 rg 0 0 1 RG 10 w 20 20 60 60 re B", &[]);

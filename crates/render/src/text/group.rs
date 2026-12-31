@@ -88,7 +88,7 @@ impl Interp<'_> {
         if self.fx.knockout || (mark, epoch) != (self.tape.marks.len(), self.tape.epoch) {
             return Ok(());
         }
-        let mut open = self.begin_group(false, true, false, crate::Blend::NORMAL)?;
+        let mut open = self.begin_group(false, true, crate::Blend::NORMAL)?;
         self.tape.marks[mark].0 = first as u32;
         open.orders = first;
         self.end_group(Some(open));

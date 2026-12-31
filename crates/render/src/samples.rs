@@ -15,7 +15,7 @@
 //! de lo que pueden desviarse dos bordes rectos en esta rejilla (1/16 cada uno), la figura tiene ahí detalle más
 //! fino que las muestras (una línea fina, un ovillo de aristas) y en ese píxel se reparte uniforme, como a escala 1.
 //! Lo mismo si aplanarla otra vez cuesta mucho más que lo que se va a componer con ella.
-use super::{Blend, CMYK, EDGE, Group, How, MAX_CLIPS_CACHED, Mark, Order, Prepared, Tape, lock};
+use super::{Blend, EDGE, Group, How, MAX_CLIPS_CACHED, Mark, Order, Prepared, Tape, lock};
 use gr_base::{Budget, Coverage, Error, FULL, FillRule, IRect, Paint, Path, Result, Rgba, Span, pool, try_vec};
 use gr_comp::{Conflicts, Layer, Mask};
 use std::borrow::Cow;
@@ -314,9 +314,8 @@ impl Stripe {
                         self.layers.push(Layer::default());
                     }
                     let (parents, children) = self.layers.split_at_mut(self.depth + 1);
-                    let space = if group.cmyk { gr_comp::Space::Cmyk(CMYK) } else { gr_comp::Space::Rgb };
                     let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
-                    let spec = gr_comp::Group { isolated, knockout, space, blind };
+                    let spec = gr_comp::Group { isolated, knockout, blind };
                     let area = IRect::new(0, a as i32, N as i32, b as i32);
                     children[0].begin_group(&parents[self.depth], area, spec)?;
                     self.depth += 1;

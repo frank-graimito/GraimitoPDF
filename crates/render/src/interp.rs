@@ -144,7 +144,8 @@ impl Clip {
     /// ¿Es exactamente su caja?
     fn square(&self) -> bool {
         let m = &self.ctm;
-        (m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0) && crate::group::rectangle(&self.path, &self.path.bounds())
+        (m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0)
+            && crate::group::rectangle(&self.path, &self.path.bounds())
     }
 
     /// Un rectángulo que no llega al píxel de ancho o de alto: de lo que hay dentro, casi todo es borde.
@@ -691,7 +692,10 @@ impl<'a> Interp<'a> {
         while at != outer
             && let Some(c) = at.and_then(|i| self.tape.clips.get(i as usize))
             && let b = c.bounds
-            && b.x0 <= area.x0 + NEAR && b.y0 <= area.y0 + NEAR && b.x1 >= area.x1 - NEAR && b.y1 >= area.y1 - NEAR
+            && b.x0 <= area.x0 + NEAR
+            && b.y0 <= area.y0 + NEAR
+            && b.x1 >= area.x1 - NEAR
+            && b.y1 >= area.y1 - NEAR
             && c.square()
         {
             at = c.parent;

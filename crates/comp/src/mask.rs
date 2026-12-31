@@ -1,5 +1,5 @@
-use super::{Layer, Pixel, mode::lum, size};
-use gr_base::{IRect, Result, try_vec};
+use super::{Layer, mode::lum, paint::over, size};
+use gr_base::{IRect, Result, Rgba, try_vec};
 
 /// Máscara suave ya evaluada. El exterior incluye la transferencia de BC.
 pub struct Mask {
@@ -34,29 +34,19 @@ fn transfer(x: f32, table: &[f32]) -> f32 {
 impl Mask {
     /// Muestras de TR equiespaciadas en [0,1]. Tabla vacía para Identity.
     pub fn alpha(layer: &Layer, table: &[f32]) -> Result<Self> {
-        Self::sample(layer.area, transfer(0., table), |i| transfer(layer.pixel(i).rgba[3], table))
+        Self::sample(layer.area, transfer(0., table), |i| transfer(layer.pixel(i)[3], table))
     }
 
-    /// BC en RGB. Si intervienen modos distintos de Normal, la capa con BC debe
-    /// estar en el CS del grupo de máscara: abrirla con begin_group aislado y
-    /// ese espacio, pintar BC y colgar de ella el grupo, para que los modos
-    /// vean el fondo al fusionar.
-    // Aplazado (toca el contrato de crates/base): un BC o una fuente DeviceCMYK
-    // solo entran en un grupo CMYK pasando por RGB, porque Paint entrega RGBA;
-    // se pierde el reparto entre CMY y K. Hará falta un `Paint::cmyk` opcional
-    // y un BC de cuatro componentes (dosier 10, lente norma, hallazgo 2).
+    /// BC en RGB.
     pub fn luminosity(layer: &Layer, bc: [f32; 3], table: &[f32]) -> Result<Self> {
         let [r, g, b] = bc.map(unit);
-        let base = Pixel { rgba: [r, g, b, 1.], k: 0. }.convert(None, layer.space);
         // La misma expresión dentro y fuera de la caja: sin nada pintado, la máscara no cambia al cruzarla.
-        let value = |p: Pixel| {
-            let p = p.over(base);
-            let [r, g, b, _] = p.rgba;
-            // §11.5.3, nota 3: en DeviceCMYK, cada complemento va multiplicado por 1−K.
-            let l = lum([r, g, b]);
-            transfer(if layer.space.is_none() { l } else { l * p.k }, table)
+        let value = |p: Rgba| {
+            let mut base = [r, g, b, 1.];
+            over(&mut base, p);
+            transfer(lum([base[0], base[1], base[2]]), table)
         };
-        Self::sample(layer.area, value(Pixel::default()), |i| value(layer.pixel(i)))
+        Self::sample(layer.area, value([0.; 4]), |i| value(layer.pixel(i)))
     }
 
     fn sample(area: IRect, outside: f32, mut f: impl FnMut(usize) -> f32) -> Result<Self> {

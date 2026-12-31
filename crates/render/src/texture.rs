@@ -123,11 +123,10 @@ impl Texture {
 /// recupera lo que le falta. Devuelve la suma de las muestras y si son todas opacas.
 fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> Result<([f64; 4], bool)> {
     let full = [(Some([1.0; 4]), &[][..])];
-    let blocks = layer.blocks().ok_or(Error::Syntax("textura"))?;
-    let covers = cover.and_then(Layer::blocks).into_iter().flatten().chain(full.into_iter().cycle());
+    let covers = cover.map(Layer::blocks).into_iter().flatten().chain(full.into_iter().cycle());
     let mut sum = [0f64; 4];
     let mut opaque = true;
-    for ((flat, pixels), cover) in blocks.zip(covers) {
+    for ((flat, pixels), cover) in layer.blocks().zip(covers) {
         let (block, more) = out.split_at_mut(pixels.len());
         out = more;
         match flat {

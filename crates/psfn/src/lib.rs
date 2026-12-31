@@ -89,7 +89,11 @@ fn remap(x: f64, [x0, x1]: Interval, [y0, y1]: Interval) -> f64 {
 }
 
 /// Muestra `i` de `bits` bits (1 a 32), la de más peso primero. Lo que falte del flujo vale 0.
+#[inline]
 fn sample(data: &[u8], i: u64, bits: u32) -> u32 {
+    if bits == 8 {
+        return data.get(i as usize).copied().unwrap_or(0) as u32;
+    }
     let at = i * bits as u64;
     let word = (0..5).fold(0u64, |w, k| w << 8 | data.get((at / 8) as usize + k).copied().unwrap_or(0) as u64);
     (word >> (40 - bits as u64 - at % 8) & ((1u64 << bits) - 1)) as u32
@@ -227,14 +231,7 @@ impl Function {
                 let at = e as u32;
                 let up = e - at as f64;
                 let top = ((1u64 << bits) - 1) as f64;
-                let row = |i: u32, j: usize| {
-                    let i = i as u64 * f.outputs as u64 + j as u64;
-                    if *bits == 8 {
-                        samples.get(i as usize).copied().unwrap_or(0) as f64
-                    } else {
-                        sample(samples, i, *bits) as f64
-                    }
-                };
+                let row = |i: u32, j: usize| sample(samples, i as u64 * f.outputs as u64 + j as u64, *bits) as f64;
                 for (j, (o, &d)) in out.iter_mut().zip(decode).enumerate() {
                     let mut v = 0.0;
                     if up != 1.0 {
@@ -254,18 +251,36 @@ impl Function {
                     frac[i] = e - at[i] as f64;
                 }
                 out.fill(0.0);
-                // Las 2^m esquinas de la celda; las de peso 0 (incluidas las que se saldrían) no se leen.
-                for corner in 0..1u32 << size.len() {
-                    let (mut w, mut index, mut stride) = (1.0, 0u64, 1u64);
-                    for i in 0..size.len() {
-                        let up = corner >> i & 1;
+                // Las 2^m esquinas de la celda, de 16 en 16: el peso y el sitio de las primeras cuatro entradas valen para
+                // todos los grupos. Las de peso 0 (incluidas las que se saldrían) no se leen.
+                let low = size.len().min(4);
+                let (mut weight, mut place, mut stride) = ([1.0; 16], [0u64; 16], 1u64);
+                for i in 0..low {
+                    for c in 0..1 << i {
+                        weight[c | 1 << i] = weight[c] * frac[i];
+                        place[c | 1 << i] = place[c] + stride * (at[i] as u64 + 1);
+                        weight[c] *= 1.0 - frac[i];
+                        place[c] += stride * at[i] as u64;
+                    }
+                    stride *= size[i] as u64;
+                }
+                for group in 0..1u32 << (size.len() - low) {
+                    let (mut w, mut index, mut stride) = (1.0, 0u64, stride);
+                    for i in low..size.len() {
+                        let up = group >> (i - low) & 1;
                         w *= if up == 1 { frac[i] } else { 1.0 - frac[i] };
                         index += stride * (at[i] + up) as u64;
                         stride *= size[i] as u64;
                     }
-                    if w != 0.0 {
-                        for (j, o) in out.iter_mut().enumerate() {
-                            *o += w * sample(samples, index * f.outputs as u64 + j as u64, *bits) as f64;
+                    if w == 0.0 {
+                        continue;
+                    }
+                    for (weight, place) in weight.iter().zip(&place).take(1 << low) {
+                        let (w, index) = (w * weight, index + place);
+                        if w != 0.0 {
+                            for (j, o) in out.iter_mut().enumerate() {
+                                *o += w * sample(samples, index * f.outputs as u64 + j as u64, *bits) as f64;
+                            }
                         }
                     }
                 }

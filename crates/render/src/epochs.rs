@@ -169,6 +169,14 @@ impl Interp<'_> {
     fn serial(&mut self, rd: &mut Reader, mut data: &[u8], res: &Dict) -> Result<()> {
         // Junta el resto anterior con lo justo de este trozo para que se pueda leer.
         while !rd.carry.is_empty() {
+            if rd.carry[0] == b'%' {
+                // Un comentario a medias: de lo que diga solo importa dónde acaba.
+                rd.carry.truncate(1);
+                let Some(end) = data.iter().position(|c| b"\r\n".contains(c)) else { return Ok(()) };
+                data = &data[end..];
+                rd.carry.clear();
+                break;
+            }
             let want = rd.need.max(rd.carry.len() + 64) - rd.carry.len();
             let n = want.min(data.len());
             if rd.carry.len() + n > MAX_CARRY {
@@ -282,6 +290,7 @@ impl Interp<'_> {
         };
         let clean = self.path.is_empty()
             && self.clip.is_none()
+            && !(f.rule.is_some() && self.slim_clip())
             && !self.layers_hidden()
             && (f.rule.is_some() || gs.dash.is_empty());
         let first = f.inks.first().is_some_and(|i| i.0 == 0);

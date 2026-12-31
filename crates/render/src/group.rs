@@ -25,20 +25,26 @@ pub(crate) fn first_numbers(doc: &Doc, d: &Dict, key: &[u8], max: usize) -> Resu
     a.as_array().unwrap_or(&[]).iter().take(max).map(|o| Ok(doc.resolve(o)?.as_f64().unwrap_or(f64::NAN))).collect()
 }
 
+/// ¿Es `path` un rectángulo de lados paralelos a los ejes?
+pub(crate) fn rectangle(path: &Path, b: &Rect) -> bool {
+    let n = path.len();
+    let corner = |p: Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
+    // Cuatro lados: cada uno cambia una sola coordenada.
+    let mut last = None;
+    n >= 4
+        && path.segs().enumerate().all(|(i, s)| match s {
+            Seg::Move(p) => i == 0 && last.replace(p).is_none() && corner(p),
+            Seg::Line(p) => last.replace(p).is_some_and(|q| (p.x == q.x) != (p.y == q.y)) && corner(p) && i < 5,
+            Seg::Curve(..) => false,
+            Seg::Close => i + 1 == n && i >= 4,
+        })
+}
+
 /// ¿Es `path` un rectángulo que tapa `area` entera? Recortar con él no cambia nada, y cincuenta celdas
 /// enormes una dentro de otra son cien recortes así.
 pub(crate) fn covers(path: &Path, ctm: &Matrix, area: IRect) -> bool {
-    let (b, n) = (path.bounds(), path.len());
-    let corner = |p: Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
-    // Cuatro lados paralelos a los ejes: cada uno cambia una sola coordenada.
-    let mut last = None;
-    let sides = path.segs().enumerate().all(|(i, s)| match s {
-        Seg::Move(p) => i == 0 && last.replace(p).is_none() && corner(p),
-        Seg::Line(p) => last.replace(p).is_some_and(|q| (p.x == q.x) != (p.y == q.y)) && corner(p) && i < 5,
-        Seg::Curve(..) => false,
-        Seg::Close => i + 1 == n && i >= 4,
-    });
-    let Some(inv) = ctm.invert().filter(|_| sides && n >= 4) else { return false };
+    let b = path.bounds();
+    let Some(inv) = ctm.invert().filter(|_| rectangle(path, &b)) else { return false };
     let r = Rect { x0: area.x0 as f64, y0: area.y0 as f64, x1: area.x1 as f64, y1: area.y1 as f64 }.transform(&inv);
     r.x0 >= b.x0 && r.y0 >= b.y0 && r.x1 <= b.x1 && r.y1 <= b.y1
 }
@@ -115,7 +121,7 @@ pub(crate) struct Fx {
 /// Un grupo abierto: dónde está su marca y qué había antes.
 pub(crate) struct Open {
     mark: usize,
-    orders: usize,
+    pub(crate) orders: usize,
     /// Época de la cinta en la que está la marca.
     epoch: u32,
     /// Necesita capa pase lo que pase dentro.

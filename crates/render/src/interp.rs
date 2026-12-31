@@ -3,7 +3,7 @@ use crate::specks::{self, Kind, SPECK};
 use crate::state::{Cap, GState, Join, MAX_DASH, blend_mode};
 use crate::tape::{Blend, Clip, Order, Shape, Tape};
 use gr_base::{Budget, Error, FillRule, Matrix, Path, Point, Result, pool};
-use gr_doc::{Dict, Doc, Lexer, Obj, Stream, Token, is_space};
+use gr_doc::{Dict, Doc, Lexer, Obj, Stream, Token};
 use gr_raster::StrokeStyle;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -140,6 +140,19 @@ fn pt(x: f64, y: f64) -> Point {
     Point { x, y }
 }
 
+impl Clip {
+    /// ¿Es exactamente su caja?
+    fn square(&self) -> bool {
+        let m = &self.ctm;
+        (m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0) && crate::group::rectangle(&self.path, &self.path.bounds())
+    }
+
+    /// Un rectángulo que no llega al píxel de ancho o de alto: de lo que hay dentro, casi todo es borde.
+    fn slim(&self) -> bool {
+        self.bounds.x1 - self.bounds.x0 < 1.0 || self.bounds.y1 - self.bounds.y0 < 1.0
+    }
+}
+
 impl<'a> Interp<'a> {
     pub fn new(doc: &'a Doc, budget: &'a Budget, base: Matrix) -> Self {
         Interp {
@@ -213,8 +226,10 @@ impl<'a> Interp<'a> {
             let token = lx.token();
             // Un token pegado al final puede seguir en el trozo que viene; los blancos, no.
             if !last && lx.pos == content.len() {
-                if matches!(token, Token::Eof) && content[from..].iter().all(|&c| is_space(c)) {
-                    return Ok(content.len());
+                // Blancos y comentarios no son nada. Solo espera el comentario al que le falta el fin de línea.
+                if matches!(token, Token::Eof) {
+                    let line = content.iter().rposition(|c| b"\r\n".contains(c)).map_or(0, |i| i + 1).max(from);
+                    return Ok(content[line..].iter().position(|&c| c == b'%').map_or(content.len(), |i| line + i));
                 }
                 ops.truncate(kept);
                 return Ok(safe);
@@ -578,6 +593,7 @@ impl<'a> Interp<'a> {
         let gs = &self.gs;
         let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
         if let Some(rule) = fill {
+            let clip = gs.clip.and_then(|_| self.cutting(&path.bounds().transform(&gs.ctm)));
             self.budget.take(size_of::<Order>() as u64)?;
             self.tape.orders.push(Order {
                 path: path.clone(),
@@ -585,7 +601,7 @@ impl<'a> Interp<'a> {
                 ctm: gs.ctm,
                 paint: gs.fill.paint.clone(),
                 blend: blend(gs.alpha_fill),
-                clip: gs.clip,
+                clip,
             });
         }
         if stroke {
@@ -631,6 +647,10 @@ impl<'a> Interp<'a> {
         ink.paint.solid().filter(|c| ok && c[3] >= 1.0)
     }
 
+    pub(crate) fn slim_clip(&self) -> bool {
+        self.gs.clip.and_then(|i| self.tape.clips.get(i as usize)).is_some_and(Clip::slim)
+    }
+
     /// Si es una figura opaca que no llega al píxel, la añade al lote que esté abierto (specks.rs).
     fn speck(&mut self, path: &Path, ops: u64, fill: Option<FillRule>) -> Result<bool> {
         let gs = &self.gs;
@@ -650,13 +670,33 @@ impl<'a> Interp<'a> {
             None => specks::segment(path).map(|pts| self.dots.extend(pts)).is_some(),
         };
         if ok {
-            let specks = self.tape.specks(kind, gs.ctm, gs.clip, None, self.budget)?;
+            // Con un recorte que no sea mínimo no se mira: los lotes no lo hacen, y tiene que dar igual cómo se lean.
+            let clip = if fill.is_some() && self.slim_clip() { self.cutting(&b.transform(&gs.ctm)) } else { gs.clip };
+            let specks = self.tape.specks(kind, gs.ctm, clip, None, self.budget)?;
             specks.pts.extend_from_slice(&self.dots);
             specks.finish(ink);
             self.budget.take(self.dots.len() as u64 * SPECK.0 + SPECK.1)?;
             self.budget.give(SEGMENT * ops); // el trazado no llega a la cinta
         }
         Ok(ok)
+    }
+
+    /// El recorte que le hace falta a una figura que no se sale de `area`, en la página. Un rectángulo que la contiene no
+    /// le quita nada, y aplicarlo contaría dos veces lo que cubren los bordes que compartan: de un cuadrado de un quinto
+    /// de píxel recortado a sí mismo quedaría 1/625. El que heredó el formulario se queda: véase `repeat.rs`.
+    fn cutting(&self, area: &gr_base::Rect) -> Option<u32> {
+        const NEAR: f64 = 1e-6;
+        let outer = self.floor.checked_sub(1).and_then(|i| self.stack.get(i)?.clip);
+        let mut at = self.gs.clip;
+        while at != outer
+            && let Some(c) = at.and_then(|i| self.tape.clips.get(i as usize))
+            && let b = c.bounds
+            && b.x0 <= area.x0 + NEAR && b.y0 <= area.y0 + NEAR && b.x1 >= area.x1 - NEAR && b.y1 >= area.y1 - NEAR
+            && c.square()
+        {
+            at = c.parent;
+        }
+        at
     }
 
     pub(crate) fn push_clip(&mut self, path: Arc<Path>, rule: FillRule) -> Result<()> {

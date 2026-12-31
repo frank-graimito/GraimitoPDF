@@ -1264,6 +1264,9 @@ impl Tape {
         for at in 0..=count {
             let i = if at == count { self.orders.len() } else { mine.map_or(at, |m| m[at] as usize) };
             while let Some((at, (_, mark))) = marks.next_if(|(_, (at, _))| *at as usize <= i) {
+                if matches!(mark, Mark::Skip) {
+                    continue; // sin capa: las figuras diminutas de un lado y otro se siguen juntando
+                }
                 let top = depth + open.len();
                 held.flush(&mut layers[top])?;
                 match mark {

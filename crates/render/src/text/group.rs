@@ -1,7 +1,9 @@
 //! Grupo de texto con TK: cada forma sustituye a la anterior en el solape,
 //! pero la cadena entera se funde una sola vez con el fondo de la página.
+//! Entre las cadenas de un mismo `BT` … `ET` pasa lo mismo (§9.3.8): si una translúcida pisa a otra de antes, las órdenes
+//! de todas quedan dentro de un grupo knockout.
 use super::{Interp, Shape, run};
-use gr_base::{FillRule, IRect, Matrix, Paint, Path, Result, Rgba};
+use gr_base::{FillRule, IRect, Matrix, Paint, Path, Point, Rect, Result, Rgba};
 use gr_comp::{Blend, Group, Layer};
 use std::sync::Arc;
 
@@ -25,8 +27,76 @@ impl Paint for TextPaint {
     }
 }
 
+/// Las órdenes seguidas de un objeto de texto que son letras: dónde empiezan (marcas, órdenes y época de la cinta), hasta
+/// cuál llegan y cuáles están ya en `area`.
+pub(super) struct Object {
+    from: Option<(usize, usize, u32)>,
+    end: usize,
+    measured: usize,
+    area: Rect,
+    /// Una cadena translúcida pisa a otra de antes.
+    crossed: bool,
+}
+
+impl Default for Object {
+    fn default() -> Self {
+        Object { from: None, end: 0, measured: 0, area: Rect::EMPTY, crossed: false }
+    }
+}
+
 impl Interp<'_> {
-    pub(super) fn text_group(&mut self, first: usize) -> Result<()> {
+    /// La cadena que empieza en la orden `first` ya está en la cinta. `clear`: deja ver lo que tapa.
+    pub(super) fn shown(&mut self, first: usize, clear: bool) -> Result<()> {
+        let (marks, epoch) = (self.tape.marks.len(), self.tape.epoch);
+        let o = &self.text.object;
+        if o.end != first || o.from.is_none_or(|f| (f.0, f.2) != (marks, epoch)) {
+            // Lo que se haya colado entre medias no es una letra: el grupo no lo puede abarcar.
+            let object = Object { from: Some((marks, first, epoch)), measured: first, ..Object::default() };
+            let object = std::mem::replace(&mut self.text.object, object);
+            self.knock_out(object)?;
+        }
+        let o = &mut self.text.object;
+        if clear {
+            let before = o.from.is_some_and(|f| f.1 < first);
+            self.text_group(first, before)?;
+            let o = &mut self.text.object;
+            if before && !o.crossed {
+                let bounds = |orders: &[crate::Order], mut all: Rect| {
+                    for o in orders {
+                        self.budget.work(o.path.len() as u64)?;
+                        let r = o.path.bounds().transform(&o.ctm);
+                        all.add(Point { x: r.x0, y: r.y0 });
+                        all.add(Point { x: r.x1, y: r.y1 });
+                    }
+                    Result::Ok(all)
+                };
+                let old = bounds(&self.tape.orders[o.measured..first], o.area)?;
+                let new = bounds(&self.tape.orders[first..], Rect::EMPTY)?;
+                o.crossed = old.x0 < new.x1 && new.x0 < old.x1 && old.y0 < new.y1 && new.y0 < old.y1;
+                o.area = bounds(&self.tape.orders[first..], old)?;
+                o.measured = self.tape.orders.len();
+            }
+        }
+        self.text.object.end = self.tape.orders.len();
+        Ok(())
+    }
+
+    /// Mete las letras de `object` en un grupo knockout no aislado, si alguna deja ver otra. Dentro de otro grupo knockout
+    /// ya se tapan.
+    pub(super) fn knock_out(&mut self, object: Object) -> Result<()> {
+        let Object { from: Some((mark, first, epoch)), crossed: true, .. } = object else { return Ok(()) };
+        if self.fx.knockout || (mark, epoch) != (self.tape.marks.len(), self.tape.epoch) {
+            return Ok(());
+        }
+        let mut open = self.begin_group(false, true, false, crate::Blend::NORMAL)?;
+        self.tape.marks[mark].0 = first as u32;
+        open.orders = first;
+        self.end_group(Some(open));
+        Ok(())
+    }
+
+    /// `before`: hay más letras del mismo objeto debajo, y puede hacer falta la forma.
+    pub(super) fn text_group(&mut self, first: usize, before: bool) -> Result<()> {
         if self.tape.orders.len() < first + 2 {
             return Ok(());
         }
@@ -34,7 +104,7 @@ impl Interp<'_> {
         // Lo que se sale de la página o del recorte no se ve, y a 4000 px podría no caber en una capa.
         let page = self.visible().intersect(IRect::new(0, 0, side, side));
         let mut area = IRect::new(side, side, 0, 0);
-        let shaped = self.shaped();
+        let shaped = before || self.shaped();
         let orders = &mut self.tape.orders[first..];
         for o in &mut *orders {
             let bounds = match &mut o.shape {

@@ -376,19 +376,17 @@ fn lines(bits: &mut Bits, p: &Params, strict: bool, (rows, wrote): (&mut u32, &m
         if eols == 0 && p.encoded_byte_align {
             bits.at = bits.at.next_multiple_of(8);
         }
-        // Grupo 3 bidimensional: tras el fin de línea, un bit dice cómo viene la línea (T.4 §4.2.2). Si el
-        // flujo no trae fines de línea, la primera de cada K es unidimensional.
+        // Grupo 3 bidimensional: un bit dice cómo viene la línea (T.4 §4.2.2), traiga el flujo fines de línea o no.
         let one_d = match p.k {
             0 => true,
-            1.. if eols > 0 => {
+            1.. => {
                 let tag = bits.peek(1);
                 bits.at += 1;
-                if bits.peek(11) == 0 {
+                if eols > 0 && bits.peek(11) == 0 {
                     break; // otro fin de línea: es el cierre
                 }
                 tag == 1
             }
-            1.. => *rows % p.k as u32 == 0,
             _ => false,
         };
         cur.clear();

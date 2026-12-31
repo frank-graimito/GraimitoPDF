@@ -52,6 +52,8 @@ pub(super) struct Text {
     pub(super) named: Option<(Box<[u8]>, Arc<Tiny>)>,
     /// Trabajo de las fuentes que la página ha abierto por adelantado.
     ahead: u64,
+    /// Lo que lleva pintado este objeto de texto, si son solo letras.
+    object: group::Object,
 }
 
 /// Fuentes de un recurso que se miran, y contenido en el que se buscan, para abrirlas por adelantado.
@@ -110,6 +112,8 @@ impl Interp<'_> {
                 };
             }
             b"ET" => {
+                let object = std::mem::take(&mut self.text.object);
+                self.knock_out(object)?;
                 if let Some((path, held, _)) = self.text.clip.take() {
                     self.unkeep(held);
                     // Los glifos pueden tener CTM distintas: ya están en dispositivo.
@@ -159,10 +163,11 @@ impl Interp<'_> {
     /// cambia las matrices ni el recorte pendiente de fuera. Lo demás de `Text` es de la página y no se suelta.
     pub(crate) fn apart<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         let t = &mut self.text;
-        let outer = (std::mem::take(&mut t.tm), std::mem::take(&mut t.line), t.clip.take());
+        let object = std::mem::take(&mut t.object);
+        let outer = (std::mem::take(&mut t.tm), std::mem::take(&mut t.line), t.clip.take(), object);
         let r = run(self);
         self.drop_clip();
-        (self.text.tm, self.text.line, self.text.clip) = outer;
+        (self.text.tm, self.text.line, self.text.clip, self.text.object) = outer;
         r
     }
 
@@ -311,17 +316,17 @@ impl Interp<'_> {
                 stamps.last = Some((key, self.text.tm.e, strip));
             }
         }
-        if !dense
-            && procs.is_none()
-            && gs.text_knockout
-            && (gs.alpha_fill < 1.
-                || gs.alpha_stroke < 1.
-                || gs.smask.is_some()
-                || gs.blend != gr_comp::Mode::Normal
-                || !gs.fill.paint.opaque()
-                || !gs.stroke.paint.opaque())
-        {
-            self.text_group(first)?;
+        if procs.is_some() {
+            self.text.object = Default::default();
+        } else if gs.text_knockout {
+            let clear = !dense
+                && (gs.alpha_fill < 1.
+                    || gs.alpha_stroke < 1.
+                    || gs.smask.is_some()
+                    || gs.blend != gr_comp::Mode::Normal
+                    || !gs.fill.paint.opaque()
+                    || !gs.stroke.paint.opaque());
+            self.shown(first, clear)?;
         }
         Ok(())
     }

@@ -421,6 +421,31 @@ fn nested_tilings() {
     }
 }
 
+/// Un mosaico dentro de otro se mira en 16 × 16 puntos por píxel, y una celda que no llega a dos, por su color medio.
+#[test]
+fn nested_tilings_by_points() {
+    let nest = |cell: &str, inner: &str, dot: &str| {
+        let inside = "/Resources << /Pattern << /P 6 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>";
+        let small = "/Resources << /Pattern << /P 7 0 R >> >> /Matrix [0.1 0 0 0.1 0 0]";
+        let all = [
+            tiling(20, inside, &format!("/Pattern cs /P scn 0 0 20 20 re f {cell}")),
+            tiling(100, small, &format!("/Pattern cs /P scn 0 0 100 100 re f {inner}")),
+            tiling(100, "/Resources << >> /Matrix [0.01 0 0 0.01 0 0]", dot),
+        ];
+        draw_at(&pdf(&format!("/Resources << {P} >>"), FILL, &all), 1)
+    };
+    let half = "1 0 0 rg 0 0 50 100 re f 0 0 1 rg 50 0 50 100 re f";
+    // La raya de 4 centésimas de píxel pasa entre dos puntos; la de una décima, por dos de cada dieciséis.
+    let img = nest("0 1 0 rg 5.48 0 0.04 20 re f 12.45 0 0.1 20 re f", "", half);
+    assert_eq!((img.at(5, 50), img.at(12, 50), img.at(7, 50)), ([128, 0, 128], [112, 32, 112], [128, 0, 128]));
+    // Un trazo, una curva y un recorte, también punto a punto y en su sitio.
+    let img = nest("0 1 0 RG 4 w 2 2 16 16 re S q 6 6 4 8 re W n 1 0 0 rg 6 10 m 6 16 14 16 14 10 c f Q", "", half);
+    assert_eq!((img.at(21, 30), img.at(27, 32), img.at(32, 32)), ([0, 255, 0], RED, [128, 0, 128]));
+    // Con algo translúcido, como cualquier otro mosaico.
+    let img = nest("/H gs 0 1 0 rg 0 0 10 20 re f", "", half);
+    assert_eq!((img.at(5, 50), img.at(15, 50)), ([64, 128, 64], [128, 0, 128]));
+}
+
 #[test]
 fn tight_tiles_leave_no_seam() {
     let draw = |fig: &str, cell: String| {

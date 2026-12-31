@@ -96,6 +96,7 @@ pub(crate) struct Fx {
     pub(crate) tilings: HashMap<TilingKey, Arc<crate::tile::Tiling>>,
     /// `None`: la forma es la alfa de la pintura, o no cabe.
     pub(crate) periods: HashMap<PeriodKey, Option<Arc<crate::texture::Texture>>>,
+    pub(crate) dots: crate::tile::dots::State,
     /// Se está ejecutando la celda de un mosaico en su casilla, y cuántas van dentro de otra.
     pub(crate) tiled: bool,
     pub(crate) nested: usize,

@@ -129,16 +129,35 @@ fn modes_and_deferred_clip() {
     }
 }
 
+/// Dos emes al 50 % una encima de otra, en una cadena o en dos: con TK se ve una. Lo que no son letras no entra en el grupo,
+/// y sin `ET` acaba con el formulario.
 #[test]
 fn knockout_overlapping_glyphs() {
-    for (tk, min) in [(true, 128), (false, 64)] {
+    let two = "/G gs BT /F 80 Tf 10 10 Td (M) Tj (M) Tj".replace("(M) Tj (M)", "(M) Tj 0 0 Td (M)");
+    let fill = "0 0 100 100 re f";
+    for (tk, content, min) in [
+        (true, "/G gs BT /F 80 Tf 10 10 Td [(M) 600 (M)] TJ ET", 128),
+        (false, "/G gs BT /F 80 Tf 10 10 Td [(M) 600 (M)] TJ ET", 64),
+        (true, &format!("{two} ET"), 128),
+        (false, &format!("{two} ET"), 64),
+        (true, &format!("{two} q 5 5 90 90 re W n (M) Tj Q ET"), 128),
+        (true, &format!("BT /F 80 Tf 10 10 Td (M) Tj {} ET", &two[3..]), 0),
+        (true, &format!("{two} /T 1 Tf (A) Tj ET"), 128),
+        (true, &format!("{two} {fill} ET"), 64),
+        (true, &format!("{two} {fill} 0 0 Td (M) Tj ET"), 32),
+        (true, &format!("/X Do /G gs {fill} ET"), 64),
+        (true, &format!("BT /F 80 Tf 10 10 Td (M) Tj /G gs /X Do {fill} ET"), 0),
+    ] {
         let doc = document(
-            &format!("{SIMPLE} /ExtGState << /G << /TK {tk} /ca .5 >> >>"),
-            "/G gs BT /F 80 Tf 10 10 Td [(M) 600 (M)] TJ ET",
-            &[],
+            &format!(
+                "/Font << /F << /Subtype /Type1 /BaseFont /Courier >> /T << /Subtype /Type3 /FontMatrix [1 0 0 1 0 0] /CharProcs << >> >> >> \
+                 /XObject << /X 5 0 R >> /ExtGState << /G << /TK {tk} /ca .5 >> >>"
+            ),
+            content,
+            &[&stream("/Subtype /Form /BBox [0 0 100 100]", &two)],
         );
         let px = crate::render(&doc, &doc.page(0).unwrap(), 100, 100, &crate::Options::default()).unwrap();
-        assert_eq!(px.into_iter().min(), Some(min));
+        assert_eq!(px.into_iter().min(), Some(min), "{tk} {content}");
     }
 }
 

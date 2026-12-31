@@ -29,12 +29,15 @@ pub(crate) fn first_numbers(doc: &Doc, d: &Dict, key: &[u8], max: usize) -> Resu
 pub(crate) fn rectangle(path: &Path, b: &Rect) -> bool {
     let n = path.len();
     let corner = |p: Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
-    // Cuatro lados: cada uno cambia una sola coordenada.
-    let mut last = None;
+    // Cuatro lados: cada uno cambia una sola coordenada, y no la misma que el anterior, que sería volver atrás.
+    let (mut last, mut side) = (None, None);
     n >= 4
         && path.segs().enumerate().all(|(i, s)| match s {
             Seg::Move(p) => i == 0 && last.replace(p).is_none() && corner(p),
-            Seg::Line(p) => last.replace(p).is_some_and(|q| (p.x == q.x) != (p.y == q.y)) && corner(p) && i < 5,
+            Seg::Line(p) => {
+                let q = last.replace(p).unwrap_or(p);
+                (p.x == q.x) != (p.y == q.y) && side.replace(p.x == q.x) != Some(p.x == q.x) && corner(p) && i < 5
+            }
             Seg::Curve(..) => false,
             Seg::Close => i + 1 == n && i >= 4,
         })

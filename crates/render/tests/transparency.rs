@@ -147,6 +147,14 @@ const WHITE: [u8; 3] = [255; 3];
 const RED: [u8; 3] = [255, 0, 0];
 const GRAY_GROUP: &str = "/Group << /S /Transparency /CS /DeviceGray >>";
 
+/// Un grupo que no necesita capa no separa las dos mitades de un píxel.
+#[test]
+fn dissolved_groups_keep_shared_edges() {
+    let doc =
+        pdf("/Resources << /XObject << /F 5 0 R >> >>", "10 10 .5 1 re f /F Do", &[form(GROUP, "10.5 10 .5 1 re f")]);
+    assert_eq!(draw_at(&doc, 1).at(10, 10), [0; 3]);
+}
+
 /// Rojo en toda la página bajo la máscara `/Mk`, cuyo diccionario es `smask` (su grupo es el objeto 5).
 fn masked(smask: &str, group: &str) -> Image {
     let res = format!("/ExtGState << /Mk << /SMask << {smask} /G 5 0 R >> >> >>");

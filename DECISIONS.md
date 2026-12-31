@@ -661,7 +661,32 @@ La norma pide fundir en el espacio del grupo, pero lo nuestro tampoco lo era: la
 La segunda arregla la foto y estropea otra página (de 7,3 a 11,8). La de la foto pasa de 14,5 a 6,4, con los jueces a entre 5 y 8 unos de otros. Se quita el modo por tintas del compositor, unas 290
 líneas menos, y en las demás páginas no cambia ni un byte.
 
+### Los bordes que comparten dos figuras lisas ya no se repasan
+
+Para buscar fallos antes que la arena, se dibujaron con los cuatro jueces sus listas de PDFs sorpresa ya publicadas. En las dos primeras, 2.502 páginas, perdíamos tres:
+la de `/All` (abajo) y dos por **ser más exactos que los demás**. Un marco oscuro con un trazo blanco encima, los dos con el mismo borde: donde el borde cubre medio píxel, multiplicar
+coberturas deja un cuarto de oscuro, y los cuatro jueces enseñan esa raya; el repaso por muestras (`samples.rs`) la quitaba entera, y a la arena le faltaba una raya de 200 px.
+
+| Repaso | Páginas perdidas de 2.502 | Conformidad | Corrientes | `dif` de Guiones |
+|---|---:|---:|---:|---:|
+| Siempre (0.1.7) | 2 | 353 | 408 | 0,028 |
+| Nunca | 3 (costuras entre teselas de imagen, que ningún juez enseña) | 353 | 408 | 2,505 |
+| **Solo entre imágenes, sombreados o mosaicos, si los parte su recorte, y en guiones más finos que el píxel** | **0** | 353 | 408 | 0,028 |
+
+También entre las casillas de un mosaico que se tocan a medio píxel (`Tape::joints`), que ningún lector separa. En los demás monstruos cuesta 0,02 de `dif` entre todos: 0,002 puntos, y una página vale 0,05. Donde solo hay figuras lisas ya ni se planea, así que además tarda menos.
+
+### Mosaicos dentro de mosaicos, por puntos
+
+Babel son cinco pisos de mosaicos, cada uno dibujado con el de debajo. Cada piso era una textura que promediaba lo promediado. Ahora (`dots.rs`), si todo es liso, opaco y sin huecos, el
+color de cada punto se busca bajando de celda en celda, con 16 × 16 puntos regulares por píxel, y se promedia solo al final. El `dif` pasa de 0,339 y 0,251 a 0,025 y 0,023, y la memoria, de 158
+a 21 MB.
+
+**No es más exacto que el área**: la referencia de la arena mira esos mismos 16 × 16 puntos, y con otra rejilla nos quedaríamos a 0,1. Lo de «no compensa resolver por muestras el zoom de
+Babel» (26-12) era con otras reglas. Con letras, transparencia, huecos o más de 16.000 millones de cuentas (hacia los 2.000 px de lado) va por el camino de siempre.
+
 ### Más de lo mismo
+
+- **Separación `/All`**: se pinta por su alternativo, como los cuatro jueces. Antes, «todas las tintas a la vez», que es lo que dice §8.6.6.4: un fondo al 21 % salía gris y no pardo.
 
 - **Letras de un mismo objeto de texto** (/TK, §9.3.8): si una cadena translúcida pisa a otra anterior del mismo BT…ET, el objeto entero va en un grupo knockout.
   Se decide al llegar a ET, así que el texto corriente no paga nada.

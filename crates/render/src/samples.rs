@@ -15,6 +15,10 @@
 //! de lo que pueden desviarse dos bordes rectos en esta rejilla (1/16 cada uno), la figura tiene ahí detalle más
 //! fino que las muestras (una línea fina, un ovillo de aristas) y en ese píxel se reparte uniforme, como a escala 1.
 //! Lo mismo si aplanarla otra vez cuesta mucho más que lo que se va a componer con ella.
+//!
+//! No se repasan los bordes de figuras de un solo color, aunque el resultado sea menos exacto: los demás lectores multiplican
+//! coberturas, y la raya tenue que eso deja a lo largo de un borde compartido se ve en todos (`DECISIONS.md`, «0.1.8»). Sí
+//! donde ninguno la deja o donde el error es grande: véase [`Pass::asked`].
 use super::{Blend, EDGE, Group, How, MAX_CLIPS_CACHED, Mark, Order, Prepared, Tape, lock};
 use gr_base::{Budget, Coverage, Error, FULL, FillRule, IRect, Paint, Path, Result, Rgba, Span, pool, try_vec};
 use gr_comp::{Conflicts, Layer, Mask};
@@ -155,8 +159,17 @@ struct Pass<'a> {
     size: usize,
     /// Recorte más fino que la rejilla: conservar la cobertura inicial de estos píxeles.
     keep: Vec<bool>,
+    /// Con menos de 2 tampoco se tocan. Suma 1 cada imagen, sombreado o casilla que cubre el píxel a medias, 2 si es el
+    /// recorte lo que lo parte (las teselas de una imagen no dejan ver la costura) y 2 un trazo de guiones más finos que él.
+    asked: Vec<u8>,
     /// Lo último que se pintó en cada píxel de la tanda, si lo cubre a medias: sus muestras, su área y su orden.
     last: Vec<(u64, f32, Option<&'a Order>)>,
+}
+
+/// Una imagen, un sombreado, una textura o parte de una casilla pegada a otra.
+fn textured(tape: &Tape, i: usize) -> bool {
+    let joint = tape.joints.get(tape.joints.partition_point(|r| r.end <= i));
+    joint.is_some_and(|r| r.start <= i) || tape.orders.get(i).is_some_and(|o| o.paint.solid().is_none())
 }
 
 /// Sustituye en `layers[0]`, recién dibujada por `Tape::draw` con `Layer::track`, los píxeles en conflicto: lo
@@ -185,6 +198,10 @@ pub(super) fn refine(
     if marks.is_empty() || events.saturating_mul(N as u64) > cap {
         return Ok(());
     }
+    let asks = |i: usize| textured(tape, i) || matches!(pre.shapes.get(i), Some(Ok((.., How::Dashed(_)))));
+    if !found.figures.iter().any(|f| asks(f.label as usize)) {
+        return Ok(());
+    }
     let mut pass = Pass {
         tape,
         pre,
@@ -202,6 +219,7 @@ pub(super) fn refine(
         colors: Vec::new(),
         size: 0,
         keep: Vec::new(),
+        asked: Vec::new(),
         last: Vec::new(),
     };
     let mut done = Vec::new();
@@ -425,6 +443,8 @@ impl<'a> Pass<'a> {
         let (tape, pre) = (self.tape, self.pre);
         self.keep.clear();
         self.keep.resize(at.len(), false);
+        self.asked.clear();
+        self.asked.resize(at.len(), 0);
         self.last.clear();
         self.last.resize(at.len(), Default::default());
         let slots = &Slots::new(at);
@@ -563,6 +583,18 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let colors = self.colors.len();
+            let textured = textured(tape, i);
+            if textured || matches!(how, How::Dashed(_)) {
+                for (n, &(j, area, _)) in self.hits[hits..].iter().enumerate() {
+                    let more = match clip.map_or(u64::MAX, |k| self.cuts[k + n]) {
+                        0 => 0,
+                        u64::MAX if textured => (area < 1.0) as u8,
+                        _ => 2,
+                    };
+                    let asked = &mut self.asked[j as usize];
+                    *asked = asked.saturating_add(more);
+                }
+            }
             if order.paint.solid().is_none() {
                 for (n, h) in self.hits[hits..].iter().enumerate() {
                     let (mut color, mut form) = ([[0.0; 4]], [[0.0; 4]]);
@@ -592,7 +624,7 @@ impl<'a> Pass<'a> {
         self.compose(count, &masks)?;
         for stripe in &self.stripes[..count] {
             let stripe = &*lock(stripe);
-            let kept = stripe.at.clone().zip(&self.keep[stripe.at.clone()]);
+            let kept = stripe.at.clone().map(|j| (j, self.keep[j] || self.asked[j] < 2));
             done.extend(kept.map(|(j, k)| (!k).then(|| stripe.layers[0].mean_samples(j - stripe.at.start))));
         }
         Ok(true)

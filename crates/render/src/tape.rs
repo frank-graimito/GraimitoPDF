@@ -14,6 +14,7 @@ use gr_comp::{Layer, Mode};
 use gr_raster::{Step, StrokeStyle};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -206,6 +207,8 @@ pub struct Tape {
     pub(crate) pixel: Option<f64>,
     /// Lleva muchos puntos por píxel (nested.rs): a sus máscaras suaves les sobran, y van `1 << COARSE` veces más pequeñas.
     pub(crate) points: bool,
+    /// Órdenes de casillas pegadas cuyos bordes caen a medio píxel, por tramos en orden y sin pisarse (samples.rs).
+    pub(crate) joints: Vec<Range<usize>>,
 }
 
 /// Figura lista para una escala: contorno en píxeles de esa escala, regla, caja y cómo se rasteriza.
@@ -688,6 +691,7 @@ impl Tape {
         self.orders.clear();
         self.marks.clear();
         self.single.clear();
+        self.joints.clear();
         self.epoch += 1;
         let states: Vec<_> = states.filter(|c| c.is_some()).collect();
         let mut used = vec![false; self.clips.len()];

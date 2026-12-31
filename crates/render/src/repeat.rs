@@ -219,6 +219,7 @@ impl Interp<'_> {
         }
         let mem = used.0 - start.used.0;
         let orders = &self.tape.orders[start.orders..];
+        let joints = self.tape.joints.last().is_some_and(|r| r.end > start.orders);
         let plain = |o: &Order| {
             let short = match &o.shape {
                 Shape::Fill(_) => true,
@@ -227,7 +228,11 @@ impl Interp<'_> {
             };
             short && o.blend.smask.is_none() && o.paint.solid().is_some()
         };
-        if mem > MAX_FORM || self.batch_len(start.orders.checked_sub(1)) != start.batch || !orders.iter().all(plain) {
+        if joints
+            || mem > MAX_FORM
+            || self.batch_len(start.orders.checked_sub(1)) != start.batch
+            || !orders.iter().all(plain)
+        {
             return;
         }
         let own = |c: Option<u32>| c.and_then(|c| (c as usize).checked_sub(start.clips)).map(|c| c as u32);

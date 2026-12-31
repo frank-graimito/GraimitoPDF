@@ -480,6 +480,13 @@ impl Interp<'_> {
                 }
             }
         }
+        if tiles > 1.0 && t.tight() && !t.aligned() {
+            let joints = &mut self.tape.joints;
+            while joints.last().is_some_and(|r| r.start >= before.0) {
+                joints.pop(); // los de los mosaicos de la celda
+            }
+            joints.push(before.0..self.tape.orders.len());
+        }
         self.end_group(group);
         Ok(true)
     }

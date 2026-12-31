@@ -157,6 +157,11 @@ fn layers_only_when_needed() {
 
 const WHITE: [u8; 3] = [255; 3];
 const RED: [u8; 3] = [255, 0, 0];
+/// Negro, pero de un sombreado: entre colores lisos no se repasan los bordes.
+const SHADE: &str = "/Pattern << /P << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray \
+                     /Coords [0 0 1 0] /Extend [true true] \
+                     /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >> >> >> >>";
+const SHADED: &str = "/Pattern cs /P scn";
 const GRAY_GROUP: &str = "/Group << /S /Transparency /CS /DeviceGray >>";
 
 /// Un grupo que no necesita capa no separa las dos mitades de un píxel.
@@ -762,8 +767,8 @@ fn codec_limit_keeps_page() {
 #[test]
 fn refinement_reuses_soft_mask() {
     let doc = pdf(
-        "/Resources << /ExtGState << /M << /SMask << /S /Alpha /G 5 0 R >> >> >> >>",
-        "/M gs 0 0 50.5 100 re f 50.5 0 49.5 100 re f",
+        &format!("/Resources << {SHADE} /ExtGState << /M << /SMask << /S /Alpha /G 5 0 R >> >> >> >>"),
+        &format!("/M gs {SHADED} 0 0 50.5 100 re f 50.5 0 49.5 100 re f"),
         &[form(GROUP, "0 0 100 100 re f")],
     );
     let budget = Budget::new(1 << 30, 1 << 30);
@@ -857,12 +862,12 @@ fn thin_clips_keep_exact_coverage() {
 fn thin_stripes_are_unbiased() {
     // De cada dos tiras de 1/16, una toca la rejilla y otra cae en el hueco.
     for (n, expected) in [(2, 223), (16, 0)] {
-        let mut content = String::new();
+        let mut content = format!("{SHADED} ");
         for i in 0..n {
             let y = 10.02 + i as f64 / 16.;
             content += &format!("0 {y} 100 .0625 re f ");
         }
-        let doc = pdf("", &content, &[]);
+        let doc = pdf(&format!("/Resources << {SHADE} >>"), &content, &[]);
         let img = Image(render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: None }).unwrap());
         assert_eq!(img.at(20, 10), [expected; 3]);
     }
@@ -887,7 +892,7 @@ fn a_line_drawn_twice_keeps_its_ink() {
 #[test]
 fn only_what_shows_is_a_repeated_line() {
     let ink = |content: &str, x: usize, y: usize| {
-        let doc = pdf("", content, &[]);
+        let doc = pdf(&format!("/Resources << {SHADE} >>"), content, &[]);
         255 - Image(render(&doc, &doc.page(0).unwrap(), 100, 100, &Options { k: None }).unwrap()).at(x, y)[0]
     };
     // La primera no se ve en (60, 70): cae fuera de su recorte. La otra va recortada por su propia figura.
@@ -895,10 +900,10 @@ fn only_what_shows_is_a_repeated_line() {
     let hidden = format!("q 0 0 m 100 0 l 0 100 l h W n 20 10 60 60.5 re f Q {clipped}");
     assert_eq!(ink(&hidden, 60, 70), ink(clipped, 60, 70));
     // Dos trazados que repiten una raya y se reparten otra fila por mitades.
-    let halves = "0 10 100 .5 re 0 20.25 100 .5 re f 0 10.5 100 .5 re 0 20.25 100 .5 re f";
-    assert_eq!(ink(halves, 40, 10), 255);
+    let halves = format!("{SHADED} 0 10 100 .5 re 0 20.25 100 .5 re f 0 10.5 100 .5 re 0 20.25 100 .5 re f");
+    assert_eq!(ink(&halves, 40, 10), 255);
     // La primera queda tapada por el blanco, y la última es la vecina de la segunda.
-    let line = "0 g 20 10.5 40 10 re f ";
+    let line = format!("{SHADED} 20 10.5 40 10 re f ");
     assert_eq!(ink(&format!("{line}1 g 20 5 40 20 re f {line}20 5 40 5.5 re f"), 40, 10), 255);
     // Con guiones también se repite.
     let dashed = "[3 3] 0 d .3 w 0 11 m 100 11 l S ";

@@ -206,7 +206,8 @@ fn defaults_none_and_nesting() {
         tint: tint.clone(),
     };
     close(make(&sep(b"X")).to_rgb(&[0.5]), [oetf(0.5); 3], 1e-4, "alternativo");
-    assert_eq!(make(&sep(b"All")).to_rgb(&[0.25]), [0.75; 3]);
+    // /All, por su alternativo, como los demás lectores (§8.6.6.4 dice que no se mire).
+    assert_eq!(make(&sep(b"All")).to_rgb(&[0.25]), make(&sep(b"X")).to_rgb(&[0.25]));
     assert!(!make(&sep(b"None")).marks() && make(&sep(b"All")).marks());
     let mut deep = ColorSpec::Gray;
     for _ in 0..40 {

@@ -106,8 +106,6 @@ enum Kind {
     Lab([f64; 3], [[f64; 3]; 3]),
     Palette(Vec<[f32; 3]>),
     Tint(Function, Compiled, ColorSpace),
-    /// Separation /All: todas las tintas a la vez. No mira ni el alternativo ni la función (§8.6.6.4).
-    All,
     /// Separation /None y DeviceN de solo /None: no deja marca.
     None,
 }
@@ -455,7 +453,6 @@ impl ColorSpace {
                 Self::of(Kind::Palette(colors), vec![[0.0, last as f64]])
             }
             ColorSpec::Separation { name, .. } if name == b"None" => Self::of(Kind::None, unit(1)),
-            ColorSpec::Separation { name, .. } if name == b"All" => Self::of(Kind::All, unit(1)),
             ColorSpec::Separation { alternate, tint, .. } => Self::tint(1, alternate, tint, defaults, depth, budget)?,
             ColorSpec::DeviceN { names, alternate, tint } => {
                 if names.is_empty() || names.len() > MAX_COMPS {
@@ -578,7 +575,7 @@ impl ColorSpace {
     pub fn initial(&self) -> Vec<f64> {
         match self.0.kind {
             Kind::Cmyk | Kind::DefaultCmyk(_) => vec![0.0, 0.0, 0.0, 1.0],
-            Kind::Tint(..) | Kind::All | Kind::None => vec![1.0; self.comps()],
+            Kind::Tint(..) | Kind::None => vec![1.0; self.comps()],
             _ => self.0.ranges.iter().map(|&r| clamp(0.0, r)).collect(),
         }
     }
@@ -619,7 +616,6 @@ impl ColorSpace {
             Kind::Gray => each.for_each(|(i, o)| *o = [f(0, i); 3]),
             Kind::Rgb => each.for_each(|(i, o)| *o = [f(0, i), f(1, i), f(2, i)]),
             Kind::Cmyk => each.for_each(|(i, o)| *o = cmyk(f(0, i), f(1, i), f(2, i), f(3, i))),
-            Kind::All => each.for_each(|(i, o)| *o = [1.0 - f(0, i); 3]),
             Kind::None => out.fill([1.0; 3]),
             Kind::Matrix(curves, m) => each.for_each(|(i, o)| {
                 let v = [0, 1, 2].map(|c| curves[c].eval(clamp(cols[c][i], UNIT)));

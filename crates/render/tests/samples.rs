@@ -264,14 +264,15 @@ fn group_with_opacity() {
 }
 
 /// Una imagen negra cortada en `n` tiras contiguas que ocupan 20..120 de una página de 160 px, giradas
-/// `degrees`: lo más claro de su interior.
-fn strips(n: usize, degrees: f64) -> u8 {
+/// `degrees`: lo más claro de su interior. Con `clip`, cada una recortada dos veces a su sitio.
+fn strips(n: usize, degrees: f64, clip: bool) -> u8 {
     let (s, c) = degrees.to_radians().sin_cos();
     let h = 100.0 / n as f64;
     let mut content = format!("0.625 0 0 0.625 0 0 cm 1 0 0 1 80 80 cm {c} {s} {} {c} 0 0 cm 1 0 0 1 -80 -80 cm\n", -s);
     for i in 0..n {
         let y = 20.0 + h * i as f64;
-        content += &format!("q 100 0 0 {h} 30 {y} cm /I Do Q\n");
+        let own = if clip { format!("30 {y} 99.8 {h} re W* n 30 {y} 100 {h} re W* n") } else { String::new() };
+        content += &format!("q {own} 100 0 0 {h} 30 {y} cm /I Do Q\n");
     }
     let dict = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
     let extra = [format!("<< {dict} /Length 1 >>\nstream\n\0\nendstream")];
@@ -293,7 +294,8 @@ fn strips(n: usize, degrees: f64) -> u8 {
 fn image_cut_in_strips_shows_no_background() {
     for n in [7, 60, 300] {
         for degrees in [0.0, 90.0, 23.0] {
-            assert_eq!(strips(n, degrees), 0, "{n} tiras a {degrees}°");
+            assert_eq!(strips(n, degrees, false), 0, "{n} tiras a {degrees}°");
+            assert!(degrees == 23.0 || strips(n, degrees, true) == 0, "{n} tiras recortadas a {degrees}°");
         }
     }
 }

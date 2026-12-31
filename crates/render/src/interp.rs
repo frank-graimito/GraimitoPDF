@@ -140,16 +140,14 @@ fn pt(x: f64, y: f64) -> Point {
     Point { x, y }
 }
 
-impl Clip {
-    /// ¿Es exactamente su caja?
-    fn square(&self) -> bool {
-        let m = &self.ctm;
-        // Se mira en cada figura: de un trazado largo, ni la caja.
-        self.path.len() <= 6
-            && (m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0)
-            && crate::group::rectangle(&self.path, &self.path.bounds())
-    }
+/// ¿Es exactamente su caja, vista en la página?
+pub(crate) fn upright(path: &Path, m: &Matrix) -> bool {
+    let (flat, turned) = (m.a.abs() + m.d.abs(), m.b.abs() + m.c.abs());
+    // Se mira en cada figura: de un trazado largo, ni la caja. El coseno de 90° no siempre es cero.
+    path.len() <= 6 && flat.min(turned) <= 1e-9 * flat.max(turned) && crate::group::rectangle(path, &path.bounds())
+}
 
+impl Clip {
     /// Un rectángulo que no llega al píxel de ancho o de alto: de lo que hay dentro, casi todo es borde.
     fn slim(&self) -> bool {
         self.bounds.x1 - self.bounds.x0 < 1.0 || self.bounds.y1 - self.bounds.y0 < 1.0
@@ -596,7 +594,7 @@ impl<'a> Interp<'a> {
         let gs = &self.gs;
         let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
         if let Some(rule) = fill {
-            let clip = gs.clip.and_then(|_| self.cutting(&path.bounds().transform(&gs.ctm)));
+            let clip = gs.clip.and_then(|_| self.cutting(path.bounds().transform(&gs.ctm), false).1);
             self.budget.take(size_of::<Order>() as u64)?;
             self.tape.orders.push(Order {
                 path: path.clone(),
@@ -674,7 +672,8 @@ impl<'a> Interp<'a> {
         };
         if ok {
             // Con un recorte que no sea mínimo no se mira: los lotes no lo hacen, y tiene que dar igual cómo se lean.
-            let clip = if fill.is_some() && self.slim_clip() { self.cutting(&b.transform(&gs.ctm)) } else { gs.clip };
+            let clip =
+                if fill.is_some() && self.slim_clip() { self.cutting(b.transform(&gs.ctm), false).1 } else { gs.clip };
             let specks = self.tape.specks(kind, gs.ctm, clip, None, self.budget)?;
             specks.pts.extend_from_slice(&self.dots);
             specks.finish(ink);
@@ -687,13 +686,17 @@ impl<'a> Interp<'a> {
     /// El recorte que le hace falta a una figura que no se sale de `area`, en la página. Un rectángulo que la contiene no
     /// le quita nada, y aplicarlo contaría dos veces lo que cubren los bordes que compartan: de un cuadrado de un quinto
     /// de píxel recortado a sí mismo quedaría 1/625. El que heredó el formulario se queda: véase `repeat.rs`.
-    fn cutting(&self, area: &gr_base::Rect) -> Option<u32> {
+    ///
+    /// Si la figura es justo su caja (`upright`), tampoco hace falta el que la corta a menos de un píxel de uno de sus lados:
+    /// basta con lo que queda de ella, que se devuelve. De una página hecha de tiras de imagen, cada una recortada a su
+    /// sitio, se vería el fondo por las juntas.
+    pub(crate) fn cutting(&self, mut area: gr_base::Rect, upright: bool) -> (gr_base::Rect, Option<u32>) {
         const NEAR: f64 = 1e-6;
         const DEEP: usize = 64;
         let outer = self.floor.checked_sub(1).and_then(|i| self.stack.get(i)?.clip);
         let mut at = self.gs.clip;
         if self.fx.tiled {
-            return at; // `tile::joined` deshace en los bordes lo que quitan los dos
+            return (area, at); // `tile::joined` deshace en los bordes lo que quitan los dos
         }
         // Con tope: cada figura de una página con miles de recortes anidados los recorrería todos.
         for _ in 0..DEEP {
@@ -701,12 +704,25 @@ impl<'a> Interp<'a> {
             let b = c.bounds;
             let inside =
                 b.x0 <= area.x0 + NEAR && b.y0 <= area.y0 + NEAR && b.x1 >= area.x1 - NEAR && b.y1 >= area.y1 - NEAR;
-            if !inside || !c.square() {
+            let left = gr_base::Rect {
+                x0: b.x0.max(area.x0),
+                y0: b.y0.max(area.y0),
+                x1: b.x1.min(area.x1),
+                y1: b.y1.min(area.y1),
+            };
+            let near = |a: f64, b: f64| (a - b).abs() < 1.0;
+            let trims = upright
+                && (near(b.x0, area.x0) || near(b.y0, area.y0) || near(b.x1, area.x1) || near(b.y1, area.y1))
+                && (left.x0 < left.x1 && left.y0 < left.y1);
+            if !(inside || trims) || !self::upright(&c.path, &c.ctm) {
                 break;
+            }
+            if !inside {
+                area = left;
             }
             at = c.parent;
         }
-        at
+        (area, at)
     }
 
     pub(crate) fn push_clip(&mut self, path: Arc<Path>, rule: FillRule) -> Result<()> {

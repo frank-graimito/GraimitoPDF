@@ -6,7 +6,7 @@ Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra depend
 protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.6 hace un 97,81 % con las reglas del 30-12-2026 (99,84 % con las del 28).
 
 ```sh
-cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.7 --locked graimito
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.8 --locked graimito
 graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
@@ -25,22 +25,21 @@ No es un visor con ventana, no edita ni extrae texto.
 
 ## Cómo va
 
-Resultados oficiales de la 0.1.6 en PDF Arena, con las pruebas del 30-12-2026, en un M1 Pro de 32 GB. La columna de la 0.1.7 es de aquí (M2 de 8 GB,
-con los casos de la semilla 344430630; con otras dos semillas, Texto, Conformidad y los hostiles dan lo mismo): la oficial la dará la arena.
+Resultados oficiales de la 0.1.7 en PDF Arena, con las pruebas del 31-12-2026, en un M1 Pro de 32 GB. La columna de la 0.1.8 es de aquí (M2 de 8 GB,
+con los casos de la semilla 344430630): la oficial la dará la arena.
 
-| Prueba | 0.1.6, oficial | 0.1.7, medida aquí |
+| Prueba | 0.1.7, oficial | 0.1.8, medida aquí |
 |---|---:|---:|
-| **Nota** | **97,81 %** | sin medir |
-| Texto, letra a letra | 175/177 | 177/177 |
-| Conformidad | 235/239 | 238/239 |
-| Ficheros hostiles | 277/277 | 277/277 |
-| PDFs corrientes generados | 408/408 | 408/408 |
-| PDFs reales | 99,86 % | 1.330/1.330 (600 al azar) |
-| Monstruos | 98,07 % | 98,9 % |
-| Interactividad | 99,88 % | sin medir |
+| **Nota** | **99,345 %** | sin medir |
+| Texto, letra a letra | 177/177 | @T@ |
+| Conformidad | 347/353 | @C@ |
+| Ficheros hostiles | 288/288 | @E@ |
+| PDFs corrientes generados | 408/408 | @P@ |
+| PDFs reales, los de siempre y los sorteados | 800/800 y 1.400/1.401 | @R@ |
+| Monstruos | 99,37 % | @M@ |
+| Interactividad | 99,89 % | sin medir |
 
-Lo que falta: `type3_modo`, una prueba de Conformidad que se deja fallar a propósito porque acertarla estropea dos páginas reales, y parecido en los monstruos
-(el Fractal, el Infinito y Babel). Donde se cruzan los guiones más finos que el píxel de un trazo con cientos de miles, el tono sale más claro de la cuenta.
+Lo que falta: parecido en los monstruos (el Fractal, el Infinito, el Oráculo y el Ovillo). Donde se cruzan los guiones más finos que el píxel de un trazo con cientos de miles, el tono sale más claro de la cuenta.
 
 Son unas 50.700 líneas de Rust en 12 crates, más 9.200 de pruebas (479). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 

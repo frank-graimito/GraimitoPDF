@@ -687,7 +687,10 @@ Babel» (26-12) era con otras reglas. Con letras, transparencia, huecos o más d
 ### Más de lo mismo
 
 - **Separación `/All`**: se pinta por su alternativo, como los cuatro jueces. Antes, «todas las tintas a la vez», que es lo que dice §8.6.6.4: un fondo al 21 % salía gris y no pardo.
-
+- **Una imagen recortada a menos de un píxel de su borde se recorta como figura**, en vez de multiplicar coberturas: en una portada hecha de tiras, cada una con dos
+  recortes a su sitio, la junta dejaba ver un 62 % de fondo. Es la única página que faltaba en otras cuatro listas de la arena (3.829 páginas). Con los rellenos lisos no se
+  hace: varios bajo un mismo recorte ya se componen juntos, y así se perdía.
+- **`type3_modo` ya pasa sin tocar nada**: la arena lo juzgaba al revés y lo corrigió el 31-12 (issue 186).
 - **Letras de un mismo objeto de texto** (/TK, §9.3.8): si una cadena translúcida pisa a otra anterior del mismo BT…ET, el objeto entero va en un grupo knockout.
   Se decide al llegar a ET, así que el texto corriente no paga nada.
 - **Un recorte que contiene la figura no se aplica**: cobertura por cobertura dejaba a un cuarto un borde que valía la mitad.

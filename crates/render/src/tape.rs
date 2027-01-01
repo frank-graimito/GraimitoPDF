@@ -437,7 +437,7 @@ pub(crate) fn tall_rows(w: usize, k: usize) -> usize {
 impl Prepared {
     /// Apunta qué órdenes toca cada banda de `step` filas, para que ninguna las recorra todas. Con figuras que tocan
     /// demasiadas no se hace: las listas ocuparían más que la cinta.
-    fn index(&mut self, step: i32, height: i32) {
+    pub(crate) fn index(&mut self, step: i32, height: i32) {
         let mut lists = vec![Vec::new(); height.div_euclid(step) as usize + 1];
         let mut room = 8 * self.shapes.len() + 4096;
         for (i, shape) in self.shapes.iter().enumerate() {
@@ -459,7 +459,7 @@ impl Prepared {
     }
 
     /// Las órdenes que hay que mirar en `area`, si es una de las bandas de [`Prepared::index`].
-    fn within(&self, area: IRect) -> Option<&[u32]> {
+    pub(crate) fn within(&self, area: IRect) -> Option<&[u32]> {
         let (step, lists) = &self.bands;
         let one = *step > 0 && area.y0 % step == 0 && area.height() <= *step as usize;
         one.then(|| lists.get((area.y0 / step) as usize)).flatten().map(|l| &l[..])
@@ -1256,11 +1256,16 @@ impl Tape {
         // Fuera de las bandas de la página, y si no se pudieron repartir, se recorren todas y se descarta por caja.
         let mine = pre.within(area);
         let count = mine.map_or(self.orders.len(), <[u32]>::len);
+        let mut hidden = 0usize;
         for at in 0..=count {
             let i = if at == count { self.orders.len() } else { mine.map_or(at, |m| m[at] as usize) };
             while let Some((at, (_, mark))) = marks.next_if(|(_, (at, _))| *at as usize <= i) {
                 if matches!(mark, Mark::Skip) {
                     continue; // sin capa: las figuras diminutas de un lado y otro se siguen juntando
+                }
+                if hidden > 0 {
+                    hidden = if matches!(mark, Mark::End) { hidden - 1 } else { hidden + 1 };
+                    continue;
                 }
                 let top = depth + open.len();
                 held.flush(&mut layers[top])?;
@@ -1270,6 +1275,10 @@ impl Tape {
                             layers.push(Layer::default());
                         }
                         let part = pre.groups[at].intersect(area);
+                        if self.points && part.is_empty() {
+                            hidden = 1; // ni él ni lo que lleva dentro tocan esta baldosa, y hay decenas de miles
+                            continue;
+                        }
                         budget.take(layer_bytes(group, part))?;
                         let (parents, children) = layers.split_at_mut(top + 1);
                         budget.work(PIXEL * (part.width() * part.height()) as u64)?;
@@ -1305,6 +1314,9 @@ impl Tape {
             let Some(order) = self.orders.get(i) else { break };
             let top = depth + open.len();
             let (path, rule, bounds, how) = pre.shapes[i].as_ref().map_err(Clone::clone)?;
+            if hidden > 0 {
+                continue;
+            }
             let part = bounds.intersect(layers[top].area());
             if let (How::Dabs(d), Shape::Specks(s)) = (how, &order.shape) {
                 let clip = match order.clip {

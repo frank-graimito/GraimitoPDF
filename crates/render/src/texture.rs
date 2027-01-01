@@ -17,8 +17,9 @@ const MIN_SIDE: f64 = 64.0;
 const FEW: usize = 64;
 /// Puntos seguidos que se leen juntos.
 const RUN: usize = 64;
-/// Ancho de una baldosa de puntos.
+/// Ancho de una baldosa de puntos, y trabajo de descartar en ella cada orden de su banda y cada marca de la cinta.
 const TILE: usize = 1024;
+const PASS: u64 = 4;
 /// Muestras por eje que toma un píxel, como mucho: las que hay con 16 por píxel y el lado redondeado a potencia de dos.
 const TAPS: usize = 32;
 
@@ -73,10 +74,14 @@ impl Texture {
         let few = shifts.len() <= FEW;
         let outlines = Arc::default();
         let make = |m| tape.prepare_with(m, all, Arc::clone(&outlines), work);
-        let ready: Vec<Prepared> = if few { shifts.iter().map(make).collect::<Result<_>>()? } else { Vec::new() };
+        let mut ready: Vec<Prepared> = if few { shifts.iter().map(make).collect::<Result<_>>()? } else { Vec::new() };
         let whole = whole.map(|t| Ok::<_, Error>((t, t.prepare(&Matrix::IDENTITY, all, work)?))).transpose()?;
         let dust = tape.dust();
         let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64).next_multiple_of(fine) } else { h };
+        if tape.points {
+            // Son decenas de miles de baldosas: que ninguna recorra toda la cinta.
+            ready.iter_mut().for_each(|p| p.index(rows as i32, h as i32));
+        }
         let (kept, each) = (w / fine * (h / fine), rows / fine * (w / fine));
         let mut top = gr_paint::blank::<[u16; 4]>(if dotted { 0 } else { kept })?;
         let mut dots = gr_paint::blank::<[u8; 4]>(if dotted { kept } else { 0 })?;
@@ -106,6 +111,10 @@ impl Texture {
                             &own
                         }
                     };
+                    if tape.points {
+                        let orders = pre.within(area).map_or(tape.orders.len(), <[u32]>::len);
+                        work.work(PASS * (orders + tape.marks.len()) as u64)?;
+                    }
                     // Las pinturas de una celda desplazada se leen donde estaban.
                     let back = Matrix::new(1.0, 0.0, 0.0, 1.0, -m.e, -m.f);
                     tape.draw_whole(pre, area, &back, &mut layers, 0, work)?;
@@ -700,6 +709,43 @@ mod tests {
         let mut row = [[9.0; 4]; 50];
         strips.row(100, 50, &mut row);
         assert!(row == [[0.0; 4]; 50]);
+    }
+
+    /// Una baldosa de puntos se salta los grupos que no la tocan, sale lo mismo que sin baldosas y mirarlos se cobra: con
+    /// cientos de miles, el trabajo anotado era el de unos pocos y la página se perdía por tiempo.
+    #[test]
+    fn tiles_pay_for_the_groups_they_skip() {
+        use crate::tape::{Blend, Group, Mark, Order, Shape};
+        let draw = |w: usize, n: usize, points: bool, fine: usize| {
+            let mut tape = Tape { points, ..Tape::default() };
+            for i in 0..n {
+                let mut path = gr_base::Path::new();
+                path.rect((i * 37 % 1000) as f64, (i * 91 % 1000) as f64, 9.3, 7.6);
+                let blend = Blend { mode: gr_comp::Mode::Multiply, alpha: 0.5, ..Blend::NORMAL };
+                let group = Group { isolated: true, knockout: false, blind: false, blend };
+                for color in [[0.2, 0.4, 0.1, 0.5], [0.9, 0.1, 0.3, 1.0]] {
+                    let at = tape.orders.len() as u32;
+                    tape.marks.push((at, Mark::Begin(group.clone())));
+                    tape.orders.push(Order {
+                        path: Arc::new(path.clone()),
+                        shape: Shape::Fill(gr_base::FillRule::NonZero),
+                        ctm: Matrix::IDENTITY,
+                        paint: Arc::new(gr_base::Solid(color)),
+                        blend: Blend::NORMAL,
+                        clip: None,
+                    });
+                }
+                let end = tape.orders.len() as u32;
+                tape.marks.extend([(end, Mark::End), (end, Mark::End)]);
+            }
+            let budget = Budget::new(1 << 30, 1 << 40);
+            let t = Texture::draw(&tape, (w / fine, 1024 / fine), &[Matrix::IDENTITY], fine, None, &budget, &budget);
+            (t.unwrap().levels, budget.used().1)
+        };
+        assert!(draw(4096, 500, true, 4).0 == draw(4096, 500, false, 4).0);
+        let extra = |w| draw(w, 500, true, 1).1 - draw(w, 0, true, 1).1;
+        // 48 baldosas más, con 2.000 marcas cada una, entre cuatro hilos.
+        assert!(extra(4096) - extra(1024) >= 48 * 2000 * PASS / 4);
     }
 
     #[test]

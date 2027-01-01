@@ -9,6 +9,38 @@ use std::sync::Arc;
 const MAX_ANNOTS: usize = 1 << 16;
 /// Hidden (2) y NoView (32): no se muestran en pantalla. Print (4) no oculta.
 const HIDDEN: i64 = 2 | 32;
+/// Invisible (1): solo oculta la de un tipo que no está en la norma (tabla 171).
+const INVISIBLE: i64 = 1;
+const KINDS: [&[u8]; 28] = [
+    b"Text",
+    b"Link",
+    b"FreeText",
+    b"Line",
+    b"Square",
+    b"Circle",
+    b"Polygon",
+    b"PolyLine",
+    b"Highlight",
+    b"Underline",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Caret",
+    b"Stamp",
+    b"Ink",
+    b"Popup",
+    b"FileAttachment",
+    b"Sound",
+    b"Movie",
+    b"Screen",
+    b"Widget",
+    b"PrinterMark",
+    b"TrapNet",
+    b"Watermark",
+    b"3D",
+    b"Redact",
+    b"Projection",
+    b"RichMedia",
+];
 /// NoRotate (16): la apariencia no gira con /Rotate de la página.
 const NO_ROTATE: i64 = 16;
 /// Trabajo de una anotación que se ha dejado a medias porque lo suyo no cabía.
@@ -42,11 +74,10 @@ impl Interp<'_> {
     fn annotation(&mut self, item: &Obj, page: &Page, res: &Dict) -> Result<()> {
         let obj = self.doc.resolve(item)?;
         let Some(dict) = obj.as_dict() else { return Ok(()) };
-        if matches!(dict.name(b"Subtype"), Some(b"Popup" | b"Link")) {
-            return Ok(());
-        }
+        let kind = self.doc.at(dict, b"Subtype")?;
+        let kind = kind.as_name().unwrap_or_default();
         let flags = self.flags(dict);
-        if flags & HIDDEN != 0 {
+        if kind == b"Popup" || flags & HIDDEN != 0 || flags & INVISIBLE != 0 && !KINDS.contains(&kind) {
             return Ok(());
         }
         if !self.listed_visible(dict)? {
@@ -245,16 +276,30 @@ mod tests {
     }
 
     #[test]
-    fn popup_link_and_missing_ap_are_silent() {
+    fn popup_unknown_and_missing_ap_are_silent() {
         let extra = [
             "<< /Type /Annot /Subtype /Popup /Rect [0 0 100 100] /AP << /N 8 0 R >> >>",
-            "<< /Type /Annot /Subtype /Link /Rect [0 0 100 100] /AP << /N 8 0 R >> >>",
+            "<< /Type /Annot /Subtype /Rara /F 1 /Rect [0 0 100 100] /AP << /N 8 0 R >> >>",
             "<< /Type /Annot /Subtype /Square /Rect [0 0 100 100] /C [1 0 0] >>",
             &form("/BBox [0 0 100 100]", "1 0 0 rg 0 0 100 100 re f"),
         ];
         let px = draw("/MediaBox [0 0 100 100] /Annots [5 0 R 6 0 R 7 0 R]", "", &extra);
         assert_eq!(count(&px, RED), 0);
         assert_eq!(count(&px, WHITE), 100 * 100);
+    }
+
+    /// Un enlace con apariencia la enseña, y /F Invisible solo cuenta en los tipos que no son de la norma.
+    #[test]
+    fn link_shows_its_appearance() {
+        for kind in ["/Link", "/Link /F 1", "/Rara", "7 0 R"] {
+            let extra = [
+                &format!("<< /Type /Annot /Subtype {kind} /Rect [0 0 100 100] /AP << /N 6 0 R >> >>")[..],
+                &form("/BBox [0 0 100 100]", "0 1 0 rg 0 0 100 100 re f"),
+                "/Stamp",
+            ];
+            let px = draw("/MediaBox [0 0 100 100] /Annots [5 0 R]", "", &extra);
+            assert_eq!(count(&px, GREEN), 100 * 100, "{kind}");
+        }
     }
 
     #[test]

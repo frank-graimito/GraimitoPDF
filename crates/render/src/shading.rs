@@ -103,6 +103,7 @@ impl Interp<'_> {
         if area.is_empty() {
             return Ok(());
         }
+        self.no_dots()?;
         let clip = self.gs.clip;
         // /BBox recorta con su cobertura, como cualquier trazado.
         if let Some(&[x0, y0, x1, y1]) = o.as_dict().map(|d| numbers(self.doc, d, b"BBox")).transpose()?.as_deref() {
@@ -130,6 +131,7 @@ impl Interp<'_> {
         if self.doc.at(&d, b"PatternType")?.as_int() != Some(2) {
             return Ok(false);
         }
+        self.no_dots()?;
         let home = self.gs.home;
         // La textura trae su propia caja en fx.page. Al repetir la celda
         // directamente, su /BBox viaja en el recorte de cada copia.

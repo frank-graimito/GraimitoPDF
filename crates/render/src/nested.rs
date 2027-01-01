@@ -273,6 +273,7 @@ impl Interp<'_> {
         if self.running.contains(&s.id.num) {
             return Ok(true); // se contiene a sí mismo: se omite
         }
+        self.no_dots()?;
         self.budget.work(PLACE)?;
         let head = self.head(s)?;
         let Some(bbox) = head.bbox.as_ref().map(|p| p.bounds()).filter(|b| !b.is_empty()) else { return Ok(false) };

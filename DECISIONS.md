@@ -708,6 +708,9 @@ dibujo que lo que arregla en el borde. El Gigapíxel se queda en 0,022.
 - Un recorte rectangular a menos de un píxel del borde de la imagen cuenta por los píxeles que toca, como ella. Si no, entre dos tiras abiertas bajo el mismo recorte se ve la junta:
   se perdía una página.
 - **Abrir también los recortes de todo lo demás**, como hacen tres jueces: 3,258 → 3,240 al más cercano. No compensa lo que toca.
+- **Salvo el recorte que ya se ha quitado a una figura que llega a su borde**: ese se abre también para lo demás. Si no, un relleno claro encima de una foto o de un fondo
+  recortados a su sitio los tapaba a medias en el píxel del borde, y quedaba una raya oscura alrededor: dos páginas perdidas de 6.212, y ninguna al abrirlo. Y si los recortes
+  no tienen nada en común no se abre ninguno: dejaban ver una raya entera de lo que no se ve.
 - **Recortar así los rellenos lisos**: varios bajo un mismo recorte ya se componen juntos, y se perdía.
 - Dentro de un mosaico, una máscara o una letra Type 3, la parte exacta, como antes.
 

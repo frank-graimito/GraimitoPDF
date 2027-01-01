@@ -79,17 +79,18 @@ impl Interp<'_> {
         }
         // Con su trazado y su pintura, que son de cada orden.
         self.budget.take(size_of::<Order>() as u64 + 256)?;
-        let gs = &self.gs;
-        let mut clip = gs.clip;
+        let mut clip = self.gs.clip;
         if clip.is_some() {
             let area = path.bounds().transform(&ctm);
             let left;
             (left, clip) = self.cutting(area, upright(&path, &ctm));
+            self.open_clips(area, clip);
             if left != area {
                 (path, ctm) = (Path::new(), Matrix::IDENTITY);
                 path.rect(left.x0, left.y0, left.x1 - left.x0, left.y1 - left.y0);
             }
         }
+        let gs = &self.gs;
         self.tape.orders.push(Order {
             path: Arc::new(path),
             shape: Shape::Fill(FillRule::NonZero),

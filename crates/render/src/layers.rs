@@ -132,7 +132,7 @@ impl Interp<'_> {
     fn oc_visible_fresh(&mut self, oc: &Obj) -> Result<bool> {
         let resolved = self.doc.resolve(oc)?;
         let Some(dict) = resolved.as_dict() else { return Ok(true) };
-        if dict.name(b"Type") == Some(b"OCMD")
+        if self.doc.at(dict, b"Type")?.as_name() == Some(b"OCMD")
             || dict.get(b"OCGs").is_some()
             || dict.get(b"VE").is_some()
             || dict.get(b"P").is_some()
@@ -149,8 +149,8 @@ impl Interp<'_> {
         let Some(props) = props.as_dict() else { return Ok(()) };
         let conf = self.doc.at(props, b"D")?;
         let conf = conf.as_dict();
-        let base_off = conf.and_then(|d| d.name(b"BaseState")) == Some(b"OFF");
-        let default_on = !base_off;
+        let base = conf.map_or(Ok(Obj::Null), |d| self.doc.at(d, b"BaseState"))?;
+        let default_on = base.as_name() != Some(b"OFF");
         if let Obj::Array(list) = self.doc.at(props, b"OCGs")? {
             for item in list.iter().take(MAX_OCGS) {
                 if let Some(r) = item.as_ref() {
@@ -161,7 +161,7 @@ impl Interp<'_> {
         if let Some(conf) = conf {
             self.apply_list(conf, b"ON", true)?;
             self.apply_list(conf, b"OFF", false)?;
-            // /AS: MuPDF y PDFium lo aplican; Poppler y PDFKit no. No se toca el estado de /D.
+            self.apply_usage(conf)?;
         }
         Ok(())
     }
@@ -171,6 +171,38 @@ impl Interp<'_> {
         for item in list.iter().take(MAX_OCGS) {
             if let Some(r) = item.as_ref() {
                 self.layers.on.insert(r.num, on);
+            }
+        }
+        Ok(())
+    }
+
+    /// /AS (§8.11.4.4): en pantalla manda lo que dice /Usage de cada grupo en las categorías que se citan, y basta un OFF.
+    /// De las que dependen de quien mira, solo se sabe responder a View.
+    fn apply_usage(&mut self, conf: &Dict) -> Result<()> {
+        let uses = self.doc.at(conf, b"AS")?;
+        for u in uses.as_array().into_iter().flatten().take(MAX_OCGS) {
+            self.budget.work(READ)?;
+            let u = self.doc.resolve(u)?;
+            let Some(u) = u.as_dict() else { continue };
+            let categories = self.doc.at(u, b"Category")?;
+            let mut view = false;
+            for c in categories.as_array().into_iter().flatten().take(16) {
+                view |= self.doc.resolve(c)?.as_name() == Some(b"View");
+            }
+            if !view || self.doc.at(u, b"Event")?.as_name() != Some(b"View") {
+                continue;
+            }
+            let groups = self.doc.at(u, b"OCGs")?;
+            for g in groups.as_array().into_iter().flatten().take(MAX_OCGS) {
+                self.budget.work(READ)?;
+                let Some(r) = g.as_ref() else { continue };
+                let mut state = self.doc.resolve(g)?;
+                for key in [&b"Usage"[..], b"View", b"ViewState"] {
+                    state = state.as_dict().map_or(Ok(Obj::Null), |d| self.doc.at(d, key))?;
+                }
+                if let Some(on @ (b"ON" | b"OFF")) = state.as_name() {
+                    self.layers.on.insert(r.num, on == b"ON");
+                }
             }
         }
         Ok(())
@@ -202,7 +234,7 @@ impl Interp<'_> {
         if flags.is_empty() {
             return Ok(true);
         }
-        Ok(match dict.name(b"P").unwrap_or(b"AnyOn") {
+        Ok(match self.doc.at(dict, b"P")?.as_name().unwrap_or(b"AnyOn") {
             b"AllOn" => flags.iter().all(|&v| v),
             b"AnyOff" => flags.iter().any(|&v| !v),
             b"AllOff" => flags.iter().all(|&v| !v),
@@ -233,7 +265,8 @@ impl Interp<'_> {
             return self.oc_visible(ve);
         }
         let Some(list) = resolved.as_array() else { return Ok(true) };
-        let Some(op) = list.first().and_then(Obj::as_name) else { return Ok(true) };
+        let op = list.first().map_or(Ok(Obj::Null), |o| self.doc.resolve(o))?;
+        let Some(op) = op.as_name() else { return Ok(true) };
         match op {
             b"Not" => Ok(!self.ve_item(list.get(1))?),
             b"And" => {
@@ -457,5 +490,33 @@ mod tests {
         );
         assert_eq!(count(&px, RED), 100 * 100);
         assert_eq!(count(&px, BLUE), 0);
+    }
+
+    #[test]
+    fn indirect_names_and_usage() {
+        let usage = "/Usage << /View << /ViewState /OFF >> /Print << /PrintState /OFF >> >>";
+        let auto = |event: &str| format!("/AS [<< /Event /{event} /Category [/View /Print] /OCGs [5 0 R] >>]");
+        for (conf, group, props, hidden) in [
+            ("/BaseState 7 0 R", "", "/C 5 0 R", true),
+            ("/OFF [5 0 R]", "", "/C << /Type /OCMD /OCGs [5 0 R 6 0 R] /P 8 0 R >>", true),
+            ("", "", "/C << /Type /OCMD /VE [9 0 R 5 0 R] >>", true),
+            (&auto("View"), usage, "/C 5 0 R", true),
+            (&auto("Print"), usage, "/C 5 0 R", false),
+            ("", usage, "/C 5 0 R", false),
+        ] {
+            let px = draw(
+                &format!("/OCProperties << /OCGs [5 0 R 6 0 R] /D << {conf} >> >>"),
+                &format!("/MediaBox [0 0 100 100] /Resources << /Properties << {props} >> >>"),
+                "/OC /C BDC 0 0 1 rg 0 0 100 100 re f EMC",
+                &[
+                    &format!("<< /Type /OCG /Name (C) {group} >>"),
+                    "<< /Type /OCG /Name (D) >>",
+                    "/OFF",
+                    "/AllOn",
+                    "/Not",
+                ],
+            );
+            assert_eq!(count(&px, BLUE), if hidden { 0 } else { 100 * 100 }, "{conf} {props}");
+        }
     }
 }

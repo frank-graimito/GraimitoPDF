@@ -201,8 +201,10 @@ impl Interp<'_> {
         };
         let gs = &mut self.gs;
         if op[0] == b'S' {
+            gs.stroke.shading = None;
             (gs.stroke.paint, gs.stroke_tiling) = (tiling.clone(), Some(tiling));
         } else {
+            gs.fill.shading = None;
             (gs.fill.paint, gs.fill_tiling) = (tiling.clone(), Some(tiling));
         }
         Ok(true)

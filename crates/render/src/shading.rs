@@ -3,7 +3,7 @@ use crate::color::{Ink, Space, reading};
 use crate::group::numbers;
 use crate::interp::{Interp, upright};
 use crate::tape::{Blend, Order, Shape};
-use gr_base::{Error, FillRule, IRect, Matrix, Paint, Path, Rect, Result, Rgba};
+use gr_base::{Error, FillRule, IRect, Matrix, Paint, Path, Rect, Result};
 use gr_doc::{Dict, Obj};
 use gr_paint::{Geometry, Look, Mesh, MeshKind, MeshSpec, Shading};
 use std::collections::HashMap;
@@ -42,22 +42,23 @@ pub(crate) fn matrix(v: &[f64]) -> Option<Matrix> {
     }
 }
 
-/// `ca` del /ExtGState de un patrón. ponytail: es lo único que se aplica de él; modo y máscara tendrían que
-/// viajar en la orden, y en los corpus nadie los pone.
-struct Faded(Arc<dyn Paint>, f32);
-
-impl Paint for Faded {
-    fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
-        self.0.row(x, y, out);
-        out.iter_mut().flatten().for_each(|v| *v *= self.1);
-    }
-
-    fn cost(&self) -> u64 {
-        self.0.cost().saturating_add(1)
-    }
-}
-
 impl Interp<'_> {
+    /// §11.6.7: el sombreado ve el fondo. Al grupo no aislado se le aplican
+    /// después la opacidad, la máscara y el modo de la figura.
+    pub(crate) fn put_ink(&mut self, mut order: Order) -> Result<()> {
+        let ink = if matches!(order.shape, Shape::Stroke(_)) { &self.gs.stroke } else { &self.gs.fill };
+        let mut group = None;
+        if let Some(inner) = &ink.shading {
+            let outer = std::mem::replace(&mut order.blend, inner.clone());
+            if !outer.plain() || self.fx.knockout {
+                group = Some(self.begin_group(false, false, outer)?);
+            }
+        }
+        self.tape.orders.push(order);
+        self.end_group(group);
+        Ok(())
+    }
+
     /// Píxeles que deja ver el recorte vigente.
     pub(crate) fn visible(&self) -> IRect {
         let mut seen = self.fx.page.map_or(IRect::new(-FAR, -FAR, FAR, FAR), |p| {
@@ -159,16 +160,13 @@ impl Interp<'_> {
                 [area.x0, area.y0, area.x1, area.y1],
             )
         });
+        let m = matrix(&numbers(self.doc, &d, b"Matrix")?).unwrap_or(Matrix::IDENTITY).then(&home);
         let paint = match key.and_then(|k| self.shadings.patterns.get(&k)) {
             Some(p) => p.clone(),
             None => {
-                let m = matrix(&numbers(self.doc, &d, b"Matrix")?).unwrap_or(Matrix::IDENTITY).then(&home);
                 let o = self.doc.at(&d, b"Shading")?;
                 let before = self.on_tape();
-                let Some(mut paint) = self.shading(&o, res, &m, area, true)? else { return Ok(false) };
-                if let Some(ca) = self.doc.at(&d, b"ExtGState")?.as_dict().and_then(|g| g.get(b"ca")?.as_f64()) {
-                    paint = Arc::new(Faded(paint, ca.clamp(0.0, 1.0) as f32));
-                }
+                let Some(paint) = self.shading(&o, res, &m, area, true)? else { return Ok(false) };
                 if let Some(k) = key {
                     let bytes = self.on_tape().saturating_sub(before);
                     if self.shadings.patterns.len() >= MAX_CACHED || self.shadings.bytes + bytes > MAX_BYTES {
@@ -183,8 +181,21 @@ impl Interp<'_> {
                 paint
             }
         };
+        let mut inner = Blend::NORMAL;
+        if let Some(g) = self.doc.at(&d, b"ExtGState")?.as_dict() {
+            let at = |k: &[u8]| self.doc.at(g, k);
+            inner.alpha = at(b"ca")?.as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
+            inner.shape_alpha = at(b"AIS")?.as_bool().unwrap_or(false);
+            inner.mode = self.blend_modes(&at(b"BM")?)?;
+            let mask = at(b"SMask")?;
+            let saved = std::mem::replace(&mut self.gs.ctm, m);
+            let soft = self.soft_mask(&mask);
+            self.gs.ctm = saved;
+            inner.smask = soft?;
+        }
+        let shading = (!inner.plain()).then_some(inner);
         let ink = if op[0] == b's' { &mut self.gs.fill } else { &mut self.gs.stroke };
-        *ink = Ink { paint, ..ink.clone() };
+        *ink = Ink { paint, shading, ..ink.clone() };
         Ok(true)
     }
 

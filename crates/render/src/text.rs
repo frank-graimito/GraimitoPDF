@@ -316,7 +316,8 @@ impl Interp<'_> {
                 stamps.last = Some((key, self.text.tm.e, strip));
             }
         }
-        if procs.is_none() && gs.text_knockout {
+        // El aplanado de texto no puede absorber grupos de un patrón.
+        if procs.is_none() && gs.text_knockout && gs.fill.shading.is_none() && gs.stroke.shading.is_none() {
             let clear = !dense
                 && (gs.alpha_fill < 1.
                     || gs.alpha_stroke < 1.
@@ -460,18 +461,24 @@ impl Interp<'_> {
             }
         }
         let gs = &self.gs;
-        let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
+        let blend = |gs: &crate::GState, alpha| Blend {
+            mode: gs.blend,
+            alpha,
+            shape_alpha: gs.alpha_is_shape,
+            smask: gs.smask.clone(),
+        };
         if matches!(mode & 3, 0 | 2) {
             self.budget.take(size_of::<Order>() as u64)?;
-            self.tape.orders.push(Order {
+            self.put_ink(Order {
                 path: path.clone(),
                 shape: Shape::Fill(FillRule::NonZero),
                 ctm,
                 paint: gs.fill.paint.clone(),
-                blend: blend(gs.alpha_fill),
+                blend: blend(gs, gs.alpha_fill),
                 clip: gs.clip,
-            });
+            })?;
         }
+        let gs = &self.gs;
         if matches!(mode & 3, 1 | 2) {
             self.text.strokes += 1;
             // El ancho y el guion viven en espacio de usuario, no en el de la fuente.
@@ -496,14 +503,14 @@ impl Interp<'_> {
                 }
                 self.text.turned.entry(key).or_insert_with(|| (path.clone(), make())).1.clone()
             };
-            self.tape.orders.push(Order {
+            self.put_ink(Order {
                 path: turned,
                 shape: Shape::Stroke(style),
                 ctm: translate(m.e, m.f).then(&gs.ctm),
                 paint: gs.stroke.paint.clone(),
-                blend: blend(gs.alpha_stroke),
+                blend: blend(gs, gs.alpha_stroke),
                 clip: gs.clip,
-            });
+            })?;
         }
         Ok(())
     }

@@ -39,6 +39,8 @@ pub enum Space {
 pub struct Ink {
     pub space: Space,
     pub paint: Arc<dyn Paint>,
+    /// Estado de `sh` dentro de un patrón de sombreado.
+    pub(crate) shading: Option<crate::Blend>,
 }
 
 /// Pintura que no deja marca: tinta `/None`, o `/Pattern` antes de elegir uno.
@@ -50,7 +52,7 @@ fn solid([r, g, b]: [f32; 3]) -> Arc<dyn Paint> {
 
 impl Default for Ink {
     fn default() -> Self {
-        Ink { space: Space::Unknown, paint: solid([0.0; 3]) }
+        Ink { space: Space::Unknown, paint: solid([0.0; 3]), shading: None }
     }
 }
 
@@ -90,6 +92,7 @@ impl Space {
 impl Ink {
     /// `cs`/`CS`: cambia de espacio y pone su color inicial.
     pub fn set_space(&mut self, space: Space) {
+        self.shading = None;
         self.paint = match &space {
             Space::Color(cs) if cs.marks() => solid(cs.to_rgb(&cs.initial())),
             Space::Unknown => solid([0.0; 3]),
@@ -104,6 +107,7 @@ impl Ink {
             return;
         }
         if let Some(rgb @ [r, g, b]) = self.space.rgb(c) {
+            self.shading = None;
             // Si nadie más la usa, vale la misma.
             if !Arc::get_mut(&mut self.paint).is_some_and(|p| p.recolor([r, g, b, 1.0])) {
                 self.paint = solid(rgb);

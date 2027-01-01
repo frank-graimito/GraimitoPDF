@@ -175,6 +175,25 @@ fn sh_fills_the_clip_and_patterns_keep_their_space() {
 }
 
 #[test]
+fn shading_blends_inside_the_figure() {
+    let mask = stream("/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>", b"0 0 50 100 re f");
+    let res = "/Pattern << /P << /PatternType 2 /ExtGState << /BM [/Unknown /Multiply] /ca .5
+        /SMask << /S /Alpha /G 5 0 R >> >> /Shading << /ShadingType 2 /ColorSpace /DeviceRGB
+        /Coords [0 0 1 0] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1]
+        /C0 [0 1 0] /C1 [0 1 0] /N 1 >> >> >> >> /ExtGState << /H << /ca .5 /CA .5 >> >>
+        /Font << /F << /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    for op in [
+        "/Pattern cs /P scn 0 0 100 100 re f",
+        "/Pattern CS /P SCN 10 w 0 50 m 100 50 l S",
+        "/Pattern cs /P scn BT /F 70 Tf 5 30 Td (HH) Tj ET",
+    ] {
+        let p = draw(res, format!("1 0 0 rg 0 0 100 100 re f /H gs {op}"), std::slice::from_ref(&mask));
+        assert!((0..50).any(|x| near(p.at(x, 50), [191, 0, 0], 1)), "{op}");
+        assert!((50..100).all(|x| p.at(x, 50) == [255, 0, 0]));
+    }
+}
+
+#[test]
 fn seven_kinds() {
     let bits = "/BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1]";
     let vertex = |x: u8, y: u8, c: [u8; 3]| [&[(x as f64 * 2.55) as u8, (y as f64 * 2.55) as u8][..], &c].concat();

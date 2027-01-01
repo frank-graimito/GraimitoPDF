@@ -617,18 +617,24 @@ impl<'a> Interp<'a> {
             self.open_clips(area, cut);
         }
         let gs = &self.gs;
-        let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
+        let blend = |gs: &crate::GState, alpha| Blend {
+            mode: gs.blend,
+            alpha,
+            shape_alpha: gs.alpha_is_shape,
+            smask: gs.smask.clone(),
+        };
         if let Some(rule) = fill {
             self.budget.take(size_of::<Order>() as u64)?;
-            self.tape.orders.push(Order {
+            self.put_ink(Order {
                 path: path.clone(),
                 shape: Shape::Fill(rule),
                 ctm: gs.ctm,
                 paint: gs.fill.paint.clone(),
-                blend: blend(gs.alpha_fill),
+                blend: blend(gs, gs.alpha_fill),
                 clip: cut,
-            });
+            })?;
         }
+        let gs = &self.gs;
         if stroke {
             let style = StrokeStyle {
                 width: gs.line_width,
@@ -645,12 +651,12 @@ impl<'a> Interp<'a> {
                 path: path.clone(),
                 ctm: gs.ctm,
                 paint: gs.stroke.paint.clone(),
-                blend: blend(gs.alpha_stroke),
+                blend: blend(gs, gs.alpha_stroke),
                 clip: gs.clip,
                 shape: Shape::Stroke(style.clone()),
             };
             if !self.tile_stroke(&path, &style)? {
-                self.tape.orders.push(order);
+                self.put_ink(order)?;
             }
         }
         self.end_group(group);
@@ -824,12 +830,7 @@ impl<'a> Interp<'a> {
                 b"FL" => gs.flatness = num.unwrap_or(gs.flatness),
                 b"SM" => gs.smoothness = num.unwrap_or(gs.smoothness),
                 b"SA" => gs.stroke_adjust = flag.unwrap_or(gs.stroke_adjust),
-                b"BM" => {
-                    // Un nombre, o una lista de la que vale el primero que se conozca.
-                    let names = v.as_array().unwrap_or(std::slice::from_ref(&v));
-                    self.budget.work(4 * names.len() as u64)?;
-                    gs.blend = names.iter().filter_map(Obj::as_name).find_map(blend_mode).unwrap_or_default();
-                }
+                b"BM" => self.gs.blend = self.blend_modes(&v)?,
                 b"SMask" => self.gs.smask = self.soft_mask(&v)?,
                 b"CA" => gs.alpha_stroke = num.map_or(gs.alpha_stroke, |a| a.clamp(0.0, 1.0) as f32),
                 b"ca" => gs.alpha_fill = num.map_or(gs.alpha_fill, |a| a.clamp(0.0, 1.0) as f32),
@@ -839,6 +840,13 @@ impl<'a> Interp<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Un nombre, o una lista de la que vale el primero que se conozca.
+    pub(crate) fn blend_modes(&self, v: &Obj) -> Result<gr_comp::Mode> {
+        let names = v.as_array().unwrap_or(std::slice::from_ref(v));
+        self.budget.work(4 * names.len() as u64)?;
+        Ok(names.iter().filter_map(Obj::as_name).find_map(blend_mode).unwrap_or_default())
     }
 
     /// `Do` de un formulario: su contenido con /Matrix delante de la CTM, recortado a /BBox y con sus

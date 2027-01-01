@@ -297,7 +297,8 @@ impl Interp<'_> {
         let first = f.inks.first().is_some_and(|i| i.0 == 0);
         // Un color de dispositivo es opaco; el que ya hubiera, hay que mirarlo.
         let ink = if first { f.inks.first().map(|i| i.1) } else { ink.paint.solid() };
-        let solid = crate::Ink { space: Space::Unknown, paint: Arc::new(Solid(ink.unwrap_or_default())) };
+        let solid =
+            crate::Ink { space: Space::Unknown, paint: Arc::new(Solid(ink.unwrap_or_default())), shading: None };
         let ink = self.speck_ink(&solid, alpha).filter(|_| clean && ink.is_some());
         let fits = match &f.done {
             Some((k, ctm, _)) => first && *k == kind && *ctm == gs.ctm,

@@ -265,6 +265,15 @@ impl Interp<'_> {
             }
         }
         self.budget.work(LETTER / 4 * items.len() as u64)?;
+        // En una cadena con TK el último relleno sustituye al anterior en toda su forma.
+        // Si coinciden exactamente, repetirlo solo acumularía cobertura en el borde.
+        let replace = !dense
+            && !patterned
+            && ts.mode == 0
+            && self.gs.text_knockout
+            && !self.gs.alpha_is_shape
+            && self.gs.fill.paint.opaque();
+        let mut previous = None;
         for item in items {
             if let Some(n) = number(item) {
                 self.advance(face.is_vertical(), -n / 1000. * ts.size);
@@ -294,6 +303,7 @@ impl Interp<'_> {
                 }
                 if ts.mode != 3
                     && !placed
+                    && !(replace && previous.replace((glyph.gid, m)) == Some((glyph.gid, m)))
                     && m.invert().is_some()
                     && let Some(path) = self.text.stamps.outline(&face, owner, glyph.gid, self.budget)?
                     && !path.is_empty()

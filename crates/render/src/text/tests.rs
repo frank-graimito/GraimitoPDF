@@ -190,6 +190,22 @@ fn knockout_overlapping_glyphs() {
     }
 }
 
+#[test]
+fn repeated_knockout_fill_keeps_edges_and_advance() {
+    let draw = |tk: bool, letters: &str| {
+        let doc = document(
+            &format!("{SIMPLE} /ExtGState << /G << /TK {tk} /ca .5 >> >>"),
+            &format!("/G gs BT /F 40 Tf 10 10 Td [{letters} (M) (A)] TJ ET"),
+            &[],
+        );
+        crate::render(&doc, &doc.page(0).unwrap(), 100, 100, &crate::Options::default()).unwrap()
+    };
+    assert_eq!(draw(true, ""), draw(true, &"(M) 600 ".repeat(1024)));
+    assert_ne!(draw(false, ""), draw(false, "(M) 600 "));
+    assert_ne!(draw(true, ""), draw(true, "(M) 500 "));
+    assert_ne!(draw(true, ""), draw(true, "(W) 600 "));
+}
+
 /// De un texto translúcido mayor que la página solo se guarda lo que se ve de ella.
 #[test]
 fn huge_translucent_text() {

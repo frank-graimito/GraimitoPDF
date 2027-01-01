@@ -675,6 +675,29 @@ coberturas deja un cuarto de oscuro, y los cuatro jueces enseñan esa raya; el r
 
 También entre las casillas de un mosaico que se tocan a medio píxel (`Tape::joints`), que ningún lector separa. En los demás monstruos cuesta 0,02 de `dif` entre todos: 0,002 puntos, y una página vale 0,05. Donde solo hay figuras lisas ya ni se planea, así que además tarda menos.
 
+### Las imágenes derechas llenan los píxeles que tocan
+
+Con esas listas ya enteras, se sortearon otras dos que no habíamos visto: 1 página perdida de 1.329. Cinco fotos en fila, cada una acabada a mitad de una columna y con una raya
+negra al lado: pintábamos la parte exacta y quedaba una raya de fondo; los cuatro jueces llenan el píxel. En otra lista pasaba algo parecido con una portada hecha
+de tiras de imagen, cada una recortada dos veces a su sitio: la cobertura multiplicada tres veces dejaba ver un 62 % de fondo en la junta.
+
+Distancia media en 1.200 páginas sorteadas de las 6.555 reales en que cambia algo:
+
+| | MuPDF | PDFium | Poppler | PDFKit | el más cercano | Gigapíxel, `dif` |
+|---|---:|---:|---:|---:|---:|---:|
+| Parte exacta | 3,02 | 4,12 | 5,86 | 4,45 | 3,166 | 0,022 |
+| **La imagen se estira hasta el píxel entero** | 2,42 | 3,50 | 5,25 | 4,86 | 2,656 | 1,242 |
+| Se abre la figura, y la imagen sigue en su sitio | 2,97 | 4,08 | 5,83 | 4,46 | 3,145 | 0,153 |
+
+Se estira, salvo la imagen con más de 256 muestras por píxel, que sigue con su parte exacta: ahí cada píxel es la media de tantas que moverlas un poco cambia más el
+dibujo que lo que arregla en el borde. El Gigapíxel se queda en 0,022.
+
+- Un recorte rectangular a menos de un píxel del borde de la imagen cuenta por los píxeles que toca, como ella. Si no, entre dos tiras abiertas bajo el mismo recorte se ve la junta:
+  se perdía una página.
+- **Abrir también los recortes de todo lo demás**, como hacen tres jueces: 3,258 → 3,240 al más cercano. No compensa lo que toca.
+- **Recortar así los rellenos lisos**: varios bajo un mismo recorte ya se componen juntos, y se perdía.
+- Dentro de un mosaico, una máscara o una letra Type 3, la parte exacta, como antes.
+
 ### Mosaicos dentro de mosaicos, por puntos
 
 Babel son cinco pisos de mosaicos, cada uno dibujado con el de debajo. Cada piso era una textura que promediaba lo promediado. Ahora (`dots.rs`), si todo es liso, opaco y sin huecos, el
@@ -684,12 +707,13 @@ a 21 MB.
 **No es más exacto que el área**: la referencia de la arena mira esos mismos 16 × 16 puntos, y con otra rejilla nos quedaríamos a 0,1. Lo de «no compensa resolver por muestras el zoom de
 Babel» (26-12) era con otras reglas. Con letras, transparencia, huecos o más de 16.000 millones de cuentas (hacia los 2.000 px de lado) va por el camino de siempre.
 
+Una revisión contra la 0.1.7 y contra dibujos ocho veces mayores encontró, antes de publicarlo: un pánico con coordenadas que no son números; páginas perdidas porque su trabajo y su memoria
+se cobraban a la página (ahora van aparte, con tope propio); texturas guardadas con los mosaicos de dentro sin resolver; rayas entre dos puntos que desaparecían de toda la página (si con puntos
+escalonados sale otra cosa, se usan esos); un color medio que suponía que lo de dentro cabe en la celda, y agujeros en el borde de las casillas. Por debajo de medio píxel vale el color medio.
+
 ### Más de lo mismo
 
 - **Separación `/All`**: se pinta por su alternativo, como los cuatro jueces. Antes, «todas las tintas a la vez», que es lo que dice §8.6.6.4: un fondo al 21 % salía gris y no pardo.
-- **Una imagen recortada a menos de un píxel de su borde se recorta como figura**, en vez de multiplicar coberturas: en una portada hecha de tiras, cada una con dos
-  recortes a su sitio, la junta dejaba ver un 62 % de fondo. Es la única página que faltaba en otras cuatro listas de la arena (3.829 páginas). Con los rellenos lisos no se
-  hace: varios bajo un mismo recorte ya se componen juntos, y así se perdía.
 - **`type3_modo` ya pasa sin tocar nada**: la arena lo juzgaba al revés y lo corrigió el 31-12 (issue 186).
 - **Letras de un mismo objeto de texto** (/TK, §9.3.8): si una cadena translúcida pisa a otra anterior del mismo BT…ET, el objeto entero va en un grupo knockout.
   Se decide al llegar a ET, así que el texto corriente no paga nada.

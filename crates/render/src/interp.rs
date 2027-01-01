@@ -689,8 +689,8 @@ impl<'a> Interp<'a> {
     /// de píxel recortado a sí mismo quedaría 1/625. El que heredó el formulario se queda: véase `repeat.rs`.
     ///
     /// Si la figura es justo su caja (`upright`), tampoco hace falta el que la corta a menos de un píxel de uno de sus lados:
-    /// basta con lo que queda de ella, que se devuelve. De una página hecha de tiras de imagen, cada una recortada a su
-    /// sitio, se vería el fondo por las juntas.
+    /// basta con lo que queda de ella, que se devuelve. El recorte cuenta entonces por los píxeles que toca, como la imagen
+    /// (`image::whole`). De una página hecha de tiras de imagen, cada una recortada a su sitio, se vería el fondo por las juntas.
     pub(crate) fn cutting(&self, mut area: gr_base::Rect, upright: bool) -> (gr_base::Rect, Option<u32>) {
         const NEAR: f64 = 1e-6;
         const DEEP: usize = 64;
@@ -702,7 +702,11 @@ impl<'a> Interp<'a> {
         // Con tope: cada figura de una página con miles de recortes anidados los recorrería todos.
         for _ in 0..DEEP {
             let Some(c) = at.filter(|_| at != outer).and_then(|i| self.tape.clips.get(i as usize)) else { break };
-            let b = c.bounds;
+            let mut b = c.bounds;
+            if upright {
+                (b.x0, b.y0) = ((b.x0 + 1e-3).floor(), (b.y0 + 1e-3).floor());
+                (b.x1, b.y1) = ((b.x1 - 1e-3).ceil(), (b.y1 - 1e-3).ceil());
+            }
             let inside =
                 b.x0 <= area.x0 + NEAR && b.y0 <= area.y0 + NEAR && b.x1 >= area.x1 - NEAR && b.y1 >= area.y1 - NEAR;
             let left = gr_base::Rect {

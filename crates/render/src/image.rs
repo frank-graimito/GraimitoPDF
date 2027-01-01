@@ -30,6 +30,9 @@ const MAX_DATA: usize = 512 << 20;
 const MAX_CACHED: usize = 128 << 20;
 /// Imágenes pequeñas que se recuerdan convertidas: 32 KB cada una.
 const MAX_READY: usize = 256;
+/// Muestras por píxel a partir de las que una imagen no se estira a píxeles enteros ([`whole`]): cada píxel es la media de tantas
+/// que moverlas un poco cambia más el dibujo que lo que arregla en el borde.
+const DENSE: f64 = 256.0;
 /// Con más de esto por leer, se lee ya ([`Interp::late_limit`]).
 const MAX_LATE: u64 = 64 << 20;
 /// Nanosegundos contados que se gastan como mucho en adelantar imágenes: aún no se han cobrado, y la página puede no poder
@@ -825,7 +828,12 @@ impl Interp<'_> {
     fn draw_image(&mut self, dict: &Arc<Dict>, data: Data, res: &Dict) -> Result<()> {
         self.budget.work(100)?;
         // Una letra Type 3 no: un guion saldría más gordo que el resto de la línea.
-        let ctm = if self.tape.direct && !self.in_glyph() { whole(self.gs.ctm) } else { self.gs.ctm };
+        let mut ctm = self.gs.ctm;
+        if self.tape.direct && !self.in_glyph() {
+            let side = |key: &[u8]| Ok::<_, Error>(self.doc.at(dict, key)?.as_f64().unwrap_or(0.0));
+            let dense = side(b"Width")? * side(b"Height")? > DENSE * (ctm.a * ctm.d - ctm.b * ctm.c).abs();
+            ctm = whole(ctm, if dense { 1.0 } else { f64::INFINITY });
+        }
         let unit = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
         let place = Place { ctm, area: self.visible() };
         if self.layers_hidden() || unit.transform(&ctm).pixels(place.area).is_empty() {
@@ -1646,11 +1654,12 @@ impl Loader<'_> {
     }
 }
 
-/// Una imagen derecha de menos de un píxel de ancho o de alto llena los píxeles que toca (§10.7.4), como en los motores
-/// maduros: hay programas que cortan un dibujo en miles de tiras así.
-fn whole(m: Matrix) -> Matrix {
+/// El sitio de una imagen derecha, estirada a los píxeles que toca (§10.7.4) en los ejes en que mide menos de `below`, como hacen
+/// los motores maduros: con la parte exacta, una foto pegada a una línea dejaba entre las dos una raya del fondo, y las
+/// tiras de menos de un píxel salían a medio tono.
+fn whole(m: Matrix, below: f64) -> Matrix {
     let axis = |size: f64, at: f64| {
-        if !(size.abs() > 0.0 && size.abs() < 1.0) {
+        if !(size.abs() > 0.0 && size.abs() < below) {
             return (size, at);
         }
         let (lo, hi) = (at.min(at + size), at.max(at + size));

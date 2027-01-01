@@ -1098,7 +1098,12 @@ impl Interp<'_> {
         {
             alpha = Alpha::Mask(m, plan);
         }
-        let decode = Some(numbers(self.doc, dict, b"Decode")?).filter(|d| !d.is_empty());
+        // §7.4.9: JPX fija la decodificación del color. Las máscaras pasan por plan_mask.
+        let decode = if last_filter(self.doc, dict).as_ref().and_then(Obj::as_name) == Some(b"JPXDecode") {
+            None
+        } else {
+            Some(numbers(self.doc, dict, b"Decode")?).filter(|d| !d.is_empty())
+        };
         let interpolate = self.doc.at(dict, b"Interpolate")?.as_bool().unwrap_or(false);
         // Con /Mask de colores o con paleta cuentan las muestras tal cual: promediadas serían otras.
         if key.is_none() && !head.indexed {
@@ -1889,6 +1894,24 @@ fn single(filter: &str, data: &str, side: usize) -> (Doc, Arc<Stream>, Head) {
     let doc = Doc::from_bytes(pdf.into_bytes()).unwrap();
     let stream = doc.get(gr_doc::Ref { num: 1, r#gen: 0 }).unwrap().as_stream().unwrap().clone();
     (doc, stream, Head { width: side, height: side, bits: 8, comps: 1, indexed: false, shrink: 1 })
+}
+
+#[test]
+fn jpx_decode_only_for_masks() {
+    for filter in ["/JPXDecode", "/AHx /JPXDecode", "/Fl"] {
+        let (doc, s, _) = single(&format!("{filter}]/Width 1/Height 1/Decode[1 0"), "", 1);
+        let budget = Budget::new(1 << 20, 1 << 20);
+        let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+        let place = Place { ctm: Matrix::IDENTITY, area: gr_base::IRect::new(0, 0, 1, 1) };
+        let res = Dict::default();
+        let plan = it.plan_image(&s.dict, Data::File(s.clone()), &res, &place).unwrap();
+        let Kind::Color(c) = plan.kind else { panic!() };
+        assert_eq!(c.decode.is_some(), filter == "/Fl");
+        for kind in [MaskKind::Soft, MaskKind::Stencil] {
+            let mask = it.plan_mask(&s.dict, &res, kind, &place).unwrap();
+            assert_eq!(mask.decode, Some(vec![1., 0.]));
+        }
+    }
 }
 
 /// Lo que no cabe en la parte de un hilo no es un fallo: se lee después, sola, y nadie lo ha cobrado ni apuntado antes.

@@ -123,6 +123,16 @@ fn known_g4_white_black() {
     assert!(unpack(&b, true).iter().all(|&x| x == 1), "negro {:?}", unpack(&b, true));
 }
 
+/// Con K > 0 el bit que dice cómo viene cada fila está aunque no haya fines de línea.
+#[test]
+fn mixed_rows_without_end_of_line() {
+    // 1, blanco 4, negro 4; 0, V0, V0. La primera acaba justo en un byte: alineada es igual.
+    for encoded_byte_align in [false, true] {
+        let p = Params { k: 4, columns: 8, rows: 2, encoded_byte_align, black_is_1: true, ..Params::default() };
+        assert_eq!(ccitt::decode(&[0b1101_1011, 0b0110_0000], &p).unwrap().data, [0x0F, 0x0F]);
+    }
+}
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }

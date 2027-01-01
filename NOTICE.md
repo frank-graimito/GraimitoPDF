@@ -29,5 +29,7 @@ GraimitoPDF es código propio. Aquí se apunta toda idea, tabla o dato tomado de
   girada. El tamaño y el salto, 29 y 12, salen de un barrido propio.
 - **OpenJPEG** (BSD-2): el dato de que no admite más de 32 cambios de progresión (POC) por tesela, para elegir nuestro tope de
   64. Sin código suyo.
+- **PDF Arena** (MIT), `medir/referencia.py`: la idea de mirar los mosaicos anidados en 16 × 16 puntos por píxel, con el color medio de la celda
+  cuando ya no se distingue. Implementación propia en `crates/render/src/dots.rs`.
 - **PDF Arena** (MIT), `medir/referencia.py`: la idea de fundir los grupos punto a punto y promediar solo al final. Que otros lectores ya lo hacían se supo por el
   texto de las PR de Nova y Fiuu-Boom; no se ha leído su código. Implementación propia en `crates/render/src/nested.rs` y `texture.rs`.

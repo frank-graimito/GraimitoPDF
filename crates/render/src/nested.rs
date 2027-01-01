@@ -66,7 +66,7 @@ const MAX_LOOSE: usize = 256;
 const MAX_TAPE: u64 = 64 << 20;
 /// Qué parte de la página ocupa al menos un grupo que va a puntos. De los pequeños puede haber miles, cada uno pagaría
 /// todas sus texturas, y ahí no se nota.
-const PART: usize = 16;
+pub(crate) const PART: usize = 16;
 /// Capas de un formulario sin /Group, y estados heredados distintos que se recuerdan de cada uno.
 const MAX_LAYERS: usize = 8;
 const MAX_STATES: usize = 16;
@@ -520,7 +520,7 @@ impl Interp<'_> {
         s: &Arc<Stream>,
         res: &Dict,
         state: &GState,
-        group: Option<(bool, bool, bool)>,
+        group: Option<(bool, bool)>,
         single: bool,
         grid: &Matrix,
         size: (usize, usize),
@@ -550,7 +550,7 @@ impl Interp<'_> {
             it.form_on(s, res, Some(*grid))
         })?;
         // La textura ya es la capa del grupo: sus propias marcas, la primera y la última, sobran.
-        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some() && !g.cmyk) {
+        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some()) {
             tape.marks[0].1 = Mark::Skip;
             tape.marks.pop();
         }

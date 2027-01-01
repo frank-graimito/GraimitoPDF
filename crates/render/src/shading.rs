@@ -1,7 +1,7 @@
 //! Sombreados: operador `sh` y patrones de tipo 2 (§8.7.4), de los objetos del fichero a `gr_paint`.
 use crate::color::{Ink, Space, reading};
 use crate::group::numbers;
-use crate::interp::Interp;
+use crate::interp::{Interp, upright};
 use crate::tape::{Blend, Order, Shape};
 use gr_base::{Error, FillRule, IRect, Matrix, Paint, Path, Rect, Result, Rgba};
 use gr_doc::{Dict, Obj};
@@ -73,13 +73,23 @@ impl Interp<'_> {
     }
 
     /// Pinta `path` con `paint` y la opacidad y el modo de los rellenos.
-    pub(crate) fn fill_with(&mut self, path: Path, ctm: Matrix, paint: Arc<dyn Paint>) -> Result<()> {
+    pub(crate) fn fill_with(&mut self, mut path: Path, mut ctm: Matrix, paint: Arc<dyn Paint>) -> Result<()> {
         if self.layers_hidden() {
             return Ok(());
         }
         // Con su trazado y su pintura, que son de cada orden.
         self.budget.take(size_of::<Order>() as u64 + 256)?;
         let gs = &self.gs;
+        let mut clip = gs.clip;
+        if clip.is_some() {
+            let area = path.bounds().transform(&ctm);
+            let left;
+            (left, clip) = self.cutting(area, upright(&path, &ctm));
+            if left != area {
+                (path, ctm) = (Path::new(), Matrix::IDENTITY);
+                path.rect(left.x0, left.y0, left.x1 - left.x0, left.y1 - left.y0);
+            }
+        }
         self.tape.orders.push(Order {
             path: Arc::new(path),
             shape: Shape::Fill(FillRule::NonZero),
@@ -91,7 +101,7 @@ impl Interp<'_> {
                 shape_alpha: gs.alpha_is_shape,
                 smask: gs.smask.clone(),
             },
-            clip: gs.clip,
+            clip,
         });
         Ok(())
     }

@@ -9,6 +9,8 @@
 //! - **Textura** de un periodo (texture.rs), que es una `Paint` más. Se interpreta en su propia rejilla, así
 //!   que no depende del giro ni del sitio: una por (patrón, tamaño, color) para todos los usos. Dentro de
 //!   ella, los mosaicos de la celda son a su vez texturas: 42 pisos con dos hijos son 84 texturas pequeñas.
+//!
+//! Y si la celda se llena con otros mosaicos y todo es liso y opaco, ninguna de las tres: a puntos (dots.rs).
 use crate::group::{covers, numbers};
 use crate::interp::Interp;
 use crate::state::GState;
@@ -17,6 +19,9 @@ use crate::texture::{Placed, STRIPS, Strips, Texture, side};
 use gr_base::{Budget, Error, FillRule, Matrix, Paint, Path, Point, Rect, Result, Rgba, Solid};
 use gr_doc::{Dict, Obj, Stream};
 use std::sync::{Arc, OnceLock};
+
+#[path = "dots.rs"]
+pub(crate) mod dots;
 
 /// Órdenes y recortes, como mucho, para rellenar una figura casilla a casilla habiendo textura posible.
 const REPEAT: usize = 16384;
@@ -240,6 +245,9 @@ impl Interp<'_> {
 
     /// La textura de `t`, compartida con los demás usos del mismo patrón a un tamaño parecido.
     fn resolve(&mut self, t: &Tiling) -> Result<()> {
+        if self.fx.dots.open.is_some() {
+            return Err(Error::Limit("mosaico a puntos")); // quien lo pide así no es una figura
+        }
         if t.paint.get().is_none() && !t.bbox.is_empty() {
             self.texture(t, false)?;
         }
@@ -360,6 +368,10 @@ impl Interp<'_> {
     pub(crate) fn tile_fill(&mut self, path: &Arc<Path>, rule: FillRule) -> Result<bool> {
         let gs = &self.gs;
         let Some(t) = gs.fill_tiling.clone().filter(|t| same(&gs.fill.paint, t)) else { return Ok(false) };
+        if let Some(open) = &mut self.fx.dots.open {
+            open.push(t);
+            return Ok(false);
+        }
         let figure = Figure { path, rule, ctm: gs.ctm, alpha: gs.alpha_fill };
         self.tile(&t, figure)
     }
@@ -368,6 +380,10 @@ impl Interp<'_> {
     pub(crate) fn tile_stroke(&mut self, path: &Path, style: &gr_raster::StrokeStyle) -> Result<bool> {
         let gs = &self.gs;
         let Some(t) = gs.stroke_tiling.clone().filter(|t| same(&gs.stroke.paint, t)) else { return Ok(false) };
+        if let Some(open) = &mut self.fx.dots.open {
+            open.push(t);
+            return Ok(false);
+        }
         if !style.dash.is_empty() || style.width <= 0.0 {
             return self.resolve(&t).map(|()| false);
         }
@@ -392,6 +408,10 @@ impl Interp<'_> {
         let visible = self.visible();
         let seen = figure.path.bounds().transform(&figure.ctm).pixels(visible);
         if seen.is_empty() || t.bbox.is_empty() {
+            return Ok(true);
+        }
+        if let Some(paint) = self.dots(t, seen)? {
+            self.fill_figure(&figure, paint)?;
             return Ok(true);
         }
         let seen = Rect { x0: seen.x0 as f64, y0: seen.y0 as f64, x1: seen.x1 as f64, y1: seen.y1 as f64 };
@@ -432,7 +452,7 @@ impl Interp<'_> {
         let before = (tape.orders.len(), tape.clips.len(), tape.marks.len(), self.on_tape(), self.fx.knockout);
         let stamped = self.stamped();
         let group =
-            if blend.plain() && !self.fx.knockout { None } else { Some(self.begin_group(false, false, false, blend)?) };
+            if blend.plain() && !self.fx.knockout { None } else { Some(self.begin_group(false, false, blend)?) };
         if !covers(figure.path, &figure.ctm, visible) {
             let ctm = std::mem::replace(&mut self.gs.ctm, figure.ctm);
             self.push_clip(figure.path.clone(), figure.rule)?;
@@ -459,6 +479,13 @@ impl Interp<'_> {
                     return self.resolve(t).map(|()| false);
                 }
             }
+        }
+        if tiles > 1.0 && t.tight() && !t.aligned() {
+            let joints = &mut self.tape.joints;
+            while joints.last().is_some_and(|r| r.start >= before.0) {
+                joints.pop(); // los de los mosaicos de la celda
+            }
+            joints.push(before.0..self.tape.orders.len());
         }
         self.end_group(group);
         Ok(true)
@@ -533,6 +560,11 @@ impl Interp<'_> {
             paint.within = true; // `seen` es la caja de la figura
             Arc::new(paint)
         };
+        self.fill_figure(figure, paint)?;
+        Ok(true)
+    }
+
+    fn fill_figure(&mut self, figure: &Figure, paint: Arc<dyn Paint>) -> Result<()> {
         self.budget.take(size_of::<Order>() as u64 + 256)?;
         let gs = &self.gs;
         self.tape.orders.push(Order {
@@ -548,7 +580,7 @@ impl Interp<'_> {
             },
             clip: gs.clip,
         });
-        Ok(true)
+        Ok(())
     }
 
     /// Ejecuta la celda en la casilla desplazada `v` píxeles, recortada a la figura `clip`.

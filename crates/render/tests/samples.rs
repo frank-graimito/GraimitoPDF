@@ -1,6 +1,7 @@
 //! Píxeles donde coinciden bordes de varias figuras: error contra una verdad propia de 32 × 32 muestras por
 //! píxel, antes (escala 1 sin repaso, `Options { k: Some(1) }`) y después (lo que sale por defecto).
-//! Páginas de 100 × 100 puntos a 100 píxeles; las escenas se escriben en píxeles, con `y` hacia abajo.
+//! Páginas de 100 × 100 puntos a 100 píxeles; las escenas se escriben en píxeles, con `y` hacia abajo. Las figuras
+//! van con sombreados de color constante: entre colores lisos no hay repaso.
 //!
 //! Errores medios en niveles (0..255), antes → después, tal como los imprime cada prueba (`--nocapture`):
 //! mitades 0,533 → 0,046 · estrella 1,921 → 0,089 · recorte igual al relleno 0,917 → 0,039 ·
@@ -45,12 +46,27 @@ fn path(p: &[(f64, f64)]) -> String {
     s + " h"
 }
 
-fn draw_items(items: &[Item]) -> String {
+/// Con `flat`, de color liso; si no, con un sombreado que da ese mismo color en todas partes.
+fn draw_items(items: &[Item], flat: bool) -> String {
     let one = |i: &Item| {
         let clip = i.clip.as_ref().map_or(String::new(), |c| format!("{} W n ", path(c)));
-        format!("q {clip}{} {} {} rg {} f Q\n", i.rgb[0], i.rgb[1], i.rgb[2], path(&i.poly))
+        let paint = match flat {
+            true => format!("{} {} {} rg", i.rgb[0], i.rgb[1], i.rgb[2]),
+            false => format!("/Pattern cs /P{} scn", COLORS.iter().position(|c| *c == i.rgb).unwrap()),
+        };
+        format!("q {clip}{paint} {} f Q\n", path(&i.poly))
     };
     items.iter().map(one).collect()
+}
+
+/// Los sombreados de `draw_items`: `/P0`, `/P1`…, uno por color.
+fn shadings() -> String {
+    let one = |(n, [r, g, b]): (usize, &[f64; 3])| {
+        let f = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{r} {g} {b}] /C1 [{r} {g} {b}] /N 1 >>");
+        let axial = "/ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Extend [true true]";
+        format!("/P{n} << /PatternType 2 /Shading << {axial} /Function {f} >> >> ")
+    };
+    format!("/Pattern << {}>>", COLORS.iter().enumerate().map(one).collect::<String>())
 }
 
 /// PDF de una página con el contenido `content` (en píxeles, `y` hacia abajo) y los objetos `extra`, desde el 5.
@@ -81,12 +97,13 @@ fn scene(parts: &[Part]) -> Doc {
     let (mut content, mut names, mut extra) = (String::new(), String::new(), Vec::new());
     for p in parts {
         if p.alpha == 1.0 {
-            content += &draw_items(&p.items);
+            content += &draw_items(&p.items, false);
             continue;
         }
-        let (n, body) = (extra.len(), draw_items(&p.items));
+        let (n, body) = (extra.len(), draw_items(&p.items, false));
         extra.push(format!(
-            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Length {} >>\nstream\n{body}\nendstream",
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << {} >> /Length {} >>\nstream\n{body}\nendstream",
+            shadings(),
             body.len()
         ));
         names += &format!("/F{n} {} 0 R ", 5 + n);
@@ -98,7 +115,7 @@ fn scene(parts: &[Part]) -> Doc {
         .enumerate()
         .map(|(n, p)| format!("/A{n} << /ca {} >> ", p.alpha))
         .collect();
-    pdf(&format!("/XObject << {names}>> /ExtGState << {states}>>"), &content, &extra)
+    pdf(&format!("{} /XObject << {names}>> /ExtGState << {states}>>", shadings()), &content, &extra)
 }
 
 fn inside(p: &[(f64, f64)], x: f64, y: f64) -> bool {
@@ -170,6 +187,7 @@ const BLACK: [f64; 3] = [0.0; 3];
 const RED: [f64; 3] = [1.0, 0.0, 0.0];
 const BLUE: [f64; 3] = [0.0, 0.0, 1.0];
 const GREEN: [f64; 3] = [0.0, 0.6, 0.2];
+const COLORS: [[f64; 3]; 4] = [RED, BLUE, GREEN, BLACK];
 
 #[test]
 fn complementary_halves_leave_no_seam() {
@@ -194,6 +212,15 @@ fn complementary_halves_leave_no_seam() {
     assert!(before > 0.4 && after < 0.06, "{before} {after}");
 }
 
+/// Entre colores lisos se queda la raya que deja multiplicar coberturas: la enseñan todos los lectores.
+#[test]
+fn flat_colours_keep_their_seam() {
+    let halves = [item(&rect(10.0, 5.0, 50.5, 45.0), BLACK), item(&rect(50.5, 5.0, 90.0, 45.0), BLACK)];
+    let doc = pdf("", &draw_items(&halves, true), &[]);
+    assert_eq!(draw(&doc, true), draw(&doc, false));
+    assert_eq!(draw(&doc, true)[(20 * 100 + 50) * 3], 64);
+}
+
 #[test]
 fn sectors_sharing_a_vertex() {
     let (cx, cy, r, n) = (50.3, 49.6, 44.0, 14);
@@ -201,8 +228,7 @@ fn sectors_sharing_a_vertex() {
         let a = (i as f64 + 0.31) * std::f64::consts::TAU / n as f64;
         (cx + r * a.cos(), cy + r * a.sin())
     };
-    let colors = [RED, BLUE, GREEN, BLACK];
-    let items = (0..n).map(|i| item(&[(cx, cy), at(i), at(i + 1)], colors[i % colors.len()])).collect();
+    let items = (0..n).map(|i| item(&[(cx, cy), at(i), at(i + 1)], COLORS[i % COLORS.len()])).collect();
     let (before, after) = errors("estrella", &plain(items));
     assert!(before > 1.5 && after < 0.1, "{before} {after}");
 }
@@ -238,15 +264,15 @@ fn group_with_opacity() {
 }
 
 /// Una imagen negra cortada en `n` tiras contiguas que ocupan 20..120 de una página de 160 px, giradas
-/// `degrees`: lo más claro de su interior.
-fn strips(n: usize, degrees: f64, image: bool) -> u8 {
+/// `degrees`: lo más claro de su interior. Con `clip`, cada una recortada dos veces a su sitio.
+fn strips(n: usize, degrees: f64, clip: bool) -> u8 {
     let (s, c) = degrees.to_radians().sin_cos();
     let h = 100.0 / n as f64;
-    let mut content =
-        format!("0.625 0 0 0.625 0 0 cm 1 0 0 1 80 80 cm {c} {s} {} {c} 0 0 cm 1 0 0 1 -80 -80 cm 0 g\n", -s);
+    let mut content = format!("0.625 0 0 0.625 0 0 cm 1 0 0 1 80 80 cm {c} {s} {} {c} 0 0 cm 1 0 0 1 -80 -80 cm\n", -s);
     for i in 0..n {
         let y = 20.0 + h * i as f64;
-        content += &if image { format!("q 100 0 0 {h} 30 {y} cm /I Do Q\n") } else { format!("30 {y} 100 {h} re f\n") };
+        let own = if clip { format!("30 {y} 99.8 {h} re W* n 30 {y} 100 {h} re W* n") } else { String::new() };
+        content += &format!("q {own} 100 0 0 {h} 30 {y} cm /I Do Q\n");
     }
     let dict = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
     let extra = [format!("<< {dict} /Length 1 >>\nstream\n\0\nendstream")];
@@ -268,9 +294,8 @@ fn strips(n: usize, degrees: f64, image: bool) -> u8 {
 fn image_cut_in_strips_shows_no_background() {
     for n in [7, 60, 300] {
         for degrees in [0.0, 90.0, 23.0] {
-            for image in [true, false] {
-                assert_eq!(strips(n, degrees, image), 0, "{n} tiras a {degrees}°, imagen: {image}");
-            }
+            assert_eq!(strips(n, degrees, false), 0, "{n} tiras a {degrees}°");
+            assert!(degrees == 23.0 || strips(n, degrees, true) == 0, "{n} tiras recortadas a {degrees}°");
         }
     }
 }

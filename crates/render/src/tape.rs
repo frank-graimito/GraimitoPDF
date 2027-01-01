@@ -14,6 +14,7 @@ use gr_comp::{Layer, Mode};
 use gr_raster::{Step, StrokeStyle};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -167,8 +168,6 @@ pub struct Clip {
 pub struct Group {
     pub isolated: bool,
     pub knockout: bool,
-    /// /CS DeviceCMYK en un grupo aislado: se fusiona por tintas. Cualquier otro espacio se compone en RGB.
-    pub cmyk: bool,
     /// Todo lo que lleva dentro es Normal: no hace falta saber qué hay debajo.
     pub blind: bool,
     pub blend: Blend,
@@ -208,6 +207,8 @@ pub struct Tape {
     pub(crate) pixel: Option<f64>,
     /// Lleva muchos puntos por píxel (nested.rs): a sus máscaras suaves les sobran, y van `1 << COARSE` veces más pequeñas.
     pub(crate) points: bool,
+    /// Órdenes de casillas pegadas cuyos bordes caen a medio píxel, por tramos en orden y sin pisarse (samples.rs).
+    pub(crate) joints: Vec<Range<usize>>,
 }
 
 /// Figura lista para una escala: contorno en píxeles de esa escala, regla, caja y cómo se rasteriza.
@@ -416,15 +417,6 @@ pub(crate) fn union(a: IRect, b: IRect) -> IRect {
         IRect::new(a.x0.min(b.x0), a.y0.min(b.y0), a.x1.max(b.x1), a.y1.max(b.y1))
     }
 }
-
-// §10.3.5 sin perfil, con BG(k) = UCR(k) = k: las conversiones de un grupo DeviceCMYK.
-const CMYK: gr_comp::Cmyk = gr_comp::Cmyk {
-    from_rgb: |[r, g, b]| {
-        let k = 1.0 - r.max(g).max(b);
-        [1.0 - r - k, 1.0 - g - k, 1.0 - b - k, k]
-    },
-    to_rgb: |[c, m, y, k]| [c, m, y].map(|v| 1.0 - (v + k).min(1.0)),
-};
 
 /// Matriz de los píxeles de una superficie a escala `k` a los de la página.
 fn shrink(k: usize) -> Matrix {
@@ -699,6 +691,7 @@ impl Tape {
         self.orders.clear();
         self.marks.clear();
         self.single.clear();
+        self.joints.clear();
         self.epoch += 1;
         let states: Vec<_> = states.filter(|c| c.is_some()).collect();
         let mut used = vec![false; self.clips.len()];
@@ -824,7 +817,9 @@ impl Tape {
             if fine {
                 samples::refine(self, &pre, &mut layers, &masks, budget)?;
             }
-            if k != 1 || !gr_comp::resolve_over_paper(&layers[0], dst)? {
+            if k == 1 {
+                gr_comp::resolve_over_paper(&layers[0], dst)?;
+            } else {
                 gr_comp::resolve_into(&layers[0], k, dst)?;
             }
             layers.truncate(2);
@@ -1278,9 +1273,8 @@ impl Tape {
                         budget.take(layer_bytes(group, part))?;
                         let (parents, children) = layers.split_at_mut(top + 1);
                         budget.work(PIXEL * (part.width() * part.height()) as u64)?;
-                        let space = if group.cmyk { gr_comp::Space::Cmyk(CMYK) } else { gr_comp::Space::Rgb };
                         let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
-                        let spec = gr_comp::Group { isolated, knockout, space, blind };
+                        let spec = gr_comp::Group { isolated, knockout, blind };
                         children[0].begin_group(&parents[top], part, spec)?;
                         open.push(group.clone());
                     }
@@ -1744,8 +1738,7 @@ mod tests {
             clip: None,
         };
         let blend = Blend { alpha: 0.5, ..Blend::NORMAL };
-        let group =
-            || Mark::Begin(Group { isolated: true, knockout: false, cmyk: false, blind: true, blend: blend.clone() });
+        let group = || Mark::Begin(Group { isolated: true, knockout: false, blind: true, blend: blend.clone() });
         let hiders = |marks: Vec<(u32, Mark)>| {
             let tape = Tape { orders: vec![order.clone(); 3], marks, ..Tape::default() };
             let budget = Budget::new(1 << 30, 1 << 30);

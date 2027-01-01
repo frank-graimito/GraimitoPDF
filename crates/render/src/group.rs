@@ -29,12 +29,15 @@ pub(crate) fn first_numbers(doc: &Doc, d: &Dict, key: &[u8], max: usize) -> Resu
 pub(crate) fn rectangle(path: &Path, b: &Rect) -> bool {
     let n = path.len();
     let corner = |p: Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
-    // Cuatro lados: cada uno cambia una sola coordenada.
-    let mut last = None;
+    // Cuatro lados: cada uno cambia una sola coordenada, y no la misma que el anterior, que sería volver atrás.
+    let (mut last, mut side) = (None, None);
     n >= 4
         && path.segs().enumerate().all(|(i, s)| match s {
             Seg::Move(p) => i == 0 && last.replace(p).is_none() && corner(p),
-            Seg::Line(p) => last.replace(p).is_some_and(|q| (p.x == q.x) != (p.y == q.y)) && corner(p) && i < 5,
+            Seg::Line(p) => {
+                let q = last.replace(p).unwrap_or(p);
+                (p.x == q.x) != (p.y == q.y) && side.replace(p.x == q.x) != Some(p.x == q.x) && corner(p) && i < 5
+            }
             Seg::Curve(..) => false,
             Seg::Close => i + 1 == n && i >= 4,
         })
@@ -96,6 +99,7 @@ pub(crate) struct Fx {
     pub(crate) tilings: HashMap<TilingKey, Arc<crate::tile::Tiling>>,
     /// `None`: la forma es la alfa de la pintura, o no cabe.
     pub(crate) periods: HashMap<PeriodKey, Option<Arc<crate::texture::Texture>>>,
+    pub(crate) dots: crate::tile::dots::State,
     /// Se está ejecutando la celda de un mosaico en su casilla, y cuántas van dentro de otra.
     pub(crate) tiled: bool,
     pub(crate) nested: usize,
@@ -230,7 +234,7 @@ impl Interp<'_> {
     }
 
     /// Abre un grupo que se devolverá con `blend`. Lo que se pinte hasta `end_group` queda dentro.
-    pub(crate) fn begin_group(&mut self, isolated: bool, knockout: bool, cmyk: bool, blend: Blend) -> Result<Open> {
+    pub(crate) fn begin_group(&mut self, isolated: bool, knockout: bool, blend: Blend) -> Result<Open> {
         self.budget.take(size_of::<(u32, Mark)>() as u64 * 2)?;
         let at = u32::try_from(self.tape.orders.len()).map_err(|_| Error::Limit("órdenes"))?;
         let forced = knockout || self.fx.knockout || !blend.plain();
@@ -242,8 +246,7 @@ impl Interp<'_> {
             isolated,
             outer: (self.fx.knockout, self.fx.shaped),
         };
-        // Solo un grupo aislado tiene espacio propio (§11.7.2).
-        let group = Group { isolated, knockout, cmyk: cmyk && isolated, blind: false, blend };
+        let group = Group { isolated, knockout, blind: false, blend };
         self.tape.marks.push((at, if forced || isolated { Mark::Begin(group) } else { Mark::Skip }));
         self.fx.shaped |= self.fx.knockout;
         self.fx.knockout = knockout;
@@ -297,7 +300,7 @@ impl Interp<'_> {
     /// dentro vuelven a sus valores iniciales (§11.6.6). Sin /Group no hay grupo: cada orden del
     /// formulario se funde por su cuenta con lo que haya debajo.
     pub(crate) fn form_group(&mut self, dict: &Dict) -> Result<Option<Open>> {
-        let Some((knockout, isolated, cmyk)) = self.group_attributes(dict)? else { return Ok(None) };
+        let Some((knockout, isolated)) = self.group_attributes(dict)? else { return Ok(None) };
         let gs = &mut self.gs;
         let blend = Blend {
             mode: std::mem::take(&mut gs.blend),
@@ -306,27 +309,24 @@ impl Interp<'_> {
             smask: gs.smask.take(),
         };
         gs.alpha_stroke = 1.0;
-        self.begin_group(isolated, knockout, cmyk, blend).map(Some)
+        self.begin_group(isolated, knockout, blend).map(Some)
     }
 
-    /// /Group de la página: es aislado y se compone sobre el papel, así que solo necesita capa si es
-    /// knockout o si funde por tintas.
+    /// /Group de la página: es aislado y se compone sobre el papel, así que solo necesita capa si es knockout.
     pub(crate) fn page_group(&mut self, page: &Dict) -> Result<Option<Open>> {
         match self.group_attributes(page)? {
-            Some((knockout, _, cmyk)) if knockout || cmyk => {
-                self.begin_group(true, knockout, cmyk, Blend::NORMAL).map(Some)
-            }
+            Some((true, _)) => self.begin_group(true, true, Blend::NORMAL).map(Some),
             _ => Ok(None),
         }
     }
 
-    /// (/K, /I, ¿/CS es DeviceCMYK?) de un /Group de transparencia.
-    pub(crate) fn group_attributes(&self, owner: &Dict) -> Result<Option<(bool, bool, bool)>> {
+    /// (/K, /I) de un /Group de transparencia. Se funde siempre en RGB, diga lo que diga su /CS: las pinturas llegan ya
+    /// convertidas, y repartirlas otra vez en tintas daba oscuros azules al multiplicar.
+    pub(crate) fn group_attributes(&self, owner: &Dict) -> Result<Option<(bool, bool)>> {
         let group = self.doc.at(owner, b"Group")?;
         let Some(g) = group.as_dict().filter(|g| g.name(b"S") == Some(b"Transparency")) else { return Ok(None) };
         let flag = |key: &[u8]| Ok::<_, Error>(self.doc.at(g, key)?.as_bool().unwrap_or(false));
-        let cs = self.doc.at(g, b"CS")?;
-        Ok(Some((flag(b"K")?, flag(b"I")?, cs.as_name() == Some(b"DeviceCMYK"))))
+        Ok(Some((flag(b"K")?, flag(b"I")?)))
     }
 
     /// `B`, `B*`, `b` y `b*` con un trazo que deja ver lo de debajo: relleno y trazo son los dos elementos
@@ -337,6 +337,6 @@ impl Interp<'_> {
         if !both || (gs.alpha_stroke >= 1.0 && gs.blend == Mode::Normal && gs.smask.is_none()) {
             return Ok(None);
         }
-        self.begin_group(false, true, false, Blend::NORMAL).map(Some)
+        self.begin_group(false, true, Blend::NORMAL).map(Some)
     }
 }

@@ -168,6 +168,21 @@ fn clipping() {
     assert_eq!(img.find(RED).4, 900);
 }
 
+/// Una figura recortada a sí misma cubre lo que cubría, y un trazado que va y vuelve no es un rectángulo.
+#[test]
+fn clips_that_hold_the_whole_figure() {
+    let px = |s: &str| draw_at(&pdf("/MediaBox [0 0 100 100]", s, &[]), 100, 100, 1).unwrap().at(10, 89);
+    let alone = px("10.3 10.3 .2 .2 re f");
+    assert_eq!(alone, [245; 3]);
+    assert_eq!(px("10.3 10.3 .2 .2 re W n 10.3 10.3 .2 .2 re f"), alone);
+    assert_eq!(px("0 1 -1 0 20.8 0 cm 10.3 10.3 .2 .2 re W n 10.3 10.3 .2 .2 re f"), alone);
+    assert_eq!(px("0 0 m 50 0 l 0 0 l 0 50 l h W n 5 5 20 20 re f"), [255; 3]);
+    // Con miles de recortes, cada figura mira unos cuantos.
+    let doc = pdf("/MediaBox [0 0 100 100]", &("0 0 90 90 re W n ".repeat(200) + "5 5 20 20 re f"), &[]);
+    let tape = gr_render::interpret(&doc, &doc.page(0).unwrap(), 100, 100, &gr_base::Budget::new(1 << 30, 1 << 30));
+    assert!(tape.unwrap().orders[0].clip.is_some());
+}
+
 #[test]
 fn ext_gstate() {
     let res = "/ExtGState << /Half << /ca 0.5 /CA 0.25 /LW 10 /BM [/Rara /Normal] /SMask /None /AIS false /OP true /Font [77 0 R 12] >> >>";
@@ -413,19 +428,26 @@ fn pieces_draw_the_same() {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) % n
     };
-    for i in 0..60 {
+    for i in 0..72 {
         content.push(units[i % units.len()].to_string());
         // Rachas de figuras diminutas y un trazado de muchos contornos.
         let mut s = String::from("0 0 1 RG 1 J .3 w ");
+        if i % 6 == 5 {
+            s += "q 40.1 0 .3 100 re W n "; // un recorte que contiene a todas y no llega al píxel
+        }
         for _ in 0..700 {
             let (x, y) = (rnd(990) as f64 / 10., rnd(990) as f64 / 10.);
-            match i % 5 {
+            match i % 6 {
                 0 => s += &format!("{x} {y} m {x} {y}0 l S\n"),
                 1 => s += &format!("{} g {x} {y} .4 .3 re f\n", rnd(9) as f64 / 8.),
                 2 => s += &format!("{x} {y} m {x} {} {} {y} v h f %Q\n", y + 0.5, x + 0.5),
                 3 => s += &format!("1 .5 0 rg {x} {y} m {} {y} l {x} {} l f\n", x + 0.7, y + 0.7),
-                _ => s += &format!("{x} {y} m {} {y} l {x} {} l h\n", x + 3., y + 2.),
+                4 => s += &format!("{x} {y} m {} {y} l {x} {} l h\n", x + 3., y + 2.),
+                _ => s += &format!("40.1 {y} .3 .2 re f\n"),
             }
+        }
+        if i % 6 == 5 {
+            s += "Q\n";
         }
         content.push(s + "f*\n");
     }

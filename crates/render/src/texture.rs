@@ -116,7 +116,7 @@ impl Texture {
                 }
                 let px = area.width() * area.height();
                 let to = if direct { &mut *out.0 } else { &mut tile[..px] };
-                let found = store(&layers[0], covers.first(), to)?;
+                let found = store(&layers[0], covers.first(), to);
                 sum = std::array::from_fn(|c| sum[c] + found.0[c]);
                 opaque &= found.1;
                 if dotted {
@@ -154,13 +154,12 @@ impl Texture {
 
 /// Guarda en 16 bits lo dibujado en `layer`. `cover`, si está, tendría que ser opaca entera: donde no lo es, cada muestra
 /// recupera lo que le falta. Devuelve la suma de las muestras y si son todas opacas.
-fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> Result<([f64; 4], bool)> {
+fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> ([f64; 4], bool) {
     let full = [(Some([1.0; 4]), &[][..])];
-    let blocks = layer.blocks().ok_or(Error::Syntax("textura"))?;
-    let covers = cover.and_then(Layer::blocks).into_iter().flatten().chain(full.into_iter().cycle());
+    let covers = cover.map(Layer::blocks).into_iter().flatten().chain(full.into_iter().cycle());
     let mut sum = [0f64; 4];
     let mut opaque = true;
-    for ((flat, pixels), cover) in blocks.zip(covers) {
+    for ((flat, pixels), cover) in layer.blocks().zip(covers) {
         let (block, more) = out.split_at_mut(pixels.len());
         out = more;
         match flat {
@@ -176,7 +175,7 @@ fn store(layer: &Layer, cover: Option<&Layer>, mut out: &mut [[u16; 4]]) -> Resu
         opaque &= few[3] == u16::MAX as u32 * block.len() as u32;
         sum = std::array::from_fn(|c| sum[c] + few[c] as f64);
     }
-    Ok((sum, opaque))
+    (sum, opaque)
 }
 
 fn narrow(p: &Rgba) -> [u16; 4] {
@@ -573,7 +572,8 @@ impl Strips {
         self.work.work(work.used().1)?;
         px.try_reserve(area.width() * area.height()).map_err(|_| Error::Limit("memoria"))?;
         px.resize(area.width() * area.height(), [0; 4]);
-        store(&layers[0], covers.first(), px).map(|_| ())
+        store(&layers[0], covers.first(), px);
+        Ok(())
     }
 }
 

@@ -393,7 +393,7 @@ impl Layer {
             found.marks.sort_unstable_by_key(|&(x, y)| (y, x));
             // Sin copia, o nadie ha pintado encima (lo de antes sigue ahí) o no había nada.
             let before = |i: usize| {
-                if self.due { self.pixel(i).rgba } else { self.before.get(i).copied().unwrap_or_default() }
+                if self.due { self.pixel(i) } else { self.before.get(i).copied().unwrap_or_default() }
             };
             found.under = found.marks.iter().map(|&(x, y)| before(at(x, y))).collect();
         }
@@ -427,10 +427,10 @@ impl Layer {
         }
     }
 
-    /// Sustituye un píxel de una capa RGB sin forma (la de la banda) por un valor ya compuesto.
+    /// Sustituye un píxel de una capa sin forma (la de la banda) por un valor ya compuesto.
     pub fn set(&mut self, x: i32, y: i32, rgba: Rgba) {
         let a = self.area;
-        if self.space.is_none() && self.shape.is_empty() && x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1 {
+        if self.shape.is_empty() && x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1 {
             let i = self.index(x, y);
             self.touch(i..i + 1);
             self.pixels[i] = rgba;

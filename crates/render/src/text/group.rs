@@ -47,13 +47,12 @@ impl Default for Object {
 impl Interp<'_> {
     /// La cadena que empieza en la orden `first` ya está en la cinta. `clear`: deja ver lo que tapa.
     pub(super) fn shown(&mut self, first: usize, clear: bool) -> Result<()> {
-        let (marks, epoch) = (self.tape.marks.len(), self.tape.epoch);
         let o = &self.text.object;
-        if o.end != first || o.from.is_none_or(|f| (f.0, f.2) != (marks, epoch)) {
+        if o.end != first || o.from.is_none_or(|f| (f.0, f.2) != (self.tape.marks.len(), self.tape.epoch)) {
             // Lo que se haya colado entre medias no es una letra: el grupo no lo puede abarcar.
-            let object = Object { from: Some((marks, first, epoch)), measured: first, ..Object::default() };
-            let object = std::mem::replace(&mut self.text.object, object);
-            self.knock_out(object)?;
+            self.knock_out()?;
+            let from = Some((self.tape.marks.len(), first, self.tape.epoch));
+            self.text.object = Object { from, measured: first, ..Object::default() };
         }
         let o = &mut self.text.object;
         if clear {
@@ -64,9 +63,16 @@ impl Interp<'_> {
                 let bounds = |orders: &[crate::Order], mut all: Rect| {
                     for o in orders {
                         self.budget.work(o.path.len() as u64)?;
-                        let r = o.path.bounds().transform(&o.ctm);
-                        all.add(Point { x: r.x0, y: r.y0 });
-                        all.add(Point { x: r.x1, y: r.y1 });
+                        let (r, m) = (o.path.bounds().transform(&o.ctm), &o.ctm);
+                        // De una letra suelta de contorno, el trazo y sus picos se salen de la caja.
+                        let grow = match &o.shape {
+                            Shape::Stroke(s) => {
+                                s.width * s.miter.max(1.) * (m.a.abs() + m.b.abs() + m.c.abs() + m.d.abs())
+                            }
+                            _ => 0.,
+                        };
+                        all.add(Point { x: r.x0 - grow, y: r.y0 - grow });
+                        all.add(Point { x: r.x1 + grow, y: r.y1 + grow });
                     }
                     Result::Ok(all)
                 };
@@ -81,17 +87,21 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// Mete las letras de `object` en un grupo knockout no aislado, si alguna deja ver otra. Dentro de otro grupo knockout
-    /// ya se tapan.
-    pub(super) fn knock_out(&mut self, object: Object) -> Result<()> {
-        let Object { from: Some((mark, first, epoch)), crossed: true, .. } = object else { return Ok(()) };
+    /// Acaba el objeto de texto: mete sus letras, y nada de lo que venga detrás, en un grupo knockout no aislado, si alguna
+    /// deja ver otra. Dentro de otro grupo knockout ya se tapan.
+    pub(crate) fn knock_out(&mut self) -> Result<()> {
+        let Object { from: Some((mark, first, epoch)), end, crossed: true, .. } = std::mem::take(&mut self.text.object)
+        else {
+            return Ok(());
+        };
         if self.fx.knockout || (mark, epoch) != (self.tape.marks.len(), self.tape.epoch) {
             return Ok(());
         }
-        let mut open = self.begin_group(false, true, false, crate::Blend::NORMAL)?;
-        self.tape.marks[mark].0 = first as u32;
+        let mut open = self.begin_group(false, true, crate::Blend::NORMAL)?;
         open.orders = first;
         self.end_group(Some(open));
+        self.tape.marks[mark].0 = first as u32;
+        self.tape.marks[mark + 1].0 = end as u32;
         Ok(())
     }
 

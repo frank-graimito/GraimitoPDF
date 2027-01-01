@@ -112,8 +112,7 @@ impl Interp<'_> {
                 };
             }
             b"ET" => {
-                let object = std::mem::take(&mut self.text.object);
-                self.knock_out(object)?;
+                self.knock_out()?;
                 if let Some((path, held, _)) = self.text.clip.take() {
                     self.unkeep(held);
                     // Los glifos pueden tener CTM distintas: ya están en dispositivo.
@@ -194,6 +193,9 @@ impl Interp<'_> {
         let Obj::Dict(d) = &ts.font else { return Ok(()) };
         let (owner, face) = self.text.stamps.fonts.open(self.doc, d, self.budget)?;
         let procs = self.text.stamps.fonts.procedures(self.doc, d, owner);
+        if procs.is_some() {
+            self.knock_out()?; // lo que pinten sus letras no son trazados del objeto
+        }
         let scale = Matrix::new(ts.size * ts.scale, 0., 0., ts.size, 0., ts.rise);
         let first = self.tape.orders.len();
         let mut run = run::Run::default();
@@ -259,7 +261,8 @@ impl Interp<'_> {
                     && key == prev
                 {
                     self.text.tm.e = *end;
-                    return strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline, visible);
+                    strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline, visible)?;
+                    return if self.gs.text_knockout { self.shown(first, false) } else { Ok(()) };
                 }
             }
         }
@@ -316,9 +319,7 @@ impl Interp<'_> {
                 stamps.last = Some((key, self.text.tm.e, strip));
             }
         }
-        if procs.is_some() {
-            self.text.object = Default::default();
-        } else if gs.text_knockout {
+        if procs.is_none() && gs.text_knockout {
             let clear = !dense
                 && (gs.alpha_fill < 1.
                     || gs.alpha_stroke < 1.

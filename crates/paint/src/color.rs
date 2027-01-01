@@ -14,7 +14,7 @@
 //! 70 % de las mezclas. Es también lo que se ve al imprimir: el cian puro no es `(0,255,255)`.
 use crate::icc::{self, Curve, Profile};
 use gr_base::{Budget, Error, Result};
-use gr_psfn::{Compiled, Function};
+use gr_psfn::{Compiled, FnSpec, Function};
 use std::sync::{Arc, OnceLock};
 
 /// Muestras que se convierten de una vez.
@@ -106,8 +106,6 @@ enum Kind {
     Lab([f64; 3], [[f64; 3]; 3]),
     Palette(Vec<[f32; 3]>),
     Tint(Function, Compiled, ColorSpace),
-    /// Separation /All: todas las tintas a la vez. No mira ni el alternativo ni la función (§8.6.6.4).
-    All,
     /// Separation /None y DeviceN de solo /None: no deja marca.
     None,
 }
@@ -455,8 +453,17 @@ impl ColorSpace {
                 Self::of(Kind::Palette(colors), vec![[0.0, last as f64]])
             }
             ColorSpec::Separation { name, .. } if name == b"None" => Self::of(Kind::None, unit(1)),
-            ColorSpec::Separation { name, .. } if name == b"All" => Self::of(Kind::All, unit(1)),
-            ColorSpec::Separation { alternate, tint, .. } => Self::tint(1, alternate, tint, defaults, depth, budget)?,
+            ColorSpec::Separation { alternate, tint, .. } => {
+                match Self::tint(1, alternate, tint, defaults, depth, budget) {
+                    // Con una función o un alternativo que no valen, la tinta va a los cuatro del CMYK: a más, más oscuro.
+                    Err(Error::Syntax(_)) => {
+                        let (domain, c0, c1) = (unit(1), vec![0.0; 4], vec![1.0; 4]);
+                        let all = Function::parse(&FnSpec::Exponential { domain, range: vec![], c0, c1, n: 1.0 })?;
+                        Self::tint(1, &ColorSpec::Cmyk, &all, defaults, depth, budget)?
+                    }
+                    cs => cs?,
+                }
+            }
             ColorSpec::DeviceN { names, alternate, tint } => {
                 if names.is_empty() || names.len() > MAX_COMPS {
                     return Err(Error::Limit("tintas de DeviceN"));
@@ -578,7 +585,7 @@ impl ColorSpace {
     pub fn initial(&self) -> Vec<f64> {
         match self.0.kind {
             Kind::Cmyk | Kind::DefaultCmyk(_) => vec![0.0, 0.0, 0.0, 1.0],
-            Kind::Tint(..) | Kind::All | Kind::None => vec![1.0; self.comps()],
+            Kind::Tint(..) | Kind::None => vec![1.0; self.comps()],
             _ => self.0.ranges.iter().map(|&r| clamp(0.0, r)).collect(),
         }
     }
@@ -619,7 +626,6 @@ impl ColorSpace {
             Kind::Gray => each.for_each(|(i, o)| *o = [f(0, i); 3]),
             Kind::Rgb => each.for_each(|(i, o)| *o = [f(0, i), f(1, i), f(2, i)]),
             Kind::Cmyk => each.for_each(|(i, o)| *o = cmyk(f(0, i), f(1, i), f(2, i), f(3, i))),
-            Kind::All => each.for_each(|(i, o)| *o = [1.0 - f(0, i); 3]),
             Kind::None => out.fill([1.0; 3]),
             Kind::Matrix(curves, m) => each.for_each(|(i, o)| {
                 let v = [0, 1, 2].map(|c| curves[c].eval(clamp(cols[c][i], UNIT)));

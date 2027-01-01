@@ -37,26 +37,10 @@ impl Default for Blend<'_> {
     }
 }
 
-/// Conversiones del intérprete, con componentes rectas en [0,1].
-#[derive(Clone, Copy)]
-pub struct Cmyk {
-    pub from_rgb: fn([f32; 3]) -> [f32; 4],
-    pub to_rgb: fn([f32; 4]) -> [f32; 3],
-}
-
-#[derive(Default, Clone, Copy)]
-pub enum Space {
-    #[default]
-    Inherit,
-    Rgb,
-    Cmyk(Cmyk),
-}
-
 #[derive(Default, Clone, Copy)]
 pub struct Group {
     pub isolated: bool,
     pub knockout: bool,
-    pub space: Space,
     /// Nada de dentro mira lo que hay debajo (todo es Normal): no aislado, da lo mismo que aislado y sin copiar el fondo.
     pub blind: bool,
 }
@@ -86,48 +70,9 @@ fn reset_vec<T: Copy>(v: &mut Vec<T>, n: usize, zero: T) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
-struct Pixel {
-    rgba: Rgba,
-    // En CMYK, rgba contiene los complementos de CMY y alfa. k es el
-    // complemento de la cuarta tinta, también premultiplicado.
-    k: f32,
-}
-
-impl Pixel {
-    fn straight(self) -> [f32; 3] {
-        let [r, g, b, a] = self.rgba;
-        if a == 0. { [0.; 3] } else { [r, g, b].map(|v| (v / a).clamp(0., 1.)) }
-    }
-
-    fn convert(self, from: Option<Cmyk>, to: Option<Cmyk>) -> Self {
-        let a = self.rgba[3];
-        if a == 0. {
-            return Self::default();
-        }
-        match (from, to) {
-            (None, Some(space)) => {
-                let [r, g, b, k] = (space.from_rgb)(self.straight()).map(|v| (1. - v.clamp(0., 1.)) * a);
-                Self { rgba: [r, g, b, a], k }
-            }
-            (Some(space), None) => {
-                let [r, g, b] = self.straight();
-                let cmyk = [r, g, b, self.k / a].map(|v| 1. - v.clamp(0., 1.));
-                let [r, g, b] = (space.to_rgb)(cmyk).map(|v| v.clamp(0., 1.) * a);
-                Self { rgba: [r, g, b, a], k: 0. }
-            }
-            _ => self,
-        }
-    }
-
-    fn scale(self, factor: f32) -> Self {
-        Self { rgba: self.rgba.map(|v| v * factor), k: self.k * factor }
-    }
-
-    fn over(self, base: Self) -> Self {
-        let t = 1. - self.rgba[3];
-        Self { rgba: std::array::from_fn(|i| self.rgba[i] + t * base.rgba[i]), k: self.k + t * base.k }
-    }
+/// Color sin premultiplicar.
+fn straight([r, g, b, a]: Rgba) -> [f32; 3] {
+    if a == 0. { [0.; 3] } else { [r, g, b].map(|v| (v / a).clamp(0., 1.)) }
 }
 
 /// Contribución del grupo premultiplicada, sin el fondo inicial (§11.4.8).
@@ -140,13 +85,8 @@ pub struct Layer {
     /// Color de cada bloque de [`BLOCK`] píxeles seguidos que es todo igual: el papel y los fondos no se escriben
     /// hasta que algo los pinta a medias.
     flat: Vec<Option<Rgba>>,
-    /// El `k` de cada bloque con color en `flat`, si la capa es CMYK.
-    flat_k: Vec<f32>,
     shape: Vec<f32>,
     backdrop: Vec<Rgba>,
-    space: Option<Cmyk>,
-    black: Vec<f32>,
-    back_black: Vec<f32>,
     knockout: bool,
     tracker: Option<track::Shared>,
     label: Option<(u32, bool)>,
@@ -168,12 +108,8 @@ impl Default for Layer {
             area: IRect::new(0, 0, 0, 0),
             pixels: Vec::new(),
             flat: Vec::new(),
-            flat_k: Vec::new(),
             shape: Vec::new(),
             backdrop: Vec::new(),
-            space: None,
-            black: Vec::new(),
-            back_black: Vec::new(),
             knockout: false,
             tracker: None,
             label: None,
@@ -194,15 +130,15 @@ impl Layer {
 
     /// Nueva banda transparente conservando las reservas.
     pub fn reset(&mut self, area: IRect) -> Result<()> {
-        self.prepare(area, false, false, false, None)
+        self.prepare(area, false, false, false)
     }
 
     /// Capa que conserva su forma incluso fuera de una pila de grupos.
     pub fn reset_with_shape(&mut self, area: IRect) -> Result<()> {
-        self.prepare(area, true, false, false, None)
+        self.prepare(area, true, false, false)
     }
 
-    fn prepare(&mut self, area: IRect, shape: bool, backdrop: bool, knockout: bool, space: Option<Cmyk>) -> Result<()> {
+    fn prepare(&mut self, area: IRect, shape: bool, backdrop: bool, knockout: bool) -> Result<()> {
         let n = size(area)?;
         let mut layer = std::mem::take(self);
         // Lo que hubiera no se lee: todos los bloques empiezan transparentes.
@@ -222,16 +158,7 @@ impl Layer {
         } else {
             layer.backdrop.resize(back_len, [0.; 4]);
         }
-        reset_vec(&mut layer.flat_k, if space.is_some() { n.div_ceil(BLOCK) } else { 0 }, 0.)?;
-        let inks = if space.is_some() { n } else { 0 };
-        if layer.black.capacity() < inks {
-            layer.black = try_vec(inks, 0.)?;
-        } else {
-            layer.black.resize(inks, 0.);
-        }
-        reset_vec(&mut layer.back_black, if space.is_some() && backdrop { n } else { 0 }, 0.)?;
         layer.area = area;
-        layer.space = space;
         layer.knockout = knockout;
         layer.tracker = None;
         layer.dabs.clear();
@@ -245,10 +172,10 @@ impl Layer {
         self.area
     }
 
-    /// RGBA premultiplicado en RGB. En un grupo CMYK usar [Layer::rgba].
-    pub fn pixels(&mut self) -> Option<&[Rgba]> {
+    /// RGBA premultiplicado.
+    pub fn pixels(&mut self) -> &[Rgba] {
         self.touch(0..self.pixels.len());
-        self.space.is_none().then_some(&self.pixels)
+        &self.pixels
     }
 
     /// Escribe los píxeles de `r` que aún son un color de `flat`: para leerlos o pintar encima de parte.
@@ -260,9 +187,6 @@ impl Layer {
             if let Some(color) = self.flat[k].take() {
                 let end = ((k + 1) * BLOCK).min(self.pixels.len());
                 self.pixels[k * BLOCK..end].fill(color);
-                if let Some(&ink) = self.flat_k.get(k) {
-                    self.black[k * BLOCK..end].fill(ink);
-                }
             }
         }
     }
@@ -281,7 +205,7 @@ impl Layer {
     }
 
     /// Pinta `r` de un solo color premultiplicado, en modo Normal.
-    fn wash(&mut self, r: Range<usize>, src: Pixel) {
+    fn wash(&mut self, r: Range<usize>, src: Rgba) {
         let whole = r.start.div_ceil(BLOCK)..r.end / BLOCK;
         if whole.is_empty() {
             self.touch(r.clone());
@@ -291,74 +215,46 @@ impl Layer {
             self.touch(r.clone());
             self.cover(r, src);
         }
-        if src.rgba[3] == 1. {
-            self.flat[whole.clone()].fill(Some(src.rgba));
-            if !self.flat_k.is_empty() {
-                self.flat_k[whole].fill(src.k);
-            }
-            return;
+        if src[3] == 1. {
+            return self.flat[whole].fill(Some(src));
         }
         for k in whole {
             match &mut self.flat[k] {
-                Some(color) => {
-                    paint::over(color, src.rgba);
-                    if let Some(ink) = self.flat_k.get_mut(k) {
-                        *ink = src.k + (1. - src.rgba[3]) * *ink;
-                    }
-                }
+                Some(color) => paint::over(color, src),
                 None => self.cover(k * BLOCK..(k + 1) * BLOCK, src),
             }
         }
     }
 
     /// Lo de [`Self::wash`] en píxeles que ya están escritos.
-    fn cover(&mut self, r: Range<usize>, src: Pixel) {
-        let keep = 1. - src.rgba[3];
-        if let Some(black) = self.black.get_mut(r.clone()) {
-            black.iter_mut().for_each(|d| *d = src.k + keep * *d);
-        }
+    fn cover(&mut self, r: Range<usize>, src: Rgba) {
         let dst = &mut self.pixels[r];
-        if keep == 0. { dst.fill(src.rgba) } else { dst.iter_mut().for_each(|d| paint::over(d, src.rgba)) }
+        if src[3] == 1. { dst.fill(src) } else { dst.iter_mut().for_each(|d| paint::over(d, src)) }
     }
 
     pub fn shape(&self) -> Option<&[f32]> {
         (!self.shape.is_empty()).then_some(&self.shape)
     }
 
-    /// Contribución del grupo en RGB, transparente fuera de la banda.
+    /// Contribución del grupo, transparente fuera de la banda.
     pub fn rgba(&self, x: i32, y: i32) -> Rgba {
         if x < self.area.x0 || x >= self.area.x1 || y < self.area.y0 || y >= self.area.y1 {
             return [0.; 4];
         }
-        self.pixel(self.index(x, y)).convert(self.space, None).rgba
+        self.pixel(self.index(x, y))
     }
 
-    /// Los bloques, por filas: su color si es uno solo (y entonces sus píxeles no valen) y sus píxeles. `None` si la capa
-    /// no es RGB.
-    pub fn blocks(&self) -> Option<impl Iterator<Item = (Option<Rgba>, &[Rgba])>> {
-        self.space.is_none().then(|| self.flat.iter().copied().zip(self.pixels.chunks(BLOCK)))
+    /// Los bloques, por filas: su color si es uno solo (y entonces sus píxeles no valen) y sus píxeles.
+    pub fn blocks(&self) -> impl Iterator<Item = (Option<Rgba>, &[Rgba])> {
+        self.flat.iter().copied().zip(self.pixels.chunks(BLOCK))
     }
 
     fn index(&self, x: i32, y: i32) -> usize {
         (y as i64 - self.area.y0 as i64) as usize * self.area.width() + (x as i64 - self.area.x0 as i64) as usize
     }
 
-    fn pixel(&self, i: usize) -> Pixel {
-        let k = if self.space.is_none() {
-            0.
-        } else if self.flat[i / BLOCK].is_some() {
-            self.flat_k[i / BLOCK]
-        } else {
-            self.black[i]
-        };
-        Pixel { rgba: self.flat[i / BLOCK].unwrap_or(self.pixels[i]), k }
-    }
-
-    fn store(&mut self, i: usize, p: Pixel) {
-        self.pixels[i] = p.rgba;
-        if let Some(k) = self.black.get_mut(i) {
-            *k = p.k;
-        }
+    fn pixel(&self, i: usize) -> Rgba {
+        self.flat[i / BLOCK].unwrap_or(self.pixels[i])
     }
 
     /// Cuántos píxeles, de `max` a partir de `i`, son del mismo bloque, y su color si es uno solo.
@@ -367,26 +263,20 @@ impl Layer {
     }
 
     // Un hijo de un grupo knockout ve exclusivamente el fondo inicial.
-    fn base(&self, i: usize) -> Pixel {
-        let initial = Pixel {
-            rgba: self.backdrop.get(i).copied().unwrap_or_default(),
-            k: self.back_black.get(i).copied().unwrap_or_default(),
-        };
-        if self.knockout { initial } else { self.pixel(i).over(initial) }
+    fn base(&self, i: usize) -> Rgba {
+        let mut p = self.backdrop.get(i).copied().unwrap_or_default();
+        if !self.knockout {
+            paint::over(&mut p, self.pixel(i));
+        }
+        p
     }
 
     /// Limita el grupo al cruce de su caja y la banda del padre.
     pub fn begin_group(&mut self, parent: &Self, area: IRect, group: Group) -> Result<()> {
         let area = area.intersect(parent.area);
-        // §11.7.2: solo un grupo aislado puede tener espacio propio.
-        let space = match group.space {
-            Space::Rgb if group.isolated => None,
-            Space::Cmyk(c) if group.isolated => Some(c),
-            _ => parent.space,
-        };
         let shape = parent.knockout || !parent.shape.is_empty();
         let blind = group.isolated || group.blind;
-        self.prepare(area, shape, !blind, group.knockout, space)?;
+        self.prepare(area, shape, !blind, group.knockout)?;
         self.tracker = parent.tracker.clone();
         if self.tracker.is_some() {
             reset_vec(&mut self.dabs, n_bits(area), 0)?;
@@ -398,7 +288,6 @@ impl Layer {
         for y in area.y0..area.y1 {
             let from = parent.index(area.x0, y);
             let to = self.index(area.x0, y);
-            // Sin espacio propio (no es aislado), sus tintas son las del padre.
             if !parent.knockout && parent.backdrop.is_empty() {
                 let mut at = 0;
                 while at < w {
@@ -408,22 +297,11 @@ impl Layer {
                         Some(color) => dst.fill(color),
                         None => dst.copy_from_slice(&parent.pixels[from + at..][..n]),
                     }
-                    if space.is_some() {
-                        let dst = &mut self.back_black[to + at..][..n];
-                        match flat {
-                            Some(_) => dst.fill(parent.flat_k[(from + at) / BLOCK]),
-                            None => dst.copy_from_slice(&parent.black[from + at..][..n]),
-                        }
-                    }
                     at += n;
                 }
             } else {
                 for j in 0..w {
-                    let p = parent.base(from + j);
-                    self.backdrop[to + j] = p.rgba;
-                    if space.is_some() {
-                        self.back_black[to + j] = p.k;
-                    }
+                    self.backdrop[to + j] = parent.base(from + j);
                 }
             }
         }
@@ -443,20 +321,10 @@ impl Layer {
         if shaped && child.shape.is_empty() {
             return Err(Error::Syntax("grupo sin forma"));
         }
-        let fast = self.plain(blend.mode) && child.space.is_none();
-        // Normal, sin que nada dependa del fondo ni de la forma, en cualquier par de espacios.
-        let normal = blend.mode == Mode::Normal && !shaped;
-        let same = child.space.is_some() == self.space.is_some();
+        // Normal, sin que nada dependa del fondo ni de la forma.
+        let normal = self.plain(blend.mode);
         let uniform = normal && blend.soft_mask.is_some_and(|mask| mask.uniform_rows(area));
-        // El último color convertido.
-        let mut seen = (Pixel::default(), Pixel::default());
-        let mut turned = |p: Pixel, to: Option<Cmyk>| {
-            if seen.0 != p {
-                seen = (p, p.convert(child.space, to));
-            }
-            seen.1
-        };
-        // Convertir y fundir es caro y los vecinos suelen ser iguales: la última cuenta, con todo lo que entra en ella.
+        // Fundir es caro y los vecinos suelen ser iguales: la última cuenta, con todo lo que entra en ella.
         let alone = !shaped && self.backdrop.is_empty();
         let mut last = None;
         for y in area.y0..area.y1 {
@@ -476,26 +344,13 @@ impl Layer {
                     continue;
                 }
                 if normal && flat.is_some() && (uniform || blend.soft_mask.is_none()) {
-                    let color = turned(child.pixel(from), self.space).scale(alpha);
-                    self.wash(to..to + n, color);
-                    continue;
-                }
-                if normal && !fast {
-                    self.touch(to..to + n);
-                    for j in 0..n {
-                        let p = child.pixel(from + j);
-                        // Lo transparente no cambia nada.
-                        if p.rgba[3] != 0. {
-                            let factor = blend.factor(at + j as i32, y);
-                            self.cover(to + j..to + j + 1, turned(p, self.space).scale(factor));
-                        }
-                    }
+                    self.wash(to..to + n, child.pixel(from).map(|v| v * alpha));
                     continue;
                 }
                 let filled = [flat.unwrap_or_default(); BLOCK];
                 let src = if flat.is_some() { &filled[..n] } else { &child.pixels[from..from + n] };
                 self.touch(to..to + n);
-                if fast {
+                if normal {
                     let pairs = self.pixels[to..to + n].iter_mut().zip(src);
                     if blend.soft_mask.is_some() && !uniform {
                         for (x, (dst, src)) in (at..).zip(pairs) {
@@ -517,8 +372,7 @@ impl Layer {
                     let factor = blend.factor(x, y);
                     src.map(|v| v * factor)
                 });
-                let inks = (at..).zip(from..from + n).map(|(x, i)| child.pixel(i).k * blend.factor(x, y));
-                if !same || !self.closed(to, blend.mode, scaled, inks) {
+                if !self.closed(to, blend.mode, scaled) {
                     for (j, p) in src.iter().enumerate() {
                         let shape = child.shape.get(from + j).copied().unwrap_or(1.);
                         // Un hijo transparente solo cuenta si su forma borra en un padre knockout.
@@ -530,12 +384,11 @@ impl Layer {
                         if let Some((known, out)) = &last
                             && *known == input
                         {
-                            self.store(to + j, *out);
+                            self.pixels[to + j] = *out;
                             continue;
                         }
-                        let src = input.0.convert(child.space, self.space);
                         let f = if blend.shape_alpha { shape * factor } else { shape };
-                        self.compose(to + j, src, f, factor, blend.mode);
+                        self.compose(to + j, input.0, f, factor, blend.mode);
                         last = alone.then(|| (input, self.pixel(to + j)));
                     }
                 }
@@ -562,11 +415,8 @@ fn output_len(layer: &Layer, k: usize) -> Result<usize> {
 }
 
 /// Como [resolve_into] a escala 1, cuando `out` ya tiene el papel en blanco y lo que haya dejado [`paint_last`]: solo
-/// escribe lo que la capa tiene pintado. `false`, sin escribir nada, si la capa no es RGB.
-pub fn resolve_over_paper(layer: &Layer, out: &mut [u8]) -> Result<bool> {
-    if layer.space.is_some() {
-        return Ok(false);
-    }
+/// escribe lo que la capa tiene pintado.
+pub fn resolve_over_paper(layer: &Layer, out: &mut [u8]) -> Result<()> {
     if out.len() != output_len(layer, 1)? {
         return Err(Error::Syntax("tamaño de salida de banda"));
     }
@@ -589,7 +439,7 @@ pub fn resolve_over_paper(layer: &Layer, out: &mut [u8]) -> Result<bool> {
             }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Como [resolve], directamente en las filas de destino de la banda.
@@ -600,7 +450,7 @@ pub fn resolve_into(layer: &Layer, k: usize, out: &mut [u8]) -> Result<()> {
     if out.is_empty() {
         return Ok(());
     }
-    if k == 1 && layer.space.is_none() {
+    if k == 1 {
         for ((src, dst), flat) in layer.pixels.chunks(BLOCK).zip(out.chunks_mut(3 * BLOCK)).zip(&layer.flat) {
             match flat {
                 Some(color) => dst.as_chunks_mut::<3>().0.fill(byte(*color)),
@@ -618,7 +468,7 @@ pub fn resolve_into(layer: &Layer, k: usize, out: &mut [u8]) -> Result<()> {
             for y in 0..k {
                 for x in 0..k {
                     let idx = start + y * w + x;
-                    let p = layer.pixel(idx).convert(layer.space, None).rgba;
+                    let p = layer.pixel(idx);
                     for c in 0..3 {
                         sum[c] += p[c] as f64 + (1. - p[3] as f64);
                     }
@@ -675,7 +525,7 @@ fn sixteen(p: &Rgba) -> std::arch::aarch64::uint16x4_t {
     }
 }
 
-/// Escala 1, sin conversión CMYK. En fondos y tintas planas se repite el mismo RGBA durante muchos
+/// Escala 1. En fondos y tintas planas se repite el mismo RGBA durante muchos
 /// píxeles: un bloque de un solo color se escribe de una vez, y el color solo se convierte cuando cambia.
 fn rgb(src: &[Rgba], out: &mut [u8]) {
     // Último color convertido y sus 16 píxeles de salida.
@@ -775,7 +625,7 @@ mod tests {
             if last {
                 // Un repaso sustituye un píxel directo, y lo que se pinta al lado no lo pisa.
                 layer.set(20, 5, [0., 0., 1., 1.]);
-                assert!(resolve_over_paper(&layer, &mut out[1]).unwrap());
+                resolve_over_paper(&layer, &mut out[1]).unwrap();
             } else {
                 layer.set(20, 5, [0., 0., 1., 1.]);
                 resolve_into(&layer, 1, &mut out[0]).unwrap();

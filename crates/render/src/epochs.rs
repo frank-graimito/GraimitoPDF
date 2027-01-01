@@ -169,10 +169,11 @@ impl Interp<'_> {
     fn serial(&mut self, rd: &mut Reader, mut data: &[u8], res: &Dict) -> Result<()> {
         // Junta el resto anterior con lo justo de este trozo para que se pueda leer.
         while !rd.carry.is_empty() {
-            if rd.carry[0] == b'%' {
+            let line_end = |d: &[u8]| d.iter().position(|c| b"\r\n".contains(c));
+            if rd.carry[0] == b'%' && line_end(&rd.carry).is_none() {
                 // Un comentario a medias: de lo que diga solo importa dónde acaba.
                 rd.carry.truncate(1);
-                let Some(end) = data.iter().position(|c| b"\r\n".contains(c)) else { return Ok(()) };
+                let Some(end) = line_end(data) else { return Ok(()) };
                 data = &data[end..];
                 rd.carry.clear();
                 break;
@@ -455,6 +456,34 @@ mod tests {
         assert_eq!((it.gs.line_width, rd.ops.len()), (5.0, 1));
         let huge = vec![b'('; 1 << 20];
         assert!((0..300).any(|_| it.serial(&mut rd, &huge, &res).is_err()));
+    }
+
+    #[test]
+    fn comments_are_not_carried() {
+        let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj trailer<</Root 1 0 R>>";
+        let doc = gr_doc::Doc::from_bytes(pdf.to_vec()).unwrap();
+        let budget = Budget::new(1 << 30, 1 << 30);
+        let res = Dict::default();
+        let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+        let mut rd = Reader::default();
+        for part in
+            [&b"3 % 7 w"[..], &[b'x'; 4096], &[b'%'; 4096], b" 8 w (", b"\r", &[b'%'; 4096], &[b'('; 4096], b"\n"]
+        {
+            it.serial(&mut rd, part, &res).unwrap();
+            assert!(rd.carry.len() <= 4096, "{}", rd.carry.len());
+        }
+        it.serial(&mut rd, b" w ", &res).unwrap();
+        assert_eq!(it.gs.line_width, 3.0);
+        // Cortado por cualquier sitio, con los comentarios pegados a los operadores.
+        let all = b"1 0 0 1 1 0 cm%a\n1 0 0 1 2 0 cm%\r%(\n1 0 %4\n0 1 4 0 cm%";
+        for at in 0..=all.len() {
+            let mut it = Interp::new(&doc, &budget, Matrix::IDENTITY);
+            let mut rd = Reader::default();
+            it.serial(&mut rd, &all[..at], &res).unwrap();
+            it.serial(&mut rd, &all[at..], &res).unwrap();
+            it.finish_reading(&mut rd, &res).unwrap();
+            assert_eq!(it.gs.ctm.e, 7.0, "{at}");
+        }
     }
 
     /// Una página en varios flujos, que se inflan a la vez, sale igual que en uno solo. Uno roto se lee hasta donde llega.

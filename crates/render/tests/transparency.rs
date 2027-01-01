@@ -358,6 +358,25 @@ fn tilings_as_a_texture() {
 }
 
 #[test]
+fn distant_fills_share_the_period() {
+    for cell in [
+        "0 0 2 4 re f 999998 999996 2 4 re f",
+        "999996 999996 4 4 re f",
+        "0 0 m 2 0 l 2 4 l 0 4 l h f 999998 4 2 4 re f",
+    ] {
+        let tile = tiling(4, "/BBox [0 0 1000000 1000000]", &format!("1 0 0 rg {cell}"));
+        let doc = pdf(&format!("/Resources << {P} >>"), FILL, &[tile]);
+        assert!(draw_at(&doc, 1).0.as_chunks::<3>().0.iter().all(|&p| p == RED));
+    }
+    let dense = tiling(1, "/BBox [0 0 1000000 1000000] /XStep .001 /YStep .001", "0 0 1000000 1000000 re f");
+    let doc = pdf(&format!("/Resources << {P} >>"), FILL, &[dense]);
+    assert!(matches!(
+        render(&doc, &doc.page(0).unwrap(), 100, 100, &Options::default()),
+        Err(gr_base::Error::Limit(_))
+    ));
+}
+
+#[test]
 fn hostile_tilings_end_cleanly() {
     let cell = "1 0 0 rg 0 0 10 10 re f";
     for more in [

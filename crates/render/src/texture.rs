@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Lado menor de una textura: por debajo no se ahorra nada, y encoger desde aquí es cosa de la pirámide.
 const MIN_SIDE: f64 = 64.0;
 /// Desplazamientos de la cinta que se preparan de una vez y se reparten por bandas.
-const FEW: usize = 64;
+pub(crate) const FEW: usize = 64;
 /// Puntos seguidos que se leen juntos.
 const RUN: usize = 64;
 /// Ancho de una baldosa de puntos, y trabajo de descartar en ella cada orden de su banda y cada marca de la cinta.

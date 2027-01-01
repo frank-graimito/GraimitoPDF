@@ -365,7 +365,7 @@ const LONG: usize = 3072;
 const SKIM: u64 = 4;
 const WAIT: u64 = 4;
 /// Lo de un píxel de una capa: componerlo, abrir un grupo o cerrarlo.
-const PIXEL: u64 = 4;
+pub(crate) const PIXEL: u64 = 4;
 /// Lo de un tramo de cobertura, entre sacarlo y pintarlo: en una letra casi todo son bordes.
 const SPAN: u64 = 12;
 

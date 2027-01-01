@@ -263,6 +263,54 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Solo para periodos que no caben: unión de las casillas que puede tocar cada relleno.
+    /// Se sigue dibujando la cinta entera por casilla, en su orden original, con sus recortes.
+    fn occupied(&self, tape: &Tape, (w, h): (usize, usize), [i0, i1, j0, j1]: [f64; 4]) -> Result<Vec<Matrix>> {
+        const LIMIT: Error = Error::Limit("celdas solapadas");
+        let (w, h) = (w as f64, h as f64);
+        let mut offsets = Vec::new();
+        for order in &tape.orders {
+            if !matches!(order.shape, Shape::Fill(_)) {
+                return Err(LIMIT);
+            }
+            self.budget.work(8 * order.path.len() as u64 + 64)?;
+            let r = order.path.bounds().transform(&order.ctm);
+            if r.is_empty() {
+                continue;
+            }
+            let (a, b) = cells(0., w, r.x0, r.x1, w);
+            let (c, d) = cells(0., h, r.y0, r.y1, h);
+            // Índices enteros que f64 todavía distingue de sus vecinos.
+            if [a, b, c, d].iter().any(|v| !v.is_finite() || v.abs() >= (1u64 << 52) as f64) {
+                return Err(LIMIT);
+            }
+            let (x, y) = (a.max(i0), c.max(j0));
+            let (nx, ny) = ((b.min(i1) - x + 1.) as usize, (d.min(j1) - y + 1.) as usize);
+            if nx == 0 || ny == 0 {
+                continue;
+            }
+            let count = nx.saturating_mul(ny);
+            if count > REPEAT - offsets.len() {
+                return Err(LIMIT);
+            }
+            self.budget.work(64 * count as u64)?;
+            offsets.try_reserve(count).map_err(|_| LIMIT)?;
+            for j in 0..ny {
+                for i in 0..nx {
+                    offsets.push((y as i64 + j as i64, x as i64 + i as i64));
+                }
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        // La cinta completa (también sus recortes) se prepara por desplazamiento.
+        let each = tape.orders.len() + tape.clips.len() + tape.marks.len();
+        if each.saturating_mul(offsets.len()) > 1 << 20 {
+            return Err(LIMIT);
+        }
+        Ok(offsets.into_iter().map(|(j, i)| shift(pt(i as f64 * w, j as f64 * h))).collect())
+    }
+
     /// Deja lista la pintura de `t`, o su forma.
     fn texture(&mut self, t: &Tiling, form: bool) -> Result<()> {
         let density = if self.fx.inside { DENSITY.1 } else { DENSITY.0 };
@@ -284,14 +332,23 @@ impl Interp<'_> {
                 let (i0, i1) = cells(0.0, sx, 0.0, t.bbox.x1 - t.bbox.x0, sx);
                 let (j0, j1) = cells(0.0, sy, 0.0, t.bbox.y1 - t.bbox.y0, sy);
                 let tiles = (i1 - i0 + 1.0) * (j1 - j0 + 1.0);
-                if !(0.0..1e6).contains(&tiles) {
+                if !tiles.is_finite() || tiles < 1. {
                     return Err(Error::Limit("celdas solapadas"));
                 }
-                let shifts: Vec<Matrix> = (0..tiles as usize)
-                    .map(|n| (n % (i1 - i0 + 1.0) as usize, n / (i1 - i0 + 1.0) as usize))
-                    .map(|(i, j)| shift(pt((i0 + i as f64) * w as f64, (j0 + j as f64) * h as f64)))
-                    .collect();
                 let tape = self.cell(t, &grid)?;
+                // Con más de FEW copias Texture::draw hace una sola banda y Tape::draw
+                // cobra por lo menos PIXEL por muestra y copia, aunque no se vea nada.
+                let cost = tiles * (w * h) as f64 * crate::tape::PIXEL as f64;
+                let left = crate::MAX_WORK.saturating_sub(self.budget.used().1);
+                let shifts = if tiles >= 1e6 || (tiles > crate::texture::FEW as f64 && cost > left as f64) {
+                    self.occupied(&tape, (w, h), [i0, i1, j0, j1])?
+                } else {
+                    let nx = (i1 - i0 + 1.0) as usize;
+                    (0..tiles as usize)
+                        .map(|n| (n % nx, n / nx))
+                        .map(|(i, j)| shift(pt((i0 + i as f64) * w as f64, (j0 + j as f64) * h as f64)))
+                        .collect()
+                };
                 let x = self.drawn(tape, (w, h), &shifts, form)?;
                 self.fx.periods.insert(key, x.clone());
                 x

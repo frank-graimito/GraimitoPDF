@@ -116,7 +116,7 @@ impl Frame {
         Frame { bbox: look.bbox, background }
     }
 
-    /// Color de lo que el sombreado no cubre.
+    /// Color de lo que el sombreado no cubre. Fuera de la caja no hay ni fondo, como en MuPDF, PDFium y Poppler.
     pub fn outside(&self) -> Rgba {
         self.background
     }
@@ -422,9 +422,9 @@ impl Paint for Shading {
             for (i, at) in at[..out.len()].iter_mut().enumerate() {
                 *at = NONE;
                 let p = to.center(x.wrapping_add((b * BATCH + i) as i32), y);
-                if self.frame.covers(p)
-                    && let Some([u, v]) = self.params(p)
-                {
+                if !self.frame.covers(p) {
+                    out[i] = [0.0; 4];
+                } else if let Some([u, v]) = self.params(p) {
                     let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
                     if n == 0 || !same(args[0][n - 1], u) || !same(args[1][n - 1], v) {
                         (args[0][n], args[1][n]) = (u, v);
@@ -449,10 +449,10 @@ impl Paint for Shading {
     }
 
     fn opaque(&self) -> bool {
-        self.frame.outside()[3] == 1.0
-            || (!self.frame.boxed()
-                && self.to.is_some()
-                && matches!(self.kind, Kind::Line { extend: [true, true], len2, .. } if len2.is_finite()))
+        !self.frame.boxed()
+            && (self.frame.outside()[3] == 1.0
+                || self.to.is_some()
+                    && matches!(self.kind, Kind::Line { extend: [true, true], len2, .. } if len2.is_finite()))
     }
 
     /// La geometría, de 7 a 10 ns; lo demás son las funciones.

@@ -217,12 +217,15 @@ fn functions_frame_and_other_spaces() {
     l.bbox = Some(Rect { x0: 20.0, y0: 0.0, x1: 60.0, y1: 50.0 });
     l.background = Some(vec![0.2, 0.4, 0.6]);
     let p = draw(&w.mesh(&l, kind), AREA);
-    assert!(p.opaque());
-    let bg = row(&p, 500, 3, 1)[0];
-    assert_eq!(bg, [0.2, 0.4, 0.6, 1.0]);
+    assert!(!p.opaque());
+    assert_eq!(row(&p, 500, 3, 1)[0], [0.0; 4]);
     let (a, b) = (row(&p, 0, 49, 100), row(&p, 0, 50, 100));
     assert!((0..100).all(|x| (a[x][2] == 0.5019608 || (a[x][2] - 0.5).abs() < 1e-3) == (20..60).contains(&x)));
-    assert!(b.iter().all(|c| (c[1] - 0.4).abs() < 1e-4));
+    assert!(b.iter().all(|&c| c == [0.0; 4])); // la caja también recorta el fondo
+    l.bbox = None;
+    let p = draw(&w.mesh(&l, kind), AREA);
+    assert!(p.opaque());
+    assert_eq!(row(&p, 500, 3, 1)[0], [0.2, 0.4, 0.6, 1.0]);
     // Sin función, en DeviceCMYK y en gris.
     for (spec, n) in [(ColorSpec::Cmyk, 4), (ColorSpec::Gray, 1)] {
         let mut w = Writer::new(8, 16, 8);

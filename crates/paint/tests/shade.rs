@@ -183,11 +183,15 @@ fn frame_functions_and_tints() {
     l.background = Some(vec![0.2, 0.4, 0.6]);
     l.bbox = Some(Rect { x0: 10.5, y0: 0.0, x1: 30.5, y1: 5.0 });
     let s = make(&l, g, &Matrix::IDENTITY);
-    assert!(s.opaque());
-    let (line, bg) = (row(&s, 0, 2, 60), [0.2, 0.4, 0.6, 1.0]);
-    assert_eq!((line[9], line[31], line[50]), (bg, bg, bg));
+    assert!(!s.opaque());
+    let (line, none) = (row(&s, 0, 2, 60), [0.0; 4]); // la caja también recorta el fondo
+    assert_eq!((line[9], line[31], line[50]), (none, none, none));
     assert_eq!((line[10][2], line[30][2]), (0.5, 0.5)); // el borde de la caja entra
-    assert_eq!(row(&s, 20, 9, 1)[0], bg);
+    assert_eq!(row(&s, 20, 9, 1)[0], none);
+    l.bbox = None;
+    let s = make(&l, g, &Matrix::IDENTITY);
+    assert!(s.opaque());
+    assert_eq!(row(&s, 50, 2, 1)[0], [0.2, 0.4, 0.6, 1.0]);
     // Una función por componente da lo mismo que una sola.
     let one = |a: f64, b: f64| ramp([0.0, 1.0], &[a], &[b], 1.0);
     let split = make(&look(vec![one(0.0, 1.0), one(1.0, 0.0), one(0.5, 0.5)]), g, &Matrix::IDENTITY);

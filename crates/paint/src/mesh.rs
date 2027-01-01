@@ -492,7 +492,8 @@ impl Mesh {
                 }
             })?;
         }
-        Ok(MeshPaint { area, px, outside: self.frame.outside() })
+        let outside = if self.frame.boxed() { [0.0; 4] } else { self.frame.outside() };
+        Ok(MeshPaint { area, px, outside })
     }
 
     fn strip<const C: usize>(&self, area: IRect, out: &mut [[u16; 4]], budget: &Budget) -> Result<()> {
@@ -576,15 +577,16 @@ impl Mesh {
             let mut n = 0;
             for (i, v) in src.iter().enumerate() {
                 out[i] = outside;
-                if v[0].is_nan() {
-                    continue;
-                }
                 if self.frame.boxed() {
                     let i = k * BATCH + i;
                     let (x, y) = (s.area.x0 + (i % wide) as i32, s.area.y0 + (i / wide) as i32);
                     if !self.to.is_some_and(|to| self.frame.covers(to.center(x, y))) {
+                        out[i % BATCH] = [0; 4];
                         continue;
                     }
+                }
+                if v[0].is_nan() {
+                    continue;
                 }
                 for (c, &v) in v[..self.comps].iter().enumerate() {
                     cols[c * BATCH + n] = v as f64;

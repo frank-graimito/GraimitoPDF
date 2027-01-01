@@ -589,6 +589,30 @@ fn repeated_forms() {
     assert_eq!((img.at(0, 0), img.at(1, 0), img.at(98, 98), img.at(99, 99)), (pink, WHITE, pink, WHITE));
 }
 
+/// Un formulario en mitad de un texto translúcido no guarda como suyo el grupo de las letras de antes: a la tercera vez,
+/// que es cuando sale de lo guardado, lo ponía en otras figuras.
+#[test]
+fn forms_inside_a_text_object() {
+    let res =
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >> /XObject << /X 5 0 R /Y 6 0 R >>";
+    let draw = |last: &str| {
+        let content = format!(
+            "/H gs 1 0 0 rg BT /F 40 Tf 10 60 Td (I) Tj 3 0 Td (I) Tj /X Do ET \
+             BT /F 40 Tf 50 60 Td (I) Tj 3 0 Td (I) Tj /X Do ET \
+             8 10 30 30 re f BT /F 40 Tf 10 10 Td (I) Tj {last} Do ET"
+        );
+        let leaf = || form("", "0 0 5 5 re f");
+        draw_at(&pdf(&format!("/Resources << {STATES} {res} >>"), &content, &[leaf(), leaf()]), 4)
+    };
+    let (again, other) = (draw("/X"), draw("/Y"));
+    assert!(again.0 == other.0);
+    // Las letras de un mismo texto se tapan; una letra y el rectángulo de antes, no.
+    assert_eq!(
+        (again.at(17, 75), again.at(57, 75), again.at(15, 20)),
+        ([255, 128, 128], [255, 128, 128], [255, 64, 64])
+    );
+}
+
 /// `n` pisos: cada uno pone el siguiente en sus cuatro cuadrantes con el estado `gs`; abajo, `leaf`.
 fn quadrants(n: usize, group: &str, gs: &str, leaf: &str) -> Vec<String> {
     let mut all = Vec::new();

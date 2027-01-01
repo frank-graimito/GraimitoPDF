@@ -475,6 +475,8 @@ impl<'a> Interp<'a> {
                     let visible = self.xobject_visible(&s.dict)?;
                     match s.dict.name(b"Subtype") {
                         Some(b"Form") if visible => {
+                            // En mitad de un texto: el grupo de las letras de antes no es cosa del formulario, que se guarda.
+                            self.knock_out()?;
                             let saved = self.layers_marked_save();
                             let r =
                                 if self.type3.active || !self.nested(&s, res)? { self.form(&s, res) } else { Ok(()) };

@@ -638,6 +638,10 @@ La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0
   | Infinito, portada / al azar / honda | 0,289 / 0,198 / 0,103 | 0,284 / 0,197 / 0,103 | 0,19 / 0,16 / 0,10 |
 
   Al pasar a 8 bits cada punto redondea hacia arriba o hacia abajo según su sitio; redondeando todos igual, el Infinito empeoraba (0,301 / 0,215 / 0,114).
+
+  Con 200.000 figuras translúcidas en un grupo así, cada una de las 20.000 baldosas recorría la cinta entera sin anotarlo, y se perdía por tiempo una página que la 0.1.7 hacía en 1 s. Ahora cada banda
+  mira solo lo suyo, los grupos que no la tocan no abren capa y mirarlo se cobra: 12 s. **Se sabe y se queda**: 200 torres distintas de cinco pisos en una página gastan el cupo entero, 20 s con 8 hilos y 24 con
+  4 (la 0.1.7, 6,5).
   Descartado: mover los puntos dentro de su casilla (desplazados, en retícula de rango 1 o al azar: de 0,450 a 0,518 frente a 0,444 de la rejilla regular) y los
   bordes a todo o nada (quitan el sesgo, pero con más ruido: 0,339 frente a 0,335).
 - **Trazos de grosor 0**: miden un píxel a cualquier escala, así que su textura solo vale para copias de tamaño parecido.

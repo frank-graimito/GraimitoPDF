@@ -272,9 +272,6 @@ impl Interp<'_> {
                 self.advance(face.is_vertical(), -n / 1000. * ts.size);
             }
             let Some(bytes) = item.as_str() else { continue };
-            if procs.is_none() && ts.mode >= 4 && !bytes.is_empty() {
-                self.text.clip.get_or_insert_with(Default::default);
-            }
             self.budget.work((LETTER + face.search) * bytes.len() as u64)?;
             for glyph in face.decode(bytes) {
                 let word = if glyph.code_len == 1 && face.is_space(glyph.code) { ts.word_space } else { 0. };
@@ -448,12 +445,12 @@ impl Interp<'_> {
         if ctm.invert().is_none() {
             return Ok(());
         }
-        if mode >= 4
-            && let Some((clip, held, epoch)) = &self.text.clip
-        {
+        // §9.3.6: hace falta algún contorno, aunque quede fuera de la página.
+        if mode >= 4 {
+            let (clip, held, epoch) = self.text.clip.get_or_insert_with(Default::default);
             // Al cerrar una época se da por libre todo lo cobrado, y esto no lo está.
             let now = self.tape.epoch;
-            let freed = if *epoch == now { 0 } else { 64 * clip.len() as u64 - held };
+            let freed = if *epoch == now { 0 } else { 64 * clip.len() as u64 - *held };
             self.keep(freed)?;
             self.budget.take(64 * path.len() as u64)?;
             self.budget.work(COPY * path.len() as u64)?;

@@ -129,6 +129,15 @@ fn missing_resource_and_invisible_type3() {
 }
 
 #[test]
+fn clipping_needs_an_outline() {
+    for (text, visible) in [(" ".repeat(4096), true), (" A ".into(), false), ("A".into(), false)] {
+        let doc = document(SIMPLE, &format!("BT /F 10 Tf 7 Tr 1000000 0 Td ({text}) Tj ET 0 0 100 100 re f"), &[]);
+        let px = crate::render(&doc, &doc.page(0).unwrap(), 10, 10, &crate::Options::default()).unwrap();
+        assert_eq!(px[0], if visible { 0 } else { 255 });
+    }
+}
+
+#[test]
 fn modes_and_deferred_clip() {
     for mode in 0..8 {
         let doc = document(

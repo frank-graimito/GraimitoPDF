@@ -32,6 +32,7 @@ impl Paint for TextPaint {
 pub(super) struct Object {
     from: Option<(usize, usize, u32)>,
     end: usize,
+    marks: usize,
     measured: usize,
     area: Rect,
     /// Una cadena translúcida pisa a otra de antes.
@@ -40,24 +41,62 @@ pub(super) struct Object {
 
 impl Default for Object {
     fn default() -> Self {
-        Object { from: None, end: 0, measured: 0, area: Rect::EMPTY, crossed: false }
+        Object { from: None, end: 0, marks: 0, measured: 0, area: Rect::EMPTY, crossed: false }
     }
 }
 
 impl Interp<'_> {
     /// La cadena que empieza en la orden `first` ya está en la cinta. `clear`: deja ver lo que tapa.
     pub(super) fn shown(&mut self, first: usize, clear: bool) -> Result<()> {
+        self.letters(first, clear, None)
+    }
+
+    /// En una letra programada sus órdenes se componen entre sí. Solo el resultado
+    /// sustituye a otra letra del objeto, incluso si hay grupos dentro de ella.
+    pub(super) fn compound_glyph<T>(&mut self, draw: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if !self.gs.text_knockout {
+            self.knock_out()?;
+            return draw(self);
+        }
+        let (first, marks, epoch) = (self.tape.orders.len(), self.tape.marks.len(), self.tape.epoch);
+        let outer = std::mem::replace(&mut self.fx.knockout, true);
+        let open = self.begin_group(false, false, crate::Blend::NORMAL)?;
+        let result = draw(self);
+        self.end_group(Some(open));
+        self.fx.knockout = outer;
+        let result = result?;
+        if self.tape.epoch != epoch {
+            self.text.object = Object::default();
+            return Ok(result);
+        }
+        let single = self.tape.orders.len() <= first + 1 && self.tape.marks.len() == marks + 2;
+        if single {
+            self.tape.marks.truncate(marks);
+            self.budget.give(2 * size_of::<(u32, crate::Mark)>() as u64);
+        }
+        if let Some(o) = self.tape.orders.get(first) {
+            let clear = !single || !o.blend.plain() || !o.paint.opaque();
+            self.letters(first, clear, Some(marks))?;
+        }
+        Ok(result)
+    }
+
+    fn letters(&mut self, first: usize, clear: bool, glyph: Option<usize>) -> Result<()> {
+        let mark = glyph.unwrap_or(self.tape.marks.len());
         let o = &self.text.object;
-        if o.end != first || o.from.is_none_or(|f| (f.0, f.2) != (self.tape.marks.len(), self.tape.epoch)) {
+        if o.end != first || o.marks != mark || o.from.is_none_or(|f| f.2 != self.tape.epoch) {
             // Lo que se haya colado entre medias no es una letra: el grupo no lo puede abarcar.
             self.knock_out()?;
-            let from = Some((self.tape.marks.len(), first, self.tape.epoch));
+            let from = Some((mark, first, self.tape.epoch));
             self.text.object = Object { from, measured: first, ..Object::default() };
         }
         let o = &mut self.text.object;
+        o.marks = self.tape.marks.len();
         if clear {
             let before = o.from.is_some_and(|f| f.1 < first);
-            self.text_group(first, before)?;
+            if glyph.is_none() {
+                self.text_group(first, before)?;
+            }
             let o = &mut self.text.object;
             if before && !o.crossed {
                 let bounds = |orders: &[crate::Order], mut all: Rect| {
@@ -90,18 +129,27 @@ impl Interp<'_> {
     /// Acaba el objeto de texto: mete sus letras, y nada de lo que venga detrás, en un grupo knockout no aislado, si alguna
     /// deja ver otra. Dentro de otro grupo knockout ya se tapan.
     pub(crate) fn knock_out(&mut self) -> Result<()> {
-        let Object { from: Some((mark, first, epoch)), end, crossed: true, .. } = std::mem::take(&mut self.text.object)
+        let Object { from: Some((mark, first, epoch)), end, marks, crossed: true, .. } =
+            std::mem::take(&mut self.text.object)
         else {
             return Ok(());
         };
-        if self.fx.knockout || (mark, epoch) != (self.tape.marks.len(), self.tape.epoch) {
+        if self.fx.knockout || (marks, epoch) != (self.tape.marks.len(), self.tape.epoch) {
             return Ok(());
         }
         let mut open = self.begin_group(false, true, crate::Blend::NORMAL)?;
         open.orders = first;
         self.end_group(Some(open));
+        // El inicio debe preceder a las marcas de las letras que ya estaban en la cinta.
+        if mark < marks {
+            self.budget.work(8 * (marks - mark) as u64)?;
+            self.tape.marks[mark..=marks].rotate_right(1);
+            if let crate::Mark::Begin(group) = &mut self.tape.marks[mark].1 {
+                group.blind = false;
+            }
+        }
         self.tape.marks[mark].0 = first as u32;
-        self.tape.marks[mark + 1].0 = end as u32;
+        self.tape.marks[marks + 1].0 = end as u32;
         Ok(())
     }
 

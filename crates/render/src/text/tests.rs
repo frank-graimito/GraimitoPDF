@@ -202,6 +202,28 @@ fn huge_translucent_text() {
 }
 
 #[test]
+fn knockout_keeps_a_whole_type3_letter() {
+    for proc in ["0 0 0 0 1 1 d1 0 0 1 1 re f", "0 0 d0 0 0 1 1 re f 0 0 .5 1 re f"] {
+        for (tk, right) in [(true, [128, 128, 255]), (false, [128, 0, 128])] {
+            let doc = document(
+                &format!(
+                    "/Font << /F << /Subtype /Type3 /FontMatrix [1 0 0 1 0 0]
+                /Encoding << /Differences [65 /a] >> /CharProcs << /a 5 0 R >> >> >>
+                /ExtGState << /G << /ca .5 /TK {tk} >> >>"
+                ),
+                "BT /F 100 Tf 1 0 0 rg (A) Tj /G gs 0 0 1 rg (A) Tj ET",
+                &[&stream("", proc)],
+            );
+            let px = crate::render(&doc, &doc.page(0).unwrap(), 10, 10, &crate::Options::default()).unwrap();
+            assert_eq!(px[24..27], right);
+            if proc.contains("d0") {
+                assert_eq!(px[..3], if tk { [64, 64, 255] } else { [64, 0, 191] });
+            }
+        }
+    }
+}
+
+#[test]
 fn type3_stencil_resources_and_cycle() {
     for own in ["", "/Resources << /XObject << /X 8 0 R >> >>"] {
         let doc = document(

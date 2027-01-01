@@ -193,9 +193,7 @@ impl Interp<'_> {
         let Obj::Dict(d) = &ts.font else { return Ok(()) };
         let (owner, face) = self.text.stamps.fonts.open(self.doc, d, self.budget)?;
         let procs = self.text.stamps.fonts.procedures(self.doc, d, owner);
-        if procs.is_some() {
-            self.knock_out()?; // lo que pinten sus letras no son trazados del objeto
-        }
+        let patterned = self.gs.fill.shading.is_some() || self.gs.stroke.shading.is_some();
         let scale = Matrix::new(ts.size * ts.scale, 0., 0., ts.size, 0., ts.rise);
         let first = self.tape.orders.len();
         let mut run = run::Run::default();
@@ -276,7 +274,7 @@ impl Interp<'_> {
             for glyph in face.decode(bytes) {
                 let word = if glyph.code_len == 1 && face.is_space(glyph.code) { ts.word_space } else { 0. };
                 if let Some(p) = &procs {
-                    let width = self.char_proc(p, &face, glyph, scale, res)?;
+                    let width = self.compound_glyph(|it| it.char_proc(p, &face, glyph, scale, res))?;
                     self.advance(false, width * ts.size + ts.char_space + word);
                     continue;
                 }
@@ -300,7 +298,11 @@ impl Interp<'_> {
                     && let Some(path) = self.text.stamps.outline(&face, owner, glyph.gid, self.budget)?
                     && !path.is_empty()
                 {
-                    self.glyph(path, m)?;
+                    if patterned {
+                        self.compound_glyph(|it| it.glyph(path, m))?;
+                    } else {
+                        self.glyph(path, m)?;
+                    }
                 }
                 self.advance(glyph.vertical.is_some(), width / 1000. * ts.size + ts.char_space + word);
             }
@@ -317,7 +319,7 @@ impl Interp<'_> {
             }
         }
         // El aplanado de texto no puede absorber grupos de un patrón.
-        if procs.is_none() && gs.text_knockout && gs.fill.shading.is_none() && gs.stroke.shading.is_none() {
+        if procs.is_none() && gs.text_knockout && !patterned {
             let clear = !dense
                 && (gs.alpha_fill < 1.
                     || gs.alpha_stroke < 1.

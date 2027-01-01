@@ -627,6 +627,19 @@ La referencia tiene su propio ruido: dos suyas con distintos puntos se separan 0
 - **No puede costar una página**: la primera versión perdía páginas que la 0.1.6 dibujaba (2.400 iconos con grupos, copias anidadas que no caben). Ahora es un
   intento: lleva presupuesto y memoria aparte, no deja nada detrás y, si no cabe o no hay ningún modo no lineal, el grupo va como siempre. Los que ocupan menos
   de 1/16 de la página ni lo intentan: pueden ser miles.
+- **En la 0.1.8, 32 puntos de verdad.** El tope de trabajo dejaba el Fractal en 24. Ahora los puntos van en 8 bits y se dibujan por baldosas de 1.024 de
+  ancho (las capas de una banda ocupaban más que las texturas), y con esa memoria cabe una textura de 8.192: un piso menos que ejecutar en su sitio, casi la
+  mitad de trabajo por punto. Solo se usa si sin ella no caben los 32, porque leerla añade algo de ruido (0,334 frente a 0,329). El lado mínimo sube de 512 a 1.024
+  si hay hasta 12 formularios: los bordes van a medias y oscurecían el dibujo 0,1 niveles. A 1008 px, media contra la respuesta con varios números de puntos:
+
+  | | 0.1.7 | ahora | dos respuestas entre sí |
+  |---|---:|---:|---:|
+  | Fractal | 0,390 | 0,334 | 0,30 |
+  | Infinito, portada / al azar / honda | 0,289 / 0,198 / 0,103 | 0,284 / 0,197 / 0,103 | 0,19 / 0,16 / 0,10 |
+
+  Al pasar a 8 bits cada punto redondea hacia arriba o hacia abajo según su sitio; redondeando todos igual, el Infinito empeoraba (0,301 / 0,215 / 0,114).
+  Descartado: mover los puntos dentro de su casilla (desplazados, en retícula de rango 1 o al azar: de 0,450 a 0,518 frente a 0,444 de la rejilla regular) y los
+  bordes a todo o nada (quitan el sesgo, pero con más ruido: 0,339 frente a 0,335).
 - **Trazos de grosor 0**: miden un píxel a cualquier escala, así que su textura solo vale para copias de tamaño parecido.
 - **Leer justo en el centro engaña** cuando la escala es ½: el punto cae siempre en el mismo borde de dos muestras y gana una. Cada lectura se corre a lo
   sumo 1/64 de muestra, siempre igual para el mismo sitio. Con 1/8 o más el ruido sube (0,470 y 0,565 en el Fractal).

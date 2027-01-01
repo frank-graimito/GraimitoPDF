@@ -41,6 +41,9 @@ const MANY: (u64, u64) = (50_000, 256);
 /// Los modos no lineales no convergen al afinar, así que hay que elegir una; es la de ARCHITECTURE.md.
 const DENSITY: usize = 4;
 const MAX_SIDE: f64 = 4096.0;
+/// El de una textura de puntos si ejecutar en su sitio ese piso, que cuesta casi el doble, no cabe: leerla añade ruido. Y lo
+/// que pueden ocupar las de una página.
+const MAX_DOTS: (f64, u64) = (8192.0, 448 << 20);
 /// Muestras por eje con las que se integra cada una de la textura de un formulario que no invoca a otros: su
 /// sombreado puede oscilar varias veces dentro de una. Con 8 no cambia nada. Y cuántas en total: 32 MB.
 const FINE: usize = 4;
@@ -48,16 +51,16 @@ const MAX_FINE: usize = 1 << 22;
 /// Puntos por píxel y eje, los de un primer dibujo que dice lo que cuestan, y trabajo de todos los de una página.
 const POINTS: usize = 32;
 const TRIAL: usize = 8;
-const MAX_POINTS: u64 = 20_000_000_000;
+const MAX_POINTS: u64 = 24_000_000_000;
 /// Píxeles del dibujo, y puntos por lado, que son también hasta donde se mira en una textura (`FAR` en group.rs).
 const MAX_AREA: usize = 1 << 22;
 const MAX_ROW: usize = 1 << 16;
-/// Veces que se encarece un punto al haber más: quedan más niveles sin textura.
-const DEEPER: u64 = 3;
-/// Lado mínimo de una textura de puntos: con menos, todas sus copias repetirían los mismos. Y hasta cuántos
-/// formularios repetidos se les da.
-const LEAST: f64 = 512.0;
-const MAX_LEAST: usize = 24;
+/// Veces que se encarece un punto al haber más, con texturas de hasta [`MAX_SIDE`] y de [`MAX_DOTS`]: quedan más niveles sin
+/// textura.
+const DEEPER: [u64; 2] = [3, 2];
+/// Lado mínimo de una textura de puntos, según cuántos formularios repetidos haya como mucho: con menos, todas sus copias
+/// repetirían los mismos, y los bordes, que ahí van a medias, ocuparían demasiada parte.
+const LEAST: [(usize, f64); 2] = [(12, 1024.0), (24, 512.0)];
 /// Copias que no caben en una textura de puntos y se ejecutan en su sitio, y lo que puede ocupar la cinta con ellas.
 const MAX_LOOSE: usize = 256;
 const MAX_TAPE: u64 = 64 << 20;
@@ -92,6 +95,8 @@ pub(crate) struct Cache {
     /// si se funde algo con un modo que no es lineal.
     loose: usize,
     from: (u64, u64),
+    /// Y el lado de la mayor textura.
+    most: f64,
     mixed: bool,
     /// Lo que se está interpretando lleva trazos de grosor 0, que miden un píxel a cualquier escala.
     hair: bool,
@@ -292,8 +297,9 @@ impl Interp<'_> {
         let (pw, ph) = (long(bw, 0.0), long(0.0, bh));
         let work = self.fx.points.clone();
         let points = work.is_some();
+        let most = if points { self.fx.nest.most } else { MAX_SIDE };
         if points {
-            self.fx.nest.loose += usize::from(pw.max(ph) > MAX_SIDE);
+            self.fx.nest.loose += usize::from(pw.max(ph) > most);
             // Interpretar se paga con lo de la página, que tiene que llegar para dibujarla si esto no sale.
             let (nest, spent) = (&self.fx.nest, self.budget.used().1);
             if nest.loose > MAX_LOOSE
@@ -304,7 +310,7 @@ impl Interp<'_> {
             }
         }
         // Una textura no se amplía: si no llega ni a una muestra por píxel, se dibuja desde el vector.
-        if pw.max(ph).partial_cmp(&MAX_SIDE).is_none_or(|o| o.is_gt()) || ctm.invert().is_none() {
+        if pw.max(ph).partial_cmp(&most).is_none_or(|o| o.is_gt()) || ctm.invert().is_none() {
             return Ok(false);
         }
         let density = if self.fx.inside { 1 } else { DENSITY };
@@ -312,13 +318,13 @@ impl Interp<'_> {
         // una cae en su sitio y colocarla no la emborrona.
         let uses = plan.uses.get(&s.id.num).copied().unwrap_or(1);
         // Si hay pocos usos, conservamos el detalle del vector antes que rebajar la densidad.
-        if pw.max(ph) * density as f64 > MAX_SIDE && uses <= MANY.0 {
+        if pw.max(ph) * density as f64 > most && uses <= MANY.0 {
             return Ok(false);
         }
         let lone = uses == 1 && ctm.b == 0.0 && ctm.c == 0.0;
         let pick = if lone { exact_side } else { side };
-        let least = if points && plan.uses.len() <= MAX_LEAST { LEAST } else { 0.0 };
-        let [w, h] = [pw, ph].map(|v| pick((v * density as f64).max(least), MAX_SIDE));
+        let least = LEAST.iter().find(|l| points && plan.uses.len() <= l.0).map_or(0.0, |l| l.1);
+        let [w, h] = [pw, ph].map(|v| pick((v * density as f64).max(least), most));
         let group = self.group_attributes(&s.dict)?;
         // Lo que hereda: un grupo empieza con la fusión inicial, y nadie ve la máscara de fuera.
         let mut state = self.gs.clone();
@@ -358,7 +364,8 @@ impl Interp<'_> {
                     *side = pw.max(ph);
                 }
                 let d = d.map(Arc::new);
-                if points && d.is_none() {
+                // Una de las más grandes puede no caber, y son pocas copias: se ejecutan en su sitio.
+                if points && d.is_none() && pw.max(ph) <= MAX_SIDE {
                     return Err(Error::Limit("textura de puntos")); // sin ella, las copias se ejecutarían una a una
                 }
                 self.budget.take(size_of::<GState>() as u64 + 256)?;
@@ -366,7 +373,10 @@ impl Interp<'_> {
                 d
             }
         };
-        let Some(drawn) = drawn else { return Ok(false) };
+        let Some(drawn) = drawn else {
+            self.fx.nest.loose += usize::from(points);
+            return Ok(false);
+        };
         self.fx.nest.hair |= drawn.hair.is_some();
         let Some(inv) = ctm.invert().map(|m| m.then(&drawn.grid)) else { return Ok(false) };
         for (texture, blend) in &drawn.layers {
@@ -435,10 +445,11 @@ impl Interp<'_> {
         let back = Matrix::new(1.0, 0.0, 0.0, 1.0, -seen.x0 as f64, -seen.y0 as f64);
         let mut best: Option<Arc<Texture>> = None;
         let mut fine = TRIAL;
+        self.fx.nest.most = MAX_SIDE;
         while best.is_none() {
             let left = MAX_POINTS - self.fx.nest.points;
             let most = if fine == TRIAL { left / 8 } else { left };
-            let work = Arc::new(Budget::part(1, most));
+            let work = Arc::new(Budget::new(MAX_DOTS.1, most));
             let grid = ctm.then(&back);
             let drawn =
                 self.attempt(|it| it.compile(s, res, &state, group, true, &grid, size, Some((fine, work.clone()))))?;
@@ -449,9 +460,13 @@ impl Interp<'_> {
                 (best, fine) = (drawn, fine / 2);
             } else {
                 // El primer dibujo solo dice lo que cuesta un punto y si sirve de algo: con tan pocos se ve peor.
-                let costs = |n: usize| DEEPER * one * (n * n) as u64 / (TRIAL * TRIAL) as u64;
+                let costs = |deeper: u64, n: usize| deeper * one * (n * n) as u64 / (TRIAL * TRIAL) as u64;
                 fine = if drawn.is_some() && self.fx.nest.mixed { POINTS } else { TRIAL };
-                while fine > TRIAL && (costs(fine) > left - one || long * fine > MAX_ROW) {
+                let [mut deeper, big] = DEEPER;
+                if costs(deeper, fine) > left - one {
+                    (deeper, self.fx.nest.most) = (big, MAX_DOTS.0);
+                }
+                while fine > TRIAL && (costs(deeper, fine) > left - one || long * fine > MAX_ROW) {
                     fine -= 4;
                 }
             }
@@ -492,9 +507,9 @@ impl Interp<'_> {
         };
         let fx = &mut self.fx;
         (fx.nest.drawn, fx.periods, fx.tilings, fx.masks, fx.masked) = kept;
-        shared.mem.give(shared.mem.used().0 - mem - drawn.as_ref().map_or(0, |t| t.bytes));
+        shared.mem.give(shared.mem.used().0 - mem);
         self.budget.give(self.on_tape().saturating_sub(from.0));
-        Ok(drawn)
+        Ok(drawn.filter(|t| shared.mem.take(t.bytes).is_ok()))
     }
 
     /// Interpreta el formulario en la rejilla de su textura y lo dibuja. `None`: su resultado depende de lo
@@ -552,7 +567,7 @@ impl Interp<'_> {
             &[Matrix::IDENTITY],
             fine,
             None,
-            &self.fx.shared.mem,
+            work.as_deref().unwrap_or(&self.fx.shared.mem),
             work.as_deref().unwrap_or(self.budget),
         ) {
             Ok(t) => {
@@ -576,7 +591,8 @@ impl Interp<'_> {
             }
             for o in &tape.orders {
                 let order = Order { blend: Blend::NORMAL, ..o.clone() };
-                let one = Tape { orders: vec![order], clips: tape.clips.clone(), pixel: tape.pixel, ..Tape::default() };
+                let (clips, pixel, points) = (tape.clips.clone(), tape.pixel, tape.points);
+                let one = Tape { orders: vec![order], clips, pixel, points, ..Tape::default() };
                 if !draw(&one, Some(o.blend.clone()))? {
                     return Ok(None);
                 }

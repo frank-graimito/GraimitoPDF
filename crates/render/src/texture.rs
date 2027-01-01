@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 const MIN_SIDE: f64 = 64.0;
 /// Desplazamientos de la cinta que se preparan de una vez y se reparten por bandas.
 const FEW: usize = 64;
+/// Puntos seguidos que se leen juntos.
+const RUN: usize = 64;
+/// Ancho de una baldosa de puntos.
+const TILE: usize = 1024;
 /// Muestras por eje que toma un píxel, como mucho: las que hay con 16 por píxel y el lado redondeado a potencia de dos.
 const TAPS: usize = 32;
 
@@ -33,6 +37,9 @@ pub(crate) fn exact_side(samples: f64, max: f64) -> usize {
 pub(crate) struct Texture {
     /// Una fila por reducción vertical, una columna por reducción horizontal.
     levels: Vec<(usize, usize, Vec<[u16; 4]>)>,
+    /// Los puntos de una cinta de puntos, en vez del primer nivel y sin más: son muchos, y con ocho bits por canal la media de
+    /// los de un píxel sale igual.
+    dots: Vec<[u8; 4]>,
     /// Caja pintada, en muestras del primer nivel, para no recorrer el margen vacío de un formulario.
     pub(crate) bounds: IRect,
     opaque: bool,
@@ -59,7 +66,8 @@ impl Texture {
         let texels = (w * h) as u64;
         // La suma geométrica de cada eje reducido no llega al doble.
         let factor = (1 + usize::from(nx > 1)) * (1 + usize::from(ny > 1));
-        let bytes = 8 * texels / (fine * fine) as u64 * factor as u64;
+        let dotted = tape.points && fine == 1;
+        let bytes = if dotted { 4 * texels } else { 8 * texels / (fine * fine) as u64 * factor as u64 };
         mem.take(bytes)?;
         let all = IRect::new(0, 0, w as i32, h as i32);
         let few = shifts.len() <= FEW;
@@ -69,38 +77,62 @@ impl Texture {
         let whole = whole.map(|t| Ok::<_, Error>((t, t.prepare(&Matrix::IDENTITY, all, work)?))).transpose()?;
         let dust = tape.dust();
         let rows = if few { ((4 << 20) / (w * 16)).clamp(1, 64).next_multiple_of(fine) } else { h };
-        let mut top = gr_paint::blank::<[u16; 4]>(w / fine * (h / fine))?;
-        let parts: Vec<_> = top.chunks_mut(rows / fine * (w / fine)).map(Mutex::new).collect();
+        let (kept, each) = (w / fine * (h / fine), rows / fine * (w / fine));
+        let mut top = gr_paint::blank::<[u16; 4]>(if dotted { 0 } else { kept })?;
+        let mut dots = gr_paint::blank::<[u8; 4]>(if dotted { kept } else { 0 })?;
+        let (mut tops, mut small) = (top.chunks_mut(each), dots.chunks_mut(each));
+        let part = |_| Mutex::new((tops.next().unwrap_or_default(), small.next().unwrap_or_default()));
+        let parts: Vec<_> = (0..kept.div_ceil(each)).map(part).collect();
+        // Con puntos, por baldosas: son bandas muy anchas y con varios grupos abiertos, y sus capas ocuparían más que la textura.
+        let wide = if tape.points { TILE.next_multiple_of(fine).min(w) } else { w };
         let bands = work.spread(parts.len(), |b, work| {
-            let area = IRect::new(0, (b * rows) as i32, w as i32, ((b + 1) * rows).min(h) as i32);
-            let mut layers = vec![Layer::new(area)?];
-            for (i, m) in shifts.iter().enumerate() {
-                work.work(dust)?;
-                let own;
-                let pre = match ready.get(i) {
-                    Some(p) => p,
-                    None => {
-                        own = tape.prepare(m, all, work)?;
-                        &own
-                    }
-                };
-                // Las pinturas de una celda desplazada se leen donde estaban.
-                let back = Matrix::new(1.0, 0.0, 0.0, 1.0, -m.e, -m.f);
-                tape.draw_whole(pre, area, &back, &mut layers, 0, work)?;
-            }
+            let (y0, y1) = ((b * rows) as i32, ((b + 1) * rows).min(h) as i32);
+            let mut layers = vec![Layer::default()];
             let mut covers = Vec::new();
-            if let Some((tape, pre)) = &whole {
-                covers.push(Layer::new(area)?);
-                tape.draw_whole(pre, area, &Matrix::IDENTITY, &mut covers, 0, work)?;
-            }
             let mut out = parts[b].lock().unwrap_or_else(PoisonError::into_inner);
-            if fine == 1 {
-                return store(&layers[0], covers.first(), &mut out);
+            let direct = fine == 1 && !dotted;
+            let mut tile = try_vec(if direct { 0 } else { wide * (y1 - y0) as usize }, [0u16; 4])?;
+            let (mut sum, mut opaque) = ([0f64; 4], true);
+            for x in (0..w).step_by(wide) {
+                let area = IRect::new(x as i32, y0, (x + wide).min(w) as i32, y1);
+                layers[0].reset(area)?;
+                for (i, m) in shifts.iter().enumerate() {
+                    work.work(dust)?;
+                    let own;
+                    let pre = match ready.get(i) {
+                        Some(p) => p,
+                        None => {
+                            own = tape.prepare(m, all, work)?;
+                            &own
+                        }
+                    };
+                    // Las pinturas de una celda desplazada se leen donde estaban.
+                    let back = Matrix::new(1.0, 0.0, 0.0, 1.0, -m.e, -m.f);
+                    tape.draw_whole(pre, area, &back, &mut layers, 0, work)?;
+                }
+                if let Some((tape, pre)) = &whole {
+                    covers = vec![Layer::new(area)?];
+                    tape.draw_whole(pre, area, &Matrix::IDENTITY, &mut covers, 0, work)?;
+                }
+                let px = area.width() * area.height();
+                let to = if direct { &mut *out.0 } else { &mut tile[..px] };
+                let found = store(&layers[0], covers.first(), to)?;
+                sum = std::array::from_fn(|c| sum[c] + found.0[c]);
+                opaque &= found.1;
+                if dotted {
+                    let rows = tile[..px].chunks_exact(area.width()).zip(out.1.chunks_exact_mut(w));
+                    for ((from, to), y) in rows.zip(y0..) {
+                        for ((o, p), x) in to[x..].iter_mut().zip(from).zip(area.x0..) {
+                            // Al de arriba o al de abajo según el sitio: en lo liso, redondear todos igual sería un sesgo.
+                            let up = noise(x, y) >> 16;
+                            *o = p.map(|v| ((v as u32 * 255 + up.min(65534)) / 65535) as u8);
+                        }
+                    }
+                } else if !direct {
+                    average(&tile[..px], area.width(), fine, out.0, w / fine, x / fine);
+                }
             }
-            let mut band = try_vec(w * area.height(), [0u16; 4])?;
-            let found = store(&layers[0], covers.first(), &mut band)?;
-            average(&band, w, fine, &mut out);
-            Ok(found)
+            Ok((sum, opaque))
         });
         drop(parts);
         let bands = bands?;
@@ -111,11 +143,12 @@ impl Texture {
             opaque &= o;
         }
         let mean = sum.map(|v| (v / texels as f64 / 65535.0) as f32);
-        let levels = pyramid((w / fine, h / fine, top))?;
+        let top = (w / fine, h / fine, top);
+        let levels = if dotted { vec![top] } else { pyramid(top)? };
         let b = if ready.len() == 1 { ready[0].bounds } else { all };
         let k = fine as i32;
         let bounds = IRect::new(b.x0 / k, b.y0 / k, (b.x1 + k - 1) / k, (b.y1 + k - 1) / k);
-        Ok(Texture { levels, bounds, opaque, mean, bytes })
+        Ok(Texture { levels, dots, bounds, opaque, mean, bytes })
     }
 }
 
@@ -159,18 +192,18 @@ fn restore(p: &mut [u16; 4], q: u16) {
     }
 }
 
-/// La media de cada cuadro de `n` × `n` muestras de `px`, de `w` por fila.
-fn average(px: &[[u16; 4]], w: usize, n: usize, out: &mut [[u16; 4]]) {
+/// La media de cada cuadro de `n` × `n` muestras de `px`, de `w` por fila, en `out`, de `wide` por fila, desde la columna `x`.
+fn average(px: &[[u16; 4]], w: usize, n: usize, out: &mut [[u16; 4]], wide: usize, x: usize) {
     let all = (n * n) as u32;
     let mut sums = vec![[0u32; 4]; w / n];
-    for (rows, out) in px.chunks_exact(w * n).zip(out.chunks_exact_mut(w / n)) {
+    for (rows, out) in px.chunks_exact(w * n).zip(out.chunks_exact_mut(wide)) {
         sums.fill([all / 2; 4]);
         for row in rows.chunks_exact(w) {
             for (sum, cell) in sums.iter_mut().zip(row.chunks_exact(n)) {
                 *sum = cell.iter().fold(*sum, |s, p| std::array::from_fn(|c| s[c] + p[c] as u32));
             }
         }
-        out.iter_mut().zip(&sums).for_each(|(o, s)| *o = s.map(|v| (v / all) as u16));
+        out[x..].iter_mut().zip(&sums).for_each(|(o, s)| *o = s.map(|v| (v / all) as u16));
     }
 }
 
@@ -244,7 +277,7 @@ impl Placed {
         Placed { level, inv, wrap, within: wrap, taps: (taps(inv.a.hypot(inv.b)), taps(inv.c.hypot(inv.d))), texture }
     }
 
-    /// Cada píxel es un punto ([`scatter`]): la muestra en la que cae, sin promediar.
+    /// Cada píxel es un punto ([`Placed::scattered`]): la muestra en la que cae, sin promediar.
     pub(crate) fn point(texture: Arc<Texture>, inv: &Matrix) -> Placed {
         Placed { texture, level: 0, inv: *inv, wrap: false, within: false, taps: (0, 0) }
     }
@@ -256,17 +289,13 @@ impl Placed {
     }
 }
 
-/// Dónde cae el punto de un píxel, en él. Es siempre el mismo, para que todo lo que se funde ahí se mire en el mismo
-/// sitio, y no es justo el centro: con copias a media escala caería siempre en la raya entre dos muestras, y del mismo
-/// lado. Lejos del centro habría más ruido.
+/// Un número por píxel, repartido como al azar y siempre el mismo.
 #[inline(always)]
-fn scatter(x: i32, y: i32) -> (f64, f64) {
+fn noise(x: i32, y: i32) -> u32 {
     let mut h = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77).rotate_left(13);
     h = (h ^ h >> 15).wrapping_mul(0x2c1b_3c6d);
     h = (h ^ h >> 12).wrapping_mul(0x297a_2d39);
-    h ^= h >> 15;
-    let near = |v: u32| 0.5 + (v as f64 - 32767.5) / (32.0 * 65536.0);
-    (near(h & 0xffff), near(h >> 16))
+    h ^ h >> 15
 }
 
 /// Suma `weight · p` a `sum`.
@@ -278,6 +307,46 @@ fn add(sum: &mut Rgba, p: [u16; 4], weight: f32) {
 }
 
 impl Placed {
+    /// [`Paint::row`] de un punto por píxel: la muestra en la que cae. El punto de un píxel es siempre el mismo, para que todo
+    /// lo que se funde ahí se mire en el mismo sitio, y no es justo el centro: con copias a media escala caería siempre en la
+    /// raya entre dos muestras, y del mismo lado. Lejos del centro habría más ruido.
+    ///
+    /// Es casi todo lo que cuesta dibujar a puntos: primero salen los índices de una tanda, sin saltos, y luego se leen.
+    fn scattered(&self, x: i32, y: i32, out: &mut [Rgba]) {
+        let (w, h, _) = &self.texture.levels[0];
+        let (w, h, px) = (*w as u32, *h as u32, &self.texture.dots[..]);
+        let m = &self.inv;
+        let from = m.apply(Point { x: x as f64, y: y as f64 });
+        let [a, b, c, d] = [m.a, m.b, m.c, m.d].map(|v| v as f32);
+        let small = [a, b, c, d].iter().all(|v| v.abs() < (1 << 20) as f32);
+        let mut at = [0u32; RUN];
+        for (n, out) in out.chunks_mut(RUN).enumerate() {
+            let first = (n * RUN) as i32;
+            let (u, v) = (from.x + first as f64 * m.a, from.y + first as f64 * m.b);
+            // Lejos de la textura, o lo que no sea un número.
+            if !(small && u.abs() < (1 << 30) as f64 && v.abs() < (1 << 30) as f64) {
+                out.fill([0.0; 4]);
+                continue;
+            }
+            // Dentro de la tanda, f32 sobra.
+            let (iu, iv) = (u.floor(), v.floor());
+            let (fu, fv) = ((u - iu) as f32, (v - iv) as f32);
+            let (iu, iv) = (iu as i32, iv as i32);
+            for (i, at) in at.iter_mut().enumerate() {
+                let hash = noise(x.wrapping_add(first + i as i32), y);
+                let near = |v: u32| 0.5 + (v as f32 - 32767.5) * (1.0 / (32.0 * 65536.0));
+                let (dx, dy) = (i as f32 + near(hash & 0xffff), near(hash >> 16));
+                let floor = |t: f32| t as i32 - i32::from(t < t as i32 as f32);
+                let (u, v) = (floor(fu + dx * a + dy * c) + iu, floor(fv + dx * b + dy * d) + iv);
+                let inside = ((u as u32) < w) & ((v as u32) < h);
+                *at = if inside { (v as u32).wrapping_mul(w).wrapping_add(u as u32) } else { u32::MAX };
+            }
+            for (o, k) in out.iter_mut().zip(at) {
+                *o = px.get(k as usize).map_or([0.0; 4], |p| p.map(|v| v as f32 * (1.0 / 255.0)));
+            }
+        }
+    }
+
     /// [`Paint::row`] sin giro: los pesos son producto de los de cada eje, así que se juntan primero las filas de la
     /// textura y luego sus columnas.
     fn straight(&self, x: i32, y: i32, out: &mut [Rgba]) {
@@ -357,17 +426,7 @@ impl Paint for Placed {
             return;
         }
         if nx == 0 {
-            let c = m.apply(Point { x: x as f64, y: y as f64 });
-            for (i, o) in out.iter_mut().enumerate() {
-                let (dx, dy) = scatter(x.wrapping_add(i as i32), y);
-                let dx = i as f64 + dx;
-                let (u, v) = (c.x + dx * m.a + dy * m.c, c.y + dx * m.b + dy * m.d);
-                // También descarta lo que no sea un número.
-                let inside = u >= 0.0 && u < w as f64 && v >= 0.0 && v < h as f64;
-                *o =
-                    if inside { px[v as usize * w + u as usize].map(|v| v as f32 * (1.0 / 65535.0)) } else { [0.0; 4] };
-            }
-            return;
+            return self.scattered(x, y, out);
         }
         if m.b == 0.0 && m.c == 0.0 && 2 * w * (ny + 1) < out.len() * nx * ny {
             return self.straight(x, y, out);
@@ -581,8 +640,14 @@ mod tests {
         let px: Vec<[u16; 4]> =
             (0..4096).map(|i| if (i % 64 < 32) == (i / 64 < 32) { [u16::MAX; 4] } else { [0; 4] }).collect();
         let levels = pyramid((64, 64, px)).unwrap();
-        let texture =
-            Arc::new(Texture { levels, bounds: crate::tape::NOWHERE, opaque: false, bytes: 0, mean: [0.5; 4] });
+        let texture = Arc::new(Texture {
+            levels,
+            dots: Vec::new(),
+            bounds: crate::tape::NOWHERE,
+            opaque: false,
+            bytes: 0,
+            mean: [0.5; 4],
+        });
         Placed::new(texture, &m, wrap, density, fit)
     }
 

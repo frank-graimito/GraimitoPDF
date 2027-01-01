@@ -687,7 +687,7 @@ impl<const C: usize> Rows<C> {
             map,
             area,
             sink: Mutex::new(Sink::default()),
-            small: (C == 4 && w * h <= SMALL).then_some(8 * w * h),
+            small: w.checked_mul(h).filter(|n| C == 4 && *n <= SMALL).map(|n| 8 * n),
             same: single(&across) && single(&down),
             few: if across.iter().all(|s| s.len() <= TAPS_FEW) {
                 let weights = |s: &Span| std::array::from_fn(|i| if i < s.len() { s.weight(s.first + i) } else { 0 });

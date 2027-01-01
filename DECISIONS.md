@@ -742,3 +742,6 @@ escalonados sale otra cosa, se usan esos); un color medio que suponía que lo de
 - **Un comentario de cientos de megas** se salta sin guardarlo.
 - **Funciones muestreadas de muchas entradas**: las 2^16 esquinas se recorrían calculando cada una desde cero. De 16 en 16, veinte mil colores de
   dieciséis tintas pasan de agotar los 30 s a dibujarse en 7.
+- **Lo que encontraron las dos últimas revisiones y los ficheros estropeados**, todo de esta versión y todo corregido con su prueba: la raya alrededor de una foto recortada con algo claro encima; dos
+  recortes que no se pisan y dejaban ver una raya; las baldosas del Fractal que no cobraban lo que miraban, y un formulario llamado en mitad de un texto translúcido (`BT … /X Do … ET`), que guardaba
+  como suyo el grupo de las letras de antes y a la tercera vez se lo ponía a otras figuras.

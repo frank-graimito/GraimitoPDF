@@ -916,6 +916,18 @@ fn tall_image_pays_per_row() {
 }
 
 #[test]
+fn small_blended_cells_keep_the_backdrop() {
+    let tile = tiling(1, "", "/M gs 1 1 0 rg 0 0 1 1 re f");
+    let doc = pdf(&format!("/Resources << {P} >>"), &format!("0 1 1 rg 0 0 100 100 re f {FILL}"), &[tile]);
+    assert_eq!(draw_at(&doc, 1).at(30, 30), [0, 255, 0]);
+    // Ni repetir billones de veces ni multiplicar el trabajo de un mosaico interior.
+    for more in ["/XStep .001 /YStep .001 /BBox [0 0 .001 .001]", "/Matrix [.001 0 0 .001 0 0]"] {
+        let doc = pdf(&format!("/Resources << {P} >>"), FILL, &[tiling(1, more, "/M gs 1 0 0 rg 0 0 1 1 re f")]);
+        assert_eq!(draw_at(&doc, 1).at(50, 50), RED);
+    }
+}
+
+#[test]
 fn shifted_pattern_blends_with_page() {
     for matrix in ["1 0 0 1 .5 .5", "0 1 -1 .1 0 0"] {
         let tile = tiling(20, &format!("/Matrix [{matrix}]"), "/M gs 1 1 0 rg 0 0 20 20 re f");

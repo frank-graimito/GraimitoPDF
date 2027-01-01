@@ -457,6 +457,7 @@ impl Interp<'_> {
         let tape = &self.tape;
         let before = (tape.orders.len(), tape.clips.len(), tape.marks.len(), self.on_tape(), self.fx.knockout);
         let stamped = self.stamped();
+        let shaped = self.fx.shaped;
         let group =
             if blend.plain() && !self.fx.knockout { None } else { Some(self.begin_group(false, false, blend)?) };
         if !covers(figure.path, &figure.ctm, visible) {
@@ -465,6 +466,7 @@ impl Interp<'_> {
             self.gs.ctm = ctm;
         }
         let clip = std::mem::replace(&mut self.gs.clip, parent);
+        let start = (self.tape.orders.len(), self.tape.clips.len(), self.tape.marks.len(), self.budget.used().1);
         // Se cuentan: a 1e30, sumar uno no mueve la casilla.
         for j in 0..(j1 - j0 + 1.0) as usize {
             for i in 0..(i1 - i0 + 1.0) as usize {
@@ -474,6 +476,24 @@ impl Interp<'_> {
                 let tape = &self.tape;
                 let each = tape.orders.len() - before.0 + tape.clips.len() - before.1 + tape.marks.len() - before.2;
                 if (i, j) == (0, 0) && textured && each as f64 * tiles > REPEAT as f64 {
+                    // Para fundir contra la página, una celda sencilla puede gastar REPEAT
+                    // órdenes y otros tantos recortes. La figura común solo se paga una vez.
+                    let orders = &tape.orders[start.0..];
+                    if !self.fx.tiled
+                        && !self.fx.inside
+                        && tape.marks.len() == start.2
+                        && orders.len().max(tape.clips.len() - start.1) as f64 * tiles <= REPEAT as f64
+                        && (self.budget.used().1 - start.3) as f64 * tiles <= 128e6
+                        && orders.iter().any(|o| o.blend.mode != gr_comp::Mode::Normal)
+                        && orders.iter().all(|o| {
+                            matches!(o.shape, Shape::Fill(_))
+                                && o.path.len() <= 32
+                                && o.blend.smask.is_none()
+                                && o.paint.solid().is_some()
+                        })
+                    {
+                        continue;
+                    }
                     let tape = &mut self.tape;
                     tape.orders.truncate(before.0);
                     tape.clips.truncate(before.1);
@@ -482,6 +502,7 @@ impl Interp<'_> {
                     // Lo que no es de la cinta (cabeceras y contenido de los formularios de la celda) sigue ocupado.
                     self.budget.give(self.on_tape().saturating_sub(before.3));
                     self.fx.knockout = before.4;
+                    self.fx.shaped = shaped;
                     return self.resolve(t).map(|()| false);
                 }
             }

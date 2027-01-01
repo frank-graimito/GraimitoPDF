@@ -831,6 +831,7 @@ impl Interp<'_> {
         if self.layers_hidden() || unit.transform(&ctm).pixels(place.area).is_empty() {
             return Ok(());
         }
+        self.no_dots()?;
         // Planearla, ponerla en la cinta y componerla, por pequeña que sea. Leerla, en `charge`.
         self.budget.work(700)?;
         let mut square = Path::new();

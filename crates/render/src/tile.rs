@@ -243,11 +243,15 @@ impl Interp<'_> {
         used.into_iter().flatten().try_for_each(|t| self.resolve(&t))
     }
 
+    /// Deja de interpretar una celda para mirarla a puntos en cuanto lleva algo que no vale. Las texturas y las máscaras que
+    /// guardaría para otros usos tendrían los mosaicos sin resolver, y las imágenes y los sombreados se leerían dos veces.
+    pub(crate) fn no_dots(&self) -> Result<()> {
+        if self.fx.dots.open.is_some() { Err(Error::Limit("mosaico a puntos")) } else { Ok(()) }
+    }
+
     /// La textura de `t`, compartida con los demás usos del mismo patrón a un tamaño parecido.
     fn resolve(&mut self, t: &Tiling) -> Result<()> {
-        if self.fx.dots.open.is_some() {
-            return Err(Error::Limit("mosaico a puntos")); // quien lo pide así no es una figura
-        }
+        self.no_dots()?;
         if t.paint.get().is_none() && !t.bbox.is_empty() {
             self.texture(t, false)?;
         }

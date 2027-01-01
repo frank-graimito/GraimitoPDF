@@ -479,6 +479,7 @@ impl<'a> Interp<'a> {
                     self.gs.text.mode = if mode >= 4 { 7 } else { 3 };
                 }
                 if matches!(op, b"Tj" | b"TJ" | b"'" | b"\"") && self.gs.text.mode != 3 {
+                    self.no_dots()?;
                     self.ready()?;
                 }
                 let r = self.text_op(op, ops, res);

@@ -399,6 +399,30 @@ mod tests {
         assert!(draw(MAX_WORK).0.is_ok() && draw(30_000).0.is_err());
     }
 
+    /// Los puntos de unos mosaicos anidados no se pagan con lo de la página ni con lo de sus texturas: con ellos o sin ellos,
+    /// a lo demás le llega.
+    #[test]
+    fn dots_are_paid_apart() {
+        let tiling = |res: &str, matrix: &str, content: &str| {
+            format!(
+                "<</PatternType 1/PaintType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Matrix[{matrix}]/Resources<<{res}>>\
+                 /Length {}>>stream\n{content}\nendstream",
+                content.len()
+            )
+        };
+        let fill = "/Pattern cs/P scn 0 0 100 100 re f ";
+        let objs = [
+            tiling("/Pattern<</P 6 0 R>>", ".2 .1 -.1 .2 0 0", &format!("{fill} 1 0 0 rg 9 9 9 9 re f")),
+            tiling("/Pattern<</P 7 0 R>>", ".02 0 0 .02 0 0", &format!("{fill} 0 g 0 0 9 9 re f")),
+            tiling("", "1 0 0 1 0 0", "1 g 0 0 50 50 re f"),
+        ];
+        let doc = doc(&objs, "/Pattern<</P 5 0 R>>", fill);
+        let budget = Budget::new(MAX_MEM, 1 << 20);
+        let (tape, _) = walk(&doc, &doc.page(0).unwrap(), (100, 100), Some(None), &budget).unwrap();
+        assert!(tape.orders.len() == 1 && tape.orders[0].paint.solid().is_none());
+        assert!(tape.replay_on(Vec::new(), 100, 100, 1, &budget).is_ok());
+    }
+
     /// Miles de grupos abiertos a la vez son otras tantas capas en cada hilo: a partir de un tope, error limpio.
     #[test]
     fn nested_groups_run_out_of_memory_cleanly() {

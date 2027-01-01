@@ -446,7 +446,7 @@ fn nested_tilings() {
     }
 }
 
-/// Un mosaico dentro de otro se mira en 16 × 16 puntos por píxel, y una celda que no llega a dos, por su color medio.
+/// Un mosaico dentro de otro se mira en 16 × 16 puntos por píxel, y una celda que no llega a ocho, por su color medio.
 #[test]
 fn nested_tilings_by_points() {
     let nest = |cell: &str, inner: &str, dot: &str| {
@@ -469,6 +469,79 @@ fn nested_tilings_by_points() {
     // Con algo translúcido, como cualquier otro mosaico.
     let img = nest("/H gs 0 1 0 rg 0 0 10 20 re f", "", half);
     assert_eq!((img.at(5, 50), img.at(15, 50)), ([64, 128, 64], [128, 0, 128]));
+}
+
+/// Una celda de `side` llena con el mosaico del objeto `inner`, y `more` encima.
+fn nest(inner: usize, side: f64, matrix: &str, res: &str, more: &str) -> String {
+    stream(
+        &format!(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {side} {side}] /XStep {side} /YStep {side} \
+             /Matrix [{matrix}] /Resources << /Pattern << /P {inner} 0 R >> {res} >>"
+        ),
+        &format!("q /Pattern cs /P scn 0 0 {side} {side} re f Q {more}"),
+    )
+}
+
+/// Lo que cabe entre dos puntos regulares no desaparece porque la celda mida un número justo de ellos.
+#[test]
+fn thin_things_in_aligned_cells_are_seen() {
+    let white = tiling(100, "/Resources << >>", "1 g 0 0 100 100 re f");
+    let draw = |outer: String, inner: String| {
+        draw_at(&pdf(&format!("/Resources << {P} >>"), FILL, &[outer, inner, white.clone()]), 1)
+    };
+    let one = "1 0 0 1 0 0";
+    // Una raya de cuatro centésimas en celdas de un cuarto y de un píxel. Con puntos regulares, toda la página blanca.
+    for scale in [0.0025, 0.01] {
+        let line = nest(6, 100.0, &format!("{scale} 0 0 {scale} 0 0"), "", "0 g 14 0 4 100 re f");
+        let img = draw(line, nest(7, 100.0, one, "", ""));
+        for (x, y) in [(0, 0), (50, 50), (99, 3)] {
+            assert!((243..=247).contains(&img.at(x, y)[0]), "{scale}: {:?}", img.at(x, y));
+        }
+    }
+    // Celdas de un píxel por una centésima, mitad negras: también a lo corto.
+    let half = nest(7, 100.0, "0.01 0 0 0.000625 0 0", "", "0 g 0 0 100 50 re f");
+    let img = draw(nest(6, 100.0, one, "", ""), half);
+    assert!((126..=129).contains(&img.at(50, 50)[0]), "{:?}", img.at(50, 50));
+}
+
+/// El color medio de una celda es el del trozo que enseña de los mosaicos que no le caben, no el de ellos enteros.
+#[test]
+fn the_mean_of_a_cell_smaller_than_its_tiles() {
+    let big = tiling(400, "/Resources << >>", "0 0 1 rg 0 0 400 400 re f 1 0 0 rg 0 0 100 100 re f");
+    let all = [nest(6, 10.0, "1 0 0 1 0 0", "", ""), nest(7, 100.0, "0.001 0 0 0.001 0 0", "", ""), big];
+    assert_eq!(draw_at(&pdf(&format!("/Resources << {P} >>"), FILL, &all), 1).at(50, 50), RED);
+}
+
+/// Una coordenada que no es un número se deja a los demás caminos.
+#[test]
+fn nested_tilings_without_a_number() {
+    let big = format!("1{}", "0".repeat(200));
+    let more = format!("0 1 0 rg {big} {big} -{big} -1{big} 9 9 cm 0 0 m {big} {big} l h f");
+    let inner = tiling(100, "/Resources << >>", "1 0 0 rg 0 0 100 100 re f");
+    let img =
+        draw_at(&pdf(&format!("/Resources << {P} >>"), FILL, &[nest(6, 20.0, "1 0 0 1 0 0", "", &more), inner]), 1);
+    assert_eq!(img.at(2, 2), RED);
+}
+
+/// Mirar una celda para dibujarla a puntos no deja nada a medias para cuando se dibuje de otra manera: los formularios
+/// que repite llevan un mosaico dentro.
+#[test]
+fn nested_tilings_leave_nothing_behind() {
+    let copies: String = (0..16).map(|i| format!("q .25 0 0 .25 {} {} cm /X Do Q ", i % 4 * 10, i / 4 * 10)).collect();
+    let form = |next: usize, res: &str, content: &str| {
+        let res = format!("/Resources << /XObject << /X {next} 0 R >> {res} >>");
+        stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 40 40] {res}"), content)
+    };
+    let all = [
+        nest(6, 40.0, "2.5 0 0 2.5 0 0", "/XObject << /X 7 0 R >>", "/X Do"),
+        tiling(100, "/Resources << >>", "0 0 1 rg 0 0 100 100 re f"),
+        form(8, "", &copies),
+        form(9, "", &copies),
+        form(10, "", &copies),
+        form(10, "/Pattern << /P 11 0 R >> /ExtGState << /M << /BM /Multiply >> >>", FILL),
+        tiling(100, "/Resources << >>", "1 0 0 rg 0 0 100 100 re f"),
+    ];
+    assert_eq!(draw_at(&pdf(&format!("/Resources << {P} >>"), FILL, &all), 1).at(50, 50), RED);
 }
 
 #[test]

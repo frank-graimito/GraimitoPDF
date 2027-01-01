@@ -38,6 +38,7 @@ impl Interp<'_> {
             return Ok(Some(mask.clone()));
         }
         let Obj::Stream(group) = self.doc.at(dict, b"G")? else { return Ok(None) };
+        self.no_dots()?;
         // /BC viene en el espacio del grupo; si no lo dice, el de dispositivo con esos componentes.
         let bc = numbers(self.doc, dict, b"BC")?;
         let attributes = self.doc.at(&group.dict, b"Group")?;

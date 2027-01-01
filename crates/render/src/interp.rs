@@ -2,7 +2,7 @@
 use crate::specks::{self, Kind, SPECK};
 use crate::state::{Cap, GState, Join, MAX_DASH, blend_mode};
 use crate::tape::{Blend, Clip, Order, Shape, Tape};
-use gr_base::{Budget, Error, FillRule, Matrix, Path, Point, Result, pool};
+use gr_base::{Budget, Error, FillRule, Matrix, Path, Point, Rect, Result, pool};
 use gr_doc::{Dict, Doc, Lexer, Obj, Stream, Token};
 use gr_raster::StrokeStyle;
 use std::collections::HashSet;
@@ -147,10 +147,26 @@ pub(crate) fn upright(path: &Path, m: &Matrix) -> bool {
     path.len() <= 6 && flat.min(turned) <= 1e-9 * flat.max(turned) && crate::group::rectangle(path, &path.bounds())
 }
 
+/// ¿Está alguno de los lados de `a` a menos de un píxel del mismo de `b`?
+fn near(a: &Rect, b: &Rect) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().any(|d| d.abs() < 1.0)
+}
+
+fn both(a: &Rect, b: &Rect) -> Rect {
+    Rect { x0: a.x0.max(b.x0), y0: a.y0.max(b.y0), x1: a.x1.min(b.x1), y1: a.y1.min(b.y1) }
+}
+
 impl Clip {
     /// Un rectángulo que no llega al píxel de ancho o de alto: de lo que hay dentro, casi todo es borde.
     fn slim(&self) -> bool {
         self.bounds.x1 - self.bounds.x0 < 1.0 || self.bounds.y1 - self.bounds.y0 < 1.0
+    }
+
+    /// Los píxeles que toca un rectángulo.
+    fn pixels(&self) -> Rect {
+        let b = self.bounds;
+        let (x0, y0) = ((b.x0 + 1e-3).floor(), (b.y0 + 1e-3).floor());
+        Rect { x0, y0, x1: (b.x1 - 1e-3).ceil(), y1: (b.y1 - 1e-3).ceil() }
     }
 }
 
@@ -592,10 +608,15 @@ impl<'a> Interp<'a> {
             Some(rule) if self.tile_fill(&path, rule)? => None, // mosaico de pocas casillas: ya pintado
             fill => fill,
         };
+        let mut cut = self.gs.clip;
+        if fill.is_some() && cut.is_some() {
+            let area = path.bounds().transform(&self.gs.ctm);
+            cut = self.cutting(area, false).1;
+            self.open_clips(area, cut);
+        }
         let gs = &self.gs;
         let blend = |alpha| Blend { mode: gs.blend, alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
         if let Some(rule) = fill {
-            let clip = gs.clip.and_then(|_| self.cutting(path.bounds().transform(&gs.ctm), false).1);
             self.budget.take(size_of::<Order>() as u64)?;
             self.tape.orders.push(Order {
                 path: path.clone(),
@@ -603,7 +624,7 @@ impl<'a> Interp<'a> {
                 ctm: gs.ctm,
                 paint: gs.fill.paint.clone(),
                 blend: blend(gs.alpha_fill),
-                clip,
+                clip: cut,
             });
         }
         if stroke {
@@ -691,34 +712,24 @@ impl<'a> Interp<'a> {
     /// Si la figura es justo su caja (`upright`), tampoco hace falta el que la corta a menos de un píxel de uno de sus lados:
     /// basta con lo que queda de ella, que se devuelve. El recorte cuenta entonces por los píxeles que toca, como la imagen
     /// (`image::whole`). De una página hecha de tiras de imagen, cada una recortada a su sitio, se vería el fondo por las juntas.
-    pub(crate) fn cutting(&self, mut area: gr_base::Rect, upright: bool) -> (gr_base::Rect, Option<u32>) {
+    pub(crate) fn cutting(&self, mut area: Rect, upright: bool) -> (Rect, Option<u32>) {
         const NEAR: f64 = 1e-6;
         const DEEP: usize = 64;
         let outer = self.floor.checked_sub(1).and_then(|i| self.stack.get(i)?.clip);
         let mut at = self.gs.clip;
-        if self.fx.tiled {
-            return (area, at); // `tile::joined` deshace en los bordes lo que quitan los dos
+        // `tile::joined` deshace en los bordes lo que quitan los dos. Y dos recortes que no se pisan, abiertos al mismo píxel,
+        // dejarían ver ahí una raya de lo que no se ve.
+        if self.fx.tiled || upright && self.disjoint(DEEP) {
+            return (area, at);
         }
         // Con tope: cada figura de una página con miles de recortes anidados los recorrería todos.
         for _ in 0..DEEP {
             let Some(c) = at.filter(|_| at != outer).and_then(|i| self.tape.clips.get(i as usize)) else { break };
-            let mut b = c.bounds;
-            if upright {
-                (b.x0, b.y0) = ((b.x0 + 1e-3).floor(), (b.y0 + 1e-3).floor());
-                (b.x1, b.y1) = ((b.x1 - 1e-3).ceil(), (b.y1 - 1e-3).ceil());
-            }
+            let b = if upright { c.pixels() } else { c.bounds };
             let inside =
                 b.x0 <= area.x0 + NEAR && b.y0 <= area.y0 + NEAR && b.x1 >= area.x1 - NEAR && b.y1 >= area.y1 - NEAR;
-            let left = gr_base::Rect {
-                x0: b.x0.max(area.x0),
-                y0: b.y0.max(area.y0),
-                x1: b.x1.min(area.x1),
-                y1: b.y1.min(area.y1),
-            };
-            let near = |a: f64, b: f64| (a - b).abs() < 1.0;
-            let trims = upright
-                && (near(b.x0, area.x0) || near(b.y0, area.y0) || near(b.x1, area.x1) || near(b.y1, area.y1))
-                && (left.x0 < left.x1 && left.y0 < left.y1);
+            let left = both(&b, &area);
+            let trims = upright && near(&b, &area) && (left.x0 < left.x1 && left.y0 < left.y1);
             if !(inside || trims) || !self::upright(&c.path, &c.ctm) {
                 break;
             }
@@ -728,6 +739,37 @@ impl<'a> Interp<'a> {
             at = c.parent;
         }
         (area, at)
+    }
+
+    /// ¿Los recortes vigentes no tienen nada en común? Se miran los `deep` últimos.
+    fn disjoint(&self, deep: usize) -> bool {
+        let mut at = self.gs.clip;
+        let mut left: Option<Rect> = None;
+        for _ in 0..deep {
+            let Some(c) = at.and_then(|i| self.tape.clips.get(i as usize)) else { break };
+            left = Some(left.map_or(c.bounds, |l| both(&l, &c.bounds)));
+            at = c.parent;
+        }
+        left.is_some_and(|l| l.x0 >= l.x1 || l.y0 >= l.y1)
+    }
+
+    /// Los recortes que [`Self::cutting`] ha quitado a una figura que llega a su borde, hasta `end`, cuentan también para las
+    /// demás por los píxeles que tocan, como en los otros lectores. Si no, lo que se pinte encima la taparía solo en parte en el
+    /// píxel del borde, y quedaría una raya de la de abajo alrededor.
+    pub(crate) fn open_clips(&mut self, area: Rect, end: Option<u32>) {
+        let mut at = self.gs.clip;
+        while self.tape.direct
+            && at != end
+            && let Some(c) = at.and_then(|i| self.tape.clips.get_mut(i as usize))
+        {
+            let b = c.pixels();
+            if near(&b, &area) && (c.ctm != Matrix::IDENTITY || c.path.bounds() != b) {
+                let mut path = Path::new();
+                path.rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+                (c.path, c.ctm) = (Arc::new(path), Matrix::IDENTITY);
+            }
+            at = c.parent;
+        }
     }
 
     pub(crate) fn push_clip(&mut self, path: Arc<Path>, rule: FillRule) -> Result<()> {

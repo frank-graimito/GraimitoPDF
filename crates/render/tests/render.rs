@@ -183,6 +183,30 @@ fn clips_that_hold_the_whole_figure() {
     assert!(tape.unwrap().orders[0].clip.is_some());
 }
 
+/// Lo que se pinta encima de una figura que llena su recorte, con ese mismo recorte, la tapa también en los píxeles del borde.
+#[test]
+fn clips_that_open_for_all() {
+    let res = "/XObject << /I 4 0 R >>";
+    let image = "<< /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n0\nendstream";
+    let draw_once = |res: &str, s: &str| {
+        draw_at(&pdf(&format!("/MediaBox [0 0 100 100] /Resources << {res} >>"), s, &[image]), 100, 100, 1).unwrap()
+    };
+    let row = |s: &str| {
+        let img = draw_once(res, &format!("10.5 10.5 50 50 re W n {s} 1 g 0 0 80 80 re f"));
+        (5..70).map(|x| img.at(x, 60)).min().unwrap()
+    };
+    assert_eq!(row("0 g 10.5 10.5 50 50 re f"), [255; 3]);
+    assert_eq!(row("q 50 0 0 50 10.5 10.5 cm /I Do Q"), [255; 3]);
+    // Dos recortes que no se pisan, aunque toquen el mismo píxel, no dejan ver una raya entera.
+    let shade = "/Shading << /H << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] /Extend [true true] \
+                 /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >> >> >>";
+    for ink in ["100 0 0 100 0 0 cm /I Do", "/H sh"] {
+        let both = format!("10.3 10 20 20 re W n 30.3 10 20 20 re W n {ink}");
+        let img = draw_once(&format!("{res} {shade}"), &both);
+        assert!(img.at(30, 80)[0] > 180, "{ink}: {:?}", img.at(30, 80));
+    }
+}
+
 #[test]
 fn ext_gstate() {
     let res = "/ExtGState << /Half << /ca 0.5 /CA 0.25 /LW 10 /BM [/Rara /Normal] /SMask /None /AIS false /OP true /Font [77 0 R 12] >> >>";

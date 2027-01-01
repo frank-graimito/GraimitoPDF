@@ -116,6 +116,8 @@ pub enum Shape {
 /// Una figura pintada. `path` está en espacio de usuario y `ctm` lo lleva a píxeles de la página (escala 1).
 #[derive(Clone)]
 pub struct Order {
+    /// CMYK antes de convertir a RGB. En un gris solo hay negro.
+    pub tints: Option<[f32; 4]>,
     pub path: Arc<Path>,
     pub shape: Shape,
     pub ctm: Matrix,
@@ -166,6 +168,8 @@ pub struct Clip {
 /// devuelve al padre de una vez, con `blend`. Dentro, las órdenes llevan su propio estado, ya reiniciado.
 #[derive(Clone)]
 pub struct Group {
+    /// Se pueden fundir directamente los complementos de las tintas de todas las órdenes.
+    pub cmyk: bool,
     pub isolated: bool,
     pub knockout: bool,
     /// Todo lo que lleva dentro es Normal: no hace falta saber qué hay debajo.
@@ -334,7 +338,13 @@ pub(crate) const NOWHERE: IRect = IRect::new(0, 0, 0, 0);
 
 /// Lo que ocupa la capa de un grupo, con su fondo si lo mira. Anidados, están todas a la vez.
 fn layer_bytes(group: &Group, part: IRect) -> u64 {
-    let planes = if group.isolated || group.blind { 1 } else { 2 };
+    let planes = if group.cmyk {
+        3
+    } else if group.isolated || group.blind {
+        1
+    } else {
+        2
+    };
     planes * (size_of::<gr_base::Rgba>() * part.width() * part.height()) as u64
 }
 
@@ -342,7 +352,7 @@ fn layer_bytes(group: &Group, part: IRect) -> u64 {
 const DEEP: usize = 8;
 
 /// Los demás modos calculan la luz y la saturación de cada píxel.
-fn separable(mode: Mode) -> bool {
+pub(crate) fn separable(mode: Mode) -> bool {
     !matches!(mode, Mode::Hue | Mode::Saturation | Mode::Color | Mode::Luminosity)
 }
 
@@ -742,6 +752,7 @@ impl Tape {
             budget.take(Self::BATCH)?;
         }
         self.orders.push(Order {
+            tints: None,
             path: self.no_path.clone(),
             ctm: specks.ctm,
             shape: Shape::Specks(Box::new(specks)),
@@ -1256,6 +1267,8 @@ impl Tape {
         // Fuera de las bandas de la página, y si no se pudieron repartir, se recorren todas y se descarta por caja.
         let mine = pre.within(area);
         let count = mine.map_or(self.orders.len(), <[u32]>::len);
+        // Un grupo de tintas solo contiene órdenes de color plano, sin grupos hijos.
+        let mut black = Layer::default();
         let mut hidden = 0usize;
         for at in 0..=count {
             let i = if at == count { self.orders.len() } else { mine.map_or(at, |m| m[at] as usize) };
@@ -1285,6 +1298,10 @@ impl Tape {
                         let (isolated, knockout, blind) = (group.isolated, group.knockout, group.blind);
                         let spec = gr_comp::Group { isolated, knockout, blind };
                         children[0].begin_group(&parents[top], part, spec)?;
+                        if group.cmyk {
+                            budget.work(40 * (part.width() * part.height()) as u64)?;
+                            black.begin_group(&parents[top], part, spec)?;
+                        }
                         open.push(group.clone());
                     }
                     Mark::End => {
@@ -1302,6 +1319,19 @@ impl Tape {
                                 soft_mask: key.map(|k| &masks[&k]),
                             };
                             let (parents, children) = layers.split_at_mut(top);
+                            if group.cmyk {
+                                // Ambas pasadas llevan la misma alfa. Se deshace la premultiplicación
+                                // para convertir el color una vez, justo al devolver el grupo.
+                                for (p, k) in children[0].pixels_mut().iter_mut().zip(black.pixels()) {
+                                    let [c, m, y, a] = *p;
+                                    if a > 0. {
+                                        let [r, g, b] =
+                                            gr_paint::cmyk(1. - c / a, 1. - m / a, 1. - y / a, 1. - k[0] / a);
+                                        *p = [r * a, g * a, b * a, a];
+                                    }
+                                }
+                                black = Layer::default();
+                            }
                             parents[top - 1].end_group(&children[0], &blend)?;
                             budget.give(layer_bytes(&group, children[0].area()));
                             // Con miles de pisos, la suya y la de su máscara no se guardan para el siguiente.
@@ -1432,7 +1462,12 @@ impl Tape {
             let blend = gr_comp::Blend { mode: b.mode, alpha: b.alpha, shape_alpha: b.shape_alpha, soft_mask };
             let layer = &mut layers[top];
             layer.label(i, matches!(how, How::Dashed(_)));
-            if *back == Matrix::IDENTITY || order.paint.solid().is_some() {
+            if open.last().is_some_and(|g| g.cmyk) {
+                let [c, m, y, k] = order.tints.ok_or(Error::Syntax("tintas de grupo"))?;
+                budget.work(ORDER + px)?;
+                gr_comp::paint(layer, cov, clip.as_deref(), &Solid([1. - c, 1. - m, 1. - y, 1.]), &blend)?;
+                gr_comp::paint(&mut black, cov, clip.as_deref(), &Solid([1. - k, 1. - k, 1. - k, 1.]), &blend)?;
+            } else if *back == Matrix::IDENTITY || order.paint.solid().is_some() {
                 let source = Known(&*order.paint, &pre.opaque[i]);
                 gr_comp::paint(layer, cov, clip.as_deref(), &source, &blend)?;
             } else {
@@ -1609,7 +1644,15 @@ mod tests {
             let mut path = Path::new();
             path.rect((i % 60) as f64 * 5.3, (i / 60) as f64 * 5.3, 5.3, 5.3);
             let (shape, ctm) = (Shape::Fill(FillRule::NonZero), Matrix::IDENTITY);
-            Order { path: Arc::new(path), shape, ctm, paint: paint.clone(), blend: Blend::NORMAL, clip: None }
+            Order {
+                tints: None,
+                path: Arc::new(path),
+                shape,
+                ctm,
+                paint: paint.clone(),
+                blend: Blend::NORMAL,
+                clip: None,
+            }
         };
         let tape = Tape { orders: (0..3600).map(order).collect(), ..Tape::default() };
         let (area, budget) = (IRect::new(0, 0, 318, 318), Budget::new(1 << 30, 1 << 40));
@@ -1638,6 +1681,7 @@ mod tests {
                 path.line_to(Point { x: 1000.0, y: (y + 5.4) % 16.0 });
             }
             Order {
+                tints: None,
                 path: Arc::new(path),
                 shape: Shape::Fill(FillRule::EvenOdd),
                 ctm: Matrix::IDENTITY,
@@ -1672,6 +1716,7 @@ mod tests {
             let mut path = Path::new();
             (0..14_000).for_each(|i| path.rect(0.0, (i % high) as f64, 1000.0, 0.5));
             Order {
+                tints: None,
                 path: Arc::new(path),
                 shape,
                 ctm: Matrix::IDENTITY,
@@ -1742,6 +1787,7 @@ mod tests {
         let mut square = Path::new();
         square.rect(0.0, 0.0, 200.0, 200.0);
         let order = Order {
+            tints: None,
             path: Arc::new(square),
             shape: Shape::Fill(FillRule::NonZero),
             ctm: Matrix::IDENTITY,
@@ -1750,7 +1796,8 @@ mod tests {
             clip: None,
         };
         let blend = Blend { alpha: 0.5, ..Blend::NORMAL };
-        let group = || Mark::Begin(Group { isolated: true, knockout: false, blind: true, blend: blend.clone() });
+        let group =
+            || Mark::Begin(Group { isolated: true, knockout: false, blind: true, blend: blend.clone(), cmyk: false });
         let hiders = |marks: Vec<(u32, Mark)>| {
             let tape = Tape { orders: vec![order.clone(); 3], marks, ..Tape::default() };
             let budget = Budget::new(1 << 30, 1 << 30);
@@ -1799,6 +1846,7 @@ mod tests {
         });
         let mut add = |path: Path, color: Rgba, alpha: f32, clip: Option<u32>| {
             tape.orders.push(Order {
+                tints: None,
                 path: Arc::new(path),
                 shape: Shape::Fill(FillRule::NonZero),
                 ctm: Matrix::IDENTITY,
@@ -1860,6 +1908,7 @@ mod tests {
         let fine = Shape::Stroke(StrokeStyle { width: 0.1, ..Default::default() });
         let tape = |shapes: Vec<(Path, Shape)>| {
             let order = |(i, (path, shape)): (usize, (Path, Shape))| Order {
+                tints: None,
                 path: Arc::new(path),
                 shape,
                 ctm: Matrix::IDENTITY,
@@ -1915,6 +1964,7 @@ mod tests {
             path.move_to(Point::default());
             (0..5000).for_each(|i| path.line_to(Point { x: side * (i % 2) as f64, y: side * (i % 3) as f64 / 2.0 }));
             let order = Order {
+                tints: None,
                 path: Arc::new(path),
                 shape: Shape::Stroke(StrokeStyle { width: 0.02, ..Default::default() }),
                 ctm: Matrix::IDENTITY,

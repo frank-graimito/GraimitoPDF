@@ -549,6 +549,7 @@ impl Strip {
         let mut path = Path::new();
         path.rect(area.x0.into(), area.y0.into(), area.width() as f64, area.height() as f64);
         orders.push(Order {
+            tints: None,
             path: Arc::new(path),
             shape: Shape::Fill(FillRule::NonZero),
             ctm: Matrix::IDENTITY,

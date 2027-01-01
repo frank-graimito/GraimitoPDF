@@ -174,8 +174,13 @@ impl Layer {
 
     /// RGBA premultiplicado.
     pub fn pixels(&mut self) -> &[Rgba] {
+        self.pixels_mut()
+    }
+
+    /// RGBA premultiplicado para convertir el color de un grupo ya compuesto.
+    pub fn pixels_mut(&mut self) -> &mut [Rgba] {
         self.touch(0..self.pixels.len());
-        &self.pixels
+        &mut self.pixels
     }
 
     /// Escribe los píxeles de `r` que aún son un color de `flat`: para leerlos o pintar encima de parte.

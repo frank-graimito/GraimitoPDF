@@ -116,7 +116,7 @@ static INKS: &[u8; 9 * 9 * 9 * 9 * 3] = include_bytes!("cmyk.bin");
 /// Interpola en el símplex que contiene la mezcla: cinco lecturas en vez de las dieciséis de la multilineal, con el
 /// mismo error frente al perfil. En coma fija, así que en los nodos sale el valor de la tabla. Aguanta NaN: da 0.
 #[inline]
-pub(crate) fn cmyk(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
+pub fn cmyk(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     simplex::<8>(INKS, [(c, 729), (m, 81), (y, 9), (k, 1)])
 }
 

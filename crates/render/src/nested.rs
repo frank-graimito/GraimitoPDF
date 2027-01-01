@@ -132,6 +132,7 @@ fn same(a: &GState, b: &GState) -> bool {
 pub(crate) fn same_look(a: &GState, b: &GState) -> bool {
     a.fill.space.same(&b.fill.space)
         && a.stroke.space.same(&b.stroke.space)
+        && (a.fill.tints,a.stroke.tints) == (b.fill.tints,b.stroke.tints)
         && a.fill.paint.solid() == b.fill.paint.solid()
         && a.stroke.paint.solid() == b.stroke.paint.solid()
         && (a.line_width, a.miter, a.dash_phase) == (b.line_width, b.miter, b.dash_phase)
@@ -405,6 +406,7 @@ impl Interp<'_> {
             };
             self.budget.take(size_of::<Order>() as u64 + 256)?;
             self.tape.orders.push(Order {
+                tints: None,
                 path: Arc::new(path),
                 shape: Shape::Fill(FillRule::NonZero),
                 ctm,
@@ -482,6 +484,7 @@ impl Interp<'_> {
         path.rect(b.x0 as f64, b.y0 as f64, b.width() as f64, b.height() as f64);
         self.budget.take(size_of::<Order>() as u64 + 256)?;
         self.tape.orders.push(Order {
+            tints: None,
             path: Arc::new(path),
             shape: Shape::Fill(FillRule::NonZero),
             ctm: Matrix::new(1.0, 0.0, 0.0, 1.0, seen.x0 as f64, seen.y0 as f64),

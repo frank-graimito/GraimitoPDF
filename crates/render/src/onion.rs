@@ -313,7 +313,16 @@ impl Onion {
 
 /// Marca los rellenos opacos que tapan enteros su recorte. `boxes` son las cajas de los recortes.
 pub(crate) fn covers(tape: &Tape, shapes: &mut [crate::tape::Ready], boxes: &[IRect], m: &gr_base::Matrix) {
-    for (o, r) in tape.orders.iter().zip(shapes) {
+    // La cebolla solo conserva el RGB. Las dos pasadas de tintas necesitan el contorno.
+    let mut marks = tape.marks.iter().peekable();
+    let mut inks = false;
+    for (i, (o, r)) in tape.orders.iter().zip(shapes).enumerate() {
+        while let Some((_, mark)) = marks.next_if(|(at, _)| *at as usize <= i) {
+            inks = matches!(mark,crate::Mark::Begin(g) if g.cmyk);
+        }
+        if inks {
+            continue;
+        }
         if let (Some(c), Ok((path, rule, bounds, how @ (How::Fill | How::Split(_) | How::Flat(..) | How::Later(_))))) = (o.clip, r)
             && matches!(o.shape, crate::tape::Shape::Fill(_))
             && o.blend.plain()

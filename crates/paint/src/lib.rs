@@ -10,7 +10,7 @@ mod image;
 mod mesh;
 mod shade;
 
-pub use color::{ColorSpace, ColorSpec, Defaults};
+pub use color::{ColorSpace, ColorSpec, Defaults, cmyk};
 pub use image::{Image, ImageSpec, MaskKind, Place, Plane, Rows, Slab, Stencil, converted};
 pub use mesh::{Mesh, MeshKind, MeshPaint, MeshSpec};
 pub use shade::{Geometry, Look, Shading};

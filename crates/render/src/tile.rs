@@ -202,9 +202,11 @@ impl Interp<'_> {
         let gs = &mut self.gs;
         if op[0] == b'S' {
             gs.stroke.shading = None;
+            gs.stroke.tints = None;
             (gs.stroke.paint, gs.stroke_tiling) = (tiling.clone(), Some(tiling));
         } else {
             gs.fill.shading = None;
+            gs.fill.tints = None;
             (gs.fill.paint, gs.fill_tiling) = (tiling.clone(), Some(tiling));
         }
         Ok(true)
@@ -422,6 +424,7 @@ impl Interp<'_> {
     fn color_cell(&mut self, t: &Tiling) {
         if let Some([r, g, b]) = t.color {
             let paint: Arc<dyn Paint> = Arc::new(Solid([r, g, b, 1.0]));
+            (self.gs.fill.tints, self.gs.stroke.tints) = (None, None);
             (self.gs.fill.paint, self.gs.stroke.paint) = (paint.clone(), paint);
         }
         self.fx.uncolored = t.color.is_some();
@@ -618,6 +621,7 @@ impl Interp<'_> {
             let bounds = t.bbox.transform(&ctm);
             plain.clips.push(Clip { path: path.clone(), rule: FillRule::NonZero, ctm, bounds, parent: None });
             plain.orders.push(Order {
+                tints: None,
                 path: path.clone(),
                 shape: Shape::Fill(FillRule::NonZero),
                 ctm,
@@ -652,6 +656,7 @@ impl Interp<'_> {
         self.budget.take(size_of::<Order>() as u64 + 256)?;
         let gs = &self.gs;
         self.tape.orders.push(Order {
+            tints: None,
             path: figure.path.clone(),
             shape: Shape::Fill(figure.rule),
             ctm: figure.ctm,

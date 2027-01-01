@@ -946,6 +946,7 @@ impl Interp<'_> {
         let Some(paint) = optional(shape)? else { return Ok(false) };
         let square = Arc::new(square.clone());
         let order = Order {
+            tints: None,
             path: square.clone(),
             shape: Shape::Fill(FillRule::NonZero),
             ctm: place.ctm,

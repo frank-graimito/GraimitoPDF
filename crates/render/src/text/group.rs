@@ -232,6 +232,7 @@ impl Interp<'_> {
         o.path = Arc::new(path);
         o.ctm = Matrix::IDENTITY;
         o.shape = Shape::Fill(FillRule::NonZero);
+        o.tints = None;
         o.paint = Arc::new(TextPaint(layer));
         o.blend.alpha = if common { alpha } else { 1. };
         self.tape.orders.truncate(first + 1);

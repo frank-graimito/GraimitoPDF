@@ -48,6 +48,7 @@ impl Interp<'_> {
     pub(crate) fn put_ink(&mut self, mut order: Order) -> Result<()> {
         let ink = if matches!(order.shape, Shape::Stroke(_)) { &self.gs.stroke } else { &self.gs.fill };
         let mut group = None;
+        order.tints = ink.tints;
         if let Some(inner) = &ink.shading {
             let outer = std::mem::replace(&mut order.blend, inner.clone());
             if !outer.plain() || self.fx.knockout {
@@ -93,6 +94,7 @@ impl Interp<'_> {
         }
         let gs = &self.gs;
         self.tape.orders.push(Order {
+            tints: None,
             path: Arc::new(path),
             shape: Shape::Fill(FillRule::NonZero),
             ctm,
@@ -195,7 +197,7 @@ impl Interp<'_> {
         }
         let shading = (!inner.plain()).then_some(inner);
         let ink = if op[0] == b's' { &mut self.gs.fill } else { &mut self.gs.stroke };
-        *ink = Ink { paint, shading, ..ink.clone() };
+        *ink = Ink { paint, shading, tints: None, ..ink.clone() };
         Ok(true)
     }
 

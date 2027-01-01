@@ -130,6 +130,7 @@ pub(crate) struct Open {
     epoch: u32,
     /// Necesita capa pase lo que pase dentro.
     forced: bool,
+    cmyk: bool,
     isolated: bool,
     /// `Fx::knockout` y `Fx::shaped` de fuera.
     outer: (bool, bool),
@@ -243,10 +244,11 @@ impl Interp<'_> {
             orders: self.tape.orders.len(),
             epoch: self.tape.epoch,
             forced,
+            cmyk: false,
             isolated,
             outer: (self.fx.knockout, self.fx.shaped),
         };
-        let group = Group { isolated, knockout, blind: false, blend };
+        let group = Group { isolated, knockout, blind: false, blend, cmyk: false };
         self.tape.marks.push((at, if forced || isolated { Mark::Begin(group) } else { Mark::Skip }));
         self.fx.shaped |= self.fx.knockout;
         self.fx.knockout = knockout;
@@ -274,6 +276,28 @@ impl Interp<'_> {
             }
             tape.marks.push((tape.orders.len() as u32, Mark::End));
             return;
+        }
+        // Solo una capa aislada completa, sin otros grupos ni colores de origen desconocido.
+        // Si hubo un corte de época ya se empezó a dibujar en RGB.
+        if open.cmyk && tape.marks.len() == open.mark + 1 {
+            let orders = &tape.orders[open.orders..];
+            if orders.iter().all(|o| o.tints.is_some() && crate::tape::separable(o.blend.mode))
+                && orders.iter().any(|o| o.blend.mode != Mode::Normal)
+            {
+                let mark = &mut tape.marks[open.mark].1;
+                if matches!(mark, Mark::Skip) {
+                    // En la página solo habíamos reservado el sitio.
+                    *mark = Mark::Begin(Group {
+                        isolated: true,
+                        knockout: false,
+                        blind: false,
+                        blend: Blend::NORMAL,
+                        cmyk: true,
+                    });
+                } else if let Mark::Begin(group) = mark {
+                    group.cmyk = true;
+                }
+            }
         }
         let Some((_, Mark::Begin(group))) = tape.marks.get(open.mark) else { return };
         let isolated = group.isolated;
@@ -309,19 +333,30 @@ impl Interp<'_> {
             smask: gs.smask.take(),
         };
         gs.alpha_stroke = 1.0;
-        self.begin_group(isolated, knockout, blend).map(Some)
+        let mut open = self.begin_group(isolated, knockout, blend)?;
+        open.cmyk = isolated && self.cmyk_group(dict)?;
+        Ok(Some(open))
     }
 
-    /// /Group de la página: es aislado y se compone sobre el papel, así que solo necesita capa si es knockout.
+    /// La página ya está aislada. El knockout y la fusión en tintas pueden necesitar capa propia.
     pub(crate) fn page_group(&mut self, page: &Dict) -> Result<Option<Open>> {
-        match self.group_attributes(page)? {
-            Some((true, _)) => self.begin_group(true, true, Blend::NORMAL).map(Some),
-            _ => Ok(None),
+        let Some((knockout, _)) = self.group_attributes(page)? else { return Ok(None) };
+        let cmyk = self.cmyk_group(page)?;
+        if !knockout && !cmyk {
+            return Ok(None);
         }
+        let mut open = self.begin_group(knockout, knockout, Blend::NORMAL)?;
+        open.cmyk = cmyk;
+        Ok(Some(open))
     }
 
-    /// (/K, /I) de un /Group de transparencia. Se funde siempre en RGB, diga lo que diga su /CS: las pinturas llegan ya
-    /// convertidas, y repartirlas otra vez en tintas daba oscuros azules al multiplicar.
+    fn cmyk_group(&self, owner: &Dict) -> Result<bool> {
+        let group = self.doc.at(owner, b"Group")?;
+        let Some(g) = group.as_dict() else { return Ok(false) };
+        Ok(self.doc.at(g, b"CS")?.as_name() == Some(b"DeviceCMYK"))
+    }
+
+    /// (/K, /I) de un /Group de transparencia. Solo se funden tintas si se conservaron las originales.
     pub(crate) fn group_attributes(&self, owner: &Dict) -> Result<Option<(bool, bool)>> {
         let group = self.doc.at(owner, b"Group")?;
         let Some(g) = group.as_dict().filter(|g| g.name(b"S") == Some(b"Transparency")) else { return Ok(None) };

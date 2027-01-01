@@ -39,6 +39,8 @@ pub enum Space {
 pub struct Ink {
     pub space: Space,
     pub paint: Arc<dyn Paint>,
+    /// Tintas originales antes de pasar a RGB, solo de DeviceGray o DeviceCMYK.
+    pub(crate) tints: Option<[f32; 4]>,
     /// Estado de `sh` dentro de un patrón de sombreado.
     pub(crate) shading: Option<crate::Blend>,
 }
@@ -52,7 +54,7 @@ fn solid([r, g, b]: [f32; 3]) -> Arc<dyn Paint> {
 
 impl Default for Ink {
     fn default() -> Self {
-        Ink { space: Space::Unknown, paint: solid([0.0; 3]), shading: None }
+        Ink { space: Space::Unknown, paint: solid([0.0; 3]), shading: None, tints: Some([0., 0., 0., 1.]) }
     }
 }
 
@@ -93,6 +95,10 @@ impl Ink {
     /// `cs`/`CS`: cambia de espacio y pone su color inicial.
     pub fn set_space(&mut self, space: Space) {
         self.shading = None;
+        self.tints = match &space {
+            Space::Color(cs) if cs.is_device() && matches!(cs.comps(), 1 | 4) => Some([0., 0., 0., 1.]),
+            _ => None,
+        };
         self.paint = match &space {
             Space::Color(cs) if cs.marks() => solid(cs.to_rgb(&cs.initial())),
             Space::Unknown => solid([0.0; 3]),
@@ -108,6 +114,14 @@ impl Ink {
         }
         if let Some(rgb @ [r, g, b]) = self.space.rgb(c) {
             self.shading = None;
+            self.tints = match &self.space {
+                Space::Color(cs) if cs.is_device() && cs.comps() == 1 => Some([0., 0., 0., 1. - r]),
+                Space::Color(cs) if cs.is_device() && cs.comps() == 4 => {
+                    let v = &c[c.len() - 4..];
+                    Some(std::array::from_fn(|i| v[i].clamp(0., 1.) as f32))
+                }
+                _ => None,
+            };
             // Si nadie más la usa, vale la misma.
             if !Arc::get_mut(&mut self.paint).is_some_and(|p| p.recolor([r, g, b, 1.0])) {
                 self.paint = solid(rgb);

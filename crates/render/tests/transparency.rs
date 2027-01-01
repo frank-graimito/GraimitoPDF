@@ -127,6 +127,24 @@ fn ink_groups_blend_like_rgb_ones() {
 }
 
 #[test]
+fn isolated_ink_channels() {
+    let group =
+        "/Group << /S /Transparency /I true /CS /DeviceCMYK >> /Resources << /ExtGState << /S << /BM /Screen >> >> >>";
+    for base in ["0 g", "0 0 0 1 k"] {
+        let ops = format!("{base} 0 0 100 100 re f /S gs 1 0 0 0 k 0 0 100 100 re f");
+        let p = draw("/XObject << /F 5 0 R >>", "1 0 0 rg 0 0 100 100 re f /H gs /F Do", &[form(group, &ops)]);
+        assert_eq!(p.at(50, 50), [255, 128, 128]);
+        let page = pdf(group, &ops, &[]);
+        assert_eq!(draw_at(&page, 1).at(50, 50), WHITE);
+    }
+    let rgb = "0 0 0 rg 0 0 100 100 re f /S gs 1 0 0 0 k 0 0 100 100 re f";
+    assert_eq!(
+        draw_at(&pdf(group, rgb, &[]), 1).0,
+        draw_at(&pdf(&group.replace("DeviceCMYK", "DeviceRGB"), rgb, &[]), 1).0
+    );
+}
+
+#[test]
 fn fill_and_stroke_are_one_object() {
     // Trazo de 10 a media opacidad sobre relleno rojo: bajo el trazo no asoma el relleno (§11.7.4.4).
     let img = draw("", "/H gs 1 0 0 rg 0 0 1 RG 10 w 20 20 60 60 re B", &[]);

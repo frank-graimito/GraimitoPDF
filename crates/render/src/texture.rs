@@ -675,6 +675,7 @@ mod tests {
                 let a = if i % 7 == 3 { 0.4 } else { 1.0 };
                 let color = [i as f32 / 60.0 * a, 0.3 * a, (i % 5) as f32 / 5.0 * a, a];
                 tape.orders.push(Order {
+                    tints: None,
                     path: Arc::new(path),
                     shape: Shape::Fill(gr_base::FillRule::NonZero),
                     ctm: Matrix::IDENTITY,
@@ -722,11 +723,12 @@ mod tests {
                 let mut path = gr_base::Path::new();
                 path.rect((i * 37 % 1000) as f64, (i * 91 % 1000) as f64, 9.3, 7.6);
                 let blend = Blend { mode: gr_comp::Mode::Multiply, alpha: 0.5, ..Blend::NORMAL };
-                let group = Group { isolated: true, knockout: false, blind: false, blend };
+                let group = Group { isolated: true, knockout: false, blind: false, blend, cmyk: false };
                 for color in [[0.2, 0.4, 0.1, 0.5], [0.9, 0.1, 0.3, 1.0]] {
                     let at = tape.orders.len() as u32;
                     tape.marks.push((at, Mark::Begin(group.clone())));
                     tape.orders.push(Order {
+                        tints: None,
                         path: Arc::new(path.clone()),
                         shape: Shape::Fill(gr_base::FillRule::NonZero),
                         ctm: Matrix::IDENTITY,

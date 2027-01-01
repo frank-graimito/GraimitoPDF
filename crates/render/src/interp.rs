@@ -626,6 +626,7 @@ impl<'a> Interp<'a> {
         if let Some(rule) = fill {
             self.budget.take(size_of::<Order>() as u64)?;
             self.put_ink(Order {
+                tints: None,
                 path: path.clone(),
                 shape: Shape::Fill(rule),
                 ctm: gs.ctm,
@@ -648,6 +649,7 @@ impl<'a> Interp<'a> {
             let wide = gr_raster::wide_outline(&path, &style, &gs.ctm);
             self.budget.take(size_of::<Order>() as u64 + outline + wide)?;
             let order = Order {
+                tints: None,
                 path: path.clone(),
                 ctm: gs.ctm,
                 paint: gs.stroke.paint.clone(),

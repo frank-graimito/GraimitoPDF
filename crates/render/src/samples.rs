@@ -202,6 +202,10 @@ pub(super) fn refine(
     if !found.figures.iter().any(|f| asks(f.label as usize)) {
         return Ok(());
     }
+    // El repaso vuelve a componer en RGB. No debe sustituir los bordes fundidos en tintas.
+    if tape.marks.iter().any(|(_, m)| matches!(m,crate::Mark::Begin(g) if g.cmyk)) {
+        return Ok(());
+    }
     let mut pass = Pass {
         tape,
         pre,

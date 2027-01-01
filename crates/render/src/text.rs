@@ -472,6 +472,7 @@ impl Interp<'_> {
         if matches!(mode & 3, 0 | 2) {
             self.budget.take(size_of::<Order>() as u64)?;
             self.put_ink(Order {
+                tints: None,
                 path: path.clone(),
                 shape: Shape::Fill(FillRule::NonZero),
                 ctm,
@@ -506,6 +507,7 @@ impl Interp<'_> {
                 self.text.turned.entry(key).or_insert_with(|| (path.clone(), make())).1.clone()
             };
             self.put_ink(Order {
+                tints: None,
                 path: turned,
                 shape: Shape::Stroke(style),
                 ctm: translate(m.e, m.f).then(&gs.ctm),

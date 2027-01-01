@@ -61,6 +61,26 @@ fn composite_widths_and_inherited_map() {
     assert_eq!(g[2].vertical.unwrap().v1y, 777.);
 }
 
+#[test]
+fn long_and_cyclic_encoding() {
+    for (depth, back, expected) in [(1, 5, 710.), (32, 11, 710.), (34, 5, 1000.)] {
+        let maps: Vec<_> = (0..depth)
+            .map(|i| {
+                let last = i + 1 == depth;
+                let next = if last { back } else { i + 6 };
+                stream(&format!("/UseCMap {next} 0 R"), if last { "1 begincidchar <41> 9 endcidchar" } else { "" })
+            })
+            .collect();
+        let doc = document(
+            "/F << /Subtype /Type0 /Encoding 5 0 R /W [9 [710]] >>",
+            "",
+            &maps.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let f = font_of(&doc, &dictionary(&doc)).1.unwrap();
+        assert_eq!(f.decode(b"A").next().unwrap().width, expected);
+    }
+}
+
 const SIMPLE: &str = "/Font << /F << /Subtype /Type1 /BaseFont /Courier >> >>";
 
 fn interpret(doc: &Doc) -> crate::Tape {

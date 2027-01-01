@@ -47,6 +47,7 @@ impl<const STEP: u32> Ranges<STEP> {
 pub(crate) struct CMap {
     pub(crate) vertical: bool,
     identity: bool,
+    entries: usize,
     spaces: [Ranges; 4],
     maps: [Ranges; 4],
     /// Lo que se pinta con los códigos sin CID (§9.7.6.3).
@@ -198,6 +199,7 @@ impl CMap {
         let mut tokens = Tokens(data);
         let mut prev: &[u8] = b"";
         let mut mode: &[u8] = b"";
+        // El límite conjunto de los nueve flujos que se admitían antes.
         let mut count = 0;
         let mut inherited = 0;
         while let Some(token) = tokens.next() {
@@ -232,7 +234,8 @@ impl CMap {
                         lo
                     };
                     count += 1;
-                    if count > 262144 {
+                    self.entries += 1;
+                    if count > 262144 || self.entries > 9 * 262144 {
                         return Err(Error::Limit("rangos CMap"));
                     }
                     if mode == b"begincodespacerange" {
@@ -250,7 +253,8 @@ impl CMap {
                                 break;
                             }
                             count += 1;
-                            if count > 262144 {
+                            self.entries += 1;
+                            if count > 262144 || self.entries > 9 * 262144 {
                                 return Err(Error::Limit("entradas CMap"));
                             }
                             if let Some(v) = destination(value) {

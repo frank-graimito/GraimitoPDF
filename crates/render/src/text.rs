@@ -781,12 +781,15 @@ fn encoding(doc: &Doc, mut enc: Obj, spec: &mut FontSpec, lost: &mut u64) {
     // /UseCMap puede ser otro flujo o un nombre. El `usecmap` dentro del
     // programa lo procesa el propio intérprete de CMap de gr-font.
     let mut seen = Vec::new();
+    // Más padres pequeños sin aumentar el máximo anterior de datos inflados.
+    let mut left: usize = 9 * (16 << 20);
     while let Obj::Stream(s) = &enc {
-        if seen.len() >= 9 || seen.contains(&s.id) {
+        if seen.len() > gr_font::MAX_CMAP_PARENTS || seen.contains(&s.id) {
             break;
         }
         seen.push(s.id);
-        let Some(data) = bytes(doc, s, 16 << 20, lost) else { break };
+        let Some(data) = bytes(doc, s, left.min(16 << 20), lost) else { break };
+        left -= data.len();
         if spec.cmap.is_none() {
             spec.cmap = Some(data);
         } else {

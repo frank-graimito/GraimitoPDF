@@ -19,6 +19,9 @@ use std::{
 };
 use substitute::Choice;
 
+/// Número de flujos padre que se siguen en una codificación.
+pub const MAX_CMAP_PARENTS: usize = 32;
+
 #[derive(Clone, Debug, Default)]
 pub struct FontDescriptor {
     pub flags: u32,
@@ -210,7 +213,7 @@ impl Font {
     pub fn load(spec: &FontSpec, work: &mut u64) -> Result<Self> {
         if spec.base_font.len() > 4096
             || spec.differences.len() > 65536
-            || spec.use_cmap.len() > 8
+            || spec.use_cmap.len() > MAX_CMAP_PARENTS
             || spec.w.len() > 1_000_000
             || spec.w2.len() > 1_000_000
         {

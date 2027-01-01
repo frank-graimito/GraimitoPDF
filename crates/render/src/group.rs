@@ -359,7 +359,10 @@ impl Interp<'_> {
     /// (/K, /I) de un /Group de transparencia. Solo se funden tintas si se conservaron las originales.
     pub(crate) fn group_attributes(&self, owner: &Dict) -> Result<Option<(bool, bool)>> {
         let group = self.doc.at(owner, b"Group")?;
-        let Some(g) = group.as_dict().filter(|g| g.name(b"S") == Some(b"Transparency")) else { return Ok(None) };
+        let Some(g) = group.as_dict() else { return Ok(None) };
+        if self.doc.at(g, b"S")?.as_name() != Some(b"Transparency") {
+            return Ok(None);
+        }
         let flag = |key: &[u8]| Ok::<_, Error>(self.doc.at(g, key)?.as_bool().unwrap_or(false));
         Ok(Some((flag(b"K")?, flag(b"I")?)))
     }

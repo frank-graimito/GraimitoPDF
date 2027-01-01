@@ -174,7 +174,7 @@ impl Interp<'_> {
         for (name, o) in objects.as_dict().into_iter().flat_map(Dict::iter) {
             self.budget.work(STEP)?;
             if let Obj::Stream(f) = self.doc.resolve(o)?
-                && f.dict.name(b"Subtype") == Some(b"Form")
+                && self.doc.at(&f.dict, b"Subtype")?.as_name() == Some(b"Form")
             {
                 forms.push((name, f, 0));
             }

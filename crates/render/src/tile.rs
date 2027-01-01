@@ -498,7 +498,7 @@ impl Interp<'_> {
         let few = tiles <= if turned { 4.0 } else { MAX_TILES } && self.fx.nested < MAX_NESTED;
         // Una comparación que también descarta lo que no sea un número.
         if tiles.partial_cmp(&(REPEAT as f64)).is_none_or(|o| o.is_gt())
-            || (textured && !few && (self.fx.nested >= MAX_NESTED || !self.cell_blends(&t.stream)?))
+            || (textured && !few && (self.fx.nested >= REPEAT || !self.cell_blends(&t.stream)?))
         {
             return self.resolve(t).map(|()| false);
         }

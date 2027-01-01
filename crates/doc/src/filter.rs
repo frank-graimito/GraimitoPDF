@@ -196,7 +196,7 @@ impl Doc {
         if let Obj::Dict(cf) = self.at(e, b"CF")? {
             for (name, f) in cf.iter().take(64) {
                 let Obj::Dict(f) = self.resolve(f)? else { continue };
-                let method = match f.name(b"CFM") {
+                let method = match self.at(&f, b"CFM")?.as_name() {
                     Some(b"V2") => Method::Rc4,
                     Some(b"AESV2") => Method::AesV2,
                     Some(b"AESV3") => Method::AesV3,

@@ -473,7 +473,7 @@ impl<'a> Interp<'a> {
             b"Do" => {
                 if let Some(Obj::Stream(s)) = self.resource(res, b"XObject", ops)? {
                     let visible = self.xobject_visible(&s.dict)?;
-                    match s.dict.name(b"Subtype") {
+                    match self.doc.at(&s.dict, b"Subtype")?.as_name() {
                         Some(b"Form") if visible => {
                             // En mitad de un texto: el grupo de las letras de antes no es cosa del formulario, que se guarda.
                             self.knock_out()?;
@@ -848,7 +848,12 @@ impl<'a> Interp<'a> {
     pub(crate) fn blend_modes(&self, v: &Obj) -> Result<gr_comp::Mode> {
         let names = v.as_array().unwrap_or(std::slice::from_ref(v));
         self.budget.work(4 * names.len() as u64)?;
-        Ok(names.iter().filter_map(Obj::as_name).find_map(blend_mode).unwrap_or_default())
+        for v in names {
+            if let Some(mode) = self.doc.resolve(v)?.as_name().and_then(blend_mode) {
+                return Ok(mode);
+            }
+        }
+        Ok(Default::default())
     }
 
     /// `Do` de un formulario: su contenido con /Matrix delante de la CTM, recortado a /BBox y con sus

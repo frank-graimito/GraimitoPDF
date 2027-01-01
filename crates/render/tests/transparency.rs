@@ -144,6 +144,40 @@ fn isolated_ink_channels() {
     );
 }
 
+/// Los nombres de un grupo, de un modo y de un formulario pueden ser indirectos.
+#[test]
+fn indirect_names() {
+    let form = |dict: &str| stream(dict, "/M gs 0 1 0 rg 0 0 100 100 re f");
+    let res = "/ExtGState << /M << /BM [7 0 R /Normal] >> >> /XObject << /F 5 0 R >>";
+    let dict = format!("/Subtype 8 0 R /BBox [0 0 100 100] /Resources << {res} >>");
+    let names = ["/Transparency".into(), "/Multiply".into(), "/Form".into()];
+    // Aislado no ve el rojo de debajo; sin grupo, Multiply da negro.
+    for (group, want) in [("", [0, 0, 0]), ("/Group << /S 6 0 R /I true >>", [0, 255, 0])] {
+        let objs = [&[form(&format!("{dict} {group}"))], &names[..]].concat();
+        assert_eq!(draw(res, "1 0 0 rg 0 0 100 100 re f /F Do", &objs).at(50, 50), want);
+    }
+}
+
+/// Un mosaico dentro de otro funde con la página en todas sus casillas, no solo en las primeras.
+#[test]
+fn nested_tilings_blend_with_the_page() {
+    let p = "/Resources << /Pattern << /P 6 0 R >> >>";
+    let outer = stream(
+        &format!("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 {p}"),
+        "/Pattern cs /P scn 0 0 10 10 re f",
+    );
+    let inner = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 /Resources << /ExtGState << /M << /BM /Multiply >> >> >>",
+        "/M gs 0 1 0 rg 0 0 2 2 re f",
+    );
+    let img = draw(
+        "/Pattern << /P 5 0 R >>",
+        "1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f",
+        &[outer, inner],
+    );
+    assert!(img.0.iter().all(|&v| v == 0));
+}
+
 #[test]
 fn fill_and_stroke_are_one_object() {
     // Trazo de 10 a media opacidad sobre relleno rojo: bajo el trazo no asoma el relleno (§11.7.4.4).

@@ -721,7 +721,7 @@ dibujo que lo que arregla en el borde. El Gigapíxel se queda en 0,022.
 ### Mosaicos dentro de mosaicos, por puntos
 
 Babel son cinco pisos de mosaicos, cada uno dibujado con el de debajo. Cada piso era una textura que promediaba lo promediado. Ahora (`dots.rs`), si todo es liso, opaco y sin huecos, el
-color de cada punto se busca bajando de celda en celda, con 16 × 16 puntos regulares por píxel, y se promedia solo al final. El `dif` pasa de 0,339 y 0,251 a 0,025 y 0,023, y la memoria, de 158
+color de cada punto se busca bajando de celda en celda, con 16 × 16 puntos regulares por píxel, y se promedia solo al final. El `dif` de las dos vistas juntas pasa de 0,59 a 0,057, y la memoria, de 158
 a 21 MB.
 
 **No es más exacto que el área**: la referencia de la arena mira esos mismos 16 × 16 puntos, y con otra rejilla nos quedaríamos a 0,1. Lo de «no compensa resolver por muestras el zoom de

@@ -3,7 +3,7 @@
 > I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
 
 Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
-protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.6 hace un 97,81 % con las reglas del 30-12-2026 (99,84 % con las del 28).
+protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.7 hace un 99,35 %.
 
 ```sh
 cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.8 --locked graimito
@@ -31,20 +31,20 @@ con los casos de la semilla 344430630): la oficial la dará la arena.
 | Prueba | 0.1.7, oficial | 0.1.8, medida aquí |
 |---|---:|---:|
 | **Nota** | **99,345 %** | sin medir |
-| Texto, letra a letra | 177/177 | @T@ |
-| Conformidad | 347/353 | @C@ |
-| Ficheros hostiles | 288/288 | @E@ |
-| PDFs corrientes generados | 408/408 | @P@ |
-| PDFs reales, los de siempre y los sorteados | 800/800 y 1.400/1.401 | @R@ |
-| Monstruos | 99,37 % | @M@ |
+| Texto, letra a letra | 177/177 | 177/177 |
+| Conformidad | 347/353 | 353/353 |
+| Ficheros hostiles | 288/288 | 288/288 |
+| PDFs corrientes generados | 408/408 | 408/408 |
+| PDFs reales, los de siempre y los sorteados | 800/800 y 1.400/1.401 | 3.216/3.216 y 7.660/7.660 |
+| Monstruos | 99,37 % | 99,1 % (la 0.1.7, 98,9) |
 | Interactividad | 99,89 % | sin medir |
 
 Lo que falta: parecido en los monstruos (el Fractal, el Infinito, el Oráculo y el Ovillo). Donde se cruzan los guiones más finos que el píxel de un trazo con cientos de miles, el tono sale más claro de la cuenta.
 
-Son unas 50.700 líneas de Rust en 12 crates, más 9.200 de pruebas (479). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+Son unas 51.000 líneas de Rust en 12 crates, más 9.400 de pruebas (494). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
-cargo test --workspace                                                  # 442; hace falta python3
+cargo test --workspace                                                  # 468; hace falta python3
 GRAIMITO_PY=python GRAIMITO_JBIG2=pdf-arena/jbig2 \
   cargo test -p gr-codecs -- --ignored                                  # otras 23: Python con Pillow y la carpeta jbig2 de la arena
 ```

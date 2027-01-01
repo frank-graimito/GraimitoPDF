@@ -209,6 +209,10 @@ fn defaults_none_and_nesting() {
     // /All, por su alternativo, como los demás lectores (§8.6.6.4 dice que no se mire).
     assert_eq!(make(&sep(b"All")).to_rgb(&[0.25]), make(&sep(b"X")).to_rgb(&[0.25]));
     assert!(!make(&sep(b"None")).marks() && make(&sep(b"All")).marks());
+    // Una función con menos salidas que componentes el alternativo: a toda tinta, negro, y sin tinta, blanco.
+    let short = ColorSpec::Separation { name: b"All".to_vec(), alternate: boxed(ColorSpec::Cmyk), tint: tint.clone() };
+    let short = make(&short);
+    assert_eq!((levels(short.to_rgb(&[1.0])), levels(short.to_rgb(&[0.0]))), ([0; 3], [255; 3]));
     let mut deep = ColorSpec::Gray;
     for _ in 0..40 {
         deep = ColorSpec::Separation { name: b"X".to_vec(), alternate: boxed(deep), tint: tint.clone() };

@@ -446,6 +446,38 @@ fn threads_and_lots_do_not_matter() {
     assert!([1000, 257, 31].iter().all(|&s| run(s) == whole));
 }
 
+/// Con muchas entradas, las esquinas van por grupos: una tabla afín tiene que dar la misma función afín.
+#[test]
+fn many_inputs_reach_every_corner() {
+    let (size, slope) = ([3u32, 1, 2, 4, 2, 3], [7u32, 0, 11, 13, 17, 19]);
+    for inputs in 1..=6 {
+        let count = size[..inputs].iter().product::<u32>();
+        let value = |mut i: u32| {
+            let mut v = 0;
+            for k in 0..inputs {
+                v += slope[k] * (i % size[k]);
+                i /= size[k];
+            }
+            v as u8
+        };
+        let f = FnSpec::Sampled {
+            domain: vec![[0.0, 1.0]; inputs],
+            range: vec![[0.0, 255.0]; 2],
+            size: size[..inputs].to_vec(),
+            bits: 8,
+            encode: vec![],
+            decode: vec![],
+            samples: (0..count).flat_map(|i| [value(i), 255 - value(i)]).collect(),
+        };
+        for n in 0..200 {
+            let x: Vec<f64> = (0..inputs).map(|k| (n as f64 * (k as f64 + 2.0).sqrt()) % 1.0).collect();
+            let want: f64 = (0..inputs).map(|k| slope[k] as f64 * x[k] * (size[k] - 1) as f64).sum();
+            let got = eval(&f, &x).unwrap();
+            assert!((got[0] - want).abs() < 1e-9 && (got[1] - 255.0 + want).abs() < 1e-9, "{x:?} {got:?} {want}");
+        }
+    }
+}
+
 /// Una entrada va por su camino: con otra de un solo valor se va por el general, y tiene que dar los mismos bits.
 #[test]
 fn one_input_table_matches_the_general_one() {

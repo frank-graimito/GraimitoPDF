@@ -333,6 +333,29 @@ mod tests {
     }
 
     #[test]
+    fn nested_tiles_propagate_only_proven_solid_ink() {
+        let tile = |res: &str, body: &str| {
+            format!(
+                "<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 40 40]/XStep 40/YStep 40\
+             /Resources<<{res}>>/Length {}>>stream\n{body}\nendstream",
+                body.len()
+            )
+        };
+        let fill = "/Pattern cs /P scn 0 0 40 40 re f";
+        for (more, expected) in [("", Some([1., 0., 0., 1.])), ("0 g 2 0 .01 40 re f", None)] {
+            let cells = [
+                tile("/Pattern<</P 6 0 R>>", fill),
+                tile("/Pattern<</P 7 0 R>>", fill),
+                tile("", &format!("1 0 0 rg 0 0 40 40 re f {more}")),
+            ];
+            let doc = doc(&cells, "/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 0 0 100 100 re f");
+            let budget = Budget::new(MAX_MEM, MAX_WORK);
+            let (tape, _) = walk(&doc, &doc.page(0).unwrap(), (100, 100), Some(None), &budget).unwrap();
+            assert_eq!(tape.orders[0].paint.solid(), expected);
+        }
+    }
+
+    #[test]
     fn textures_spend_the_page_budget() {
         let cell = "1 0 0 rg 0 0 2 2 re f";
         let pattern = format!(

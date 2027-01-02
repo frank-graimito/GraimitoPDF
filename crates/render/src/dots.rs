@@ -88,6 +88,8 @@ pub(crate) struct Cell {
     bins: Vec<u16>,
     layers: Vec<Layer>,
     mean: Rgba,
+    /// La media es el color de todos los puntos de la celda.
+    uniform: bool,
     /// Aristas que puede tener que mirar un punto en cada fila de cuadros.
     edges: Vec<u64>,
 }
@@ -235,7 +237,21 @@ impl Cell {
             seen.unwrap_or(EMPTY)
         };
         let bins = (0..BINS * BINS).map(look).collect();
-        Some(Cell { at: pt(area.x0, area.y0), size, bins, layers, mean: [0.0; 4], edges })
+        Some(Cell { at: pt(area.x0, area.y0), size, bins, layers, mean: [0.0; 4], uniform: false, edges })
+    }
+
+    /// Una misma capa tapa todos los cuadros sin que pase ningún borde por ellos.
+    /// Ni EMPTY ni los índices con CROSS son índices de capa.
+    fn solid(&self, cells: &[Cell]) -> Option<Rgba> {
+        let mark = self.bins[0];
+        let layer = self.layers.get(mark as usize)?;
+        if !self.bins.iter().all(|&b| b == mark) {
+            return None;
+        }
+        match layer.ink {
+            Ink::Flat(c) => Some(c),
+            Ink::Cell(i, ..) => cells[i].uniform.then_some(cells[i].mean),
+        }
     }
 
     /// Casilla en la que cae el punto.
@@ -273,7 +289,7 @@ impl Cell {
 fn color(cells: &[Cell], mut at: usize, mut p: Point, mut long: f64, tick: &mut impl FnMut(u64)) -> Rgba {
     loop {
         let cell = &cells[at];
-        if long < FINEST {
+        if cell.uniform || long < FINEST {
             return cell.mean;
         }
         let (i, j) = cell.tile(p);
@@ -291,7 +307,7 @@ impl Dots {
     fn enter(&self, mut at: Place, r: &Rect) -> std::result::Result<Place, Rgba> {
         loop {
             let cell = &self.cells[at.cell];
-            if at.long < FINEST {
+            if cell.uniform || at.long < FINEST {
                 return Err(cell.mean);
             }
             let r = r.transform(&at.m);
@@ -452,6 +468,11 @@ impl Interp<'_> {
                 return Ok(None); // se contienen unos a otros
             };
             let i = left.remove(n);
+            if let Some(c) = cells[i].solid(&cells) {
+                cells[i].mean = c;
+                cells[i].uniform = true;
+                continue;
+            }
             let (at, size) = (cells[i].at, cells[i].size);
             let rows = own.spread(MEAN, |row, work: &Budget| {
                 let (mut sum, mut spent) = ([0f64; 4], 0);

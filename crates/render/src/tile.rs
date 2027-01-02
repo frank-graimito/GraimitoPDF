@@ -9,12 +9,13 @@
 //! - **Textura** de un periodo (texture.rs), que es una `Paint` más. Se interpreta en su propia rejilla, así
 //!   que no depende del giro ni del sitio: una por (patrón, tamaño, color) para todos los usos. Dentro de
 //!   ella, los mosaicos de la celda son a su vez texturas: 42 pisos con dos hijos son 84 texturas pequeñas.
+//!   Con modos de fusión, una por figura (`layered`), porque tienen que ver la página.
 //!
 //! Y si la celda se llena con otros mosaicos y todo es liso y opaco, ninguna de las tres: a puntos (dots.rs).
-use crate::group::{covers, numbers};
+use crate::group::{PeriodKey, covers, numbers};
 use crate::interp::Interp;
 use crate::state::GState;
-use crate::tape::{Blend, Clip, Order, Shape, Tape};
+use crate::tape::{Blend, Clip, Mark, Order, Shape, Tape};
 use crate::texture::{Placed, STRIPS, Strips, Texture, side};
 use gr_base::{Budget, Error, FillRule, Matrix, Paint, Path, Point, Rect, Result, Rgba, Solid};
 use gr_doc::{Dict, Obj, Stream};
@@ -30,6 +31,8 @@ const MAX_TILES: f64 = 4096.0;
 /// Casillas dibujadas dentro de otras casillas antes de pasarse a las texturas: con dos hijos por piso y
 /// todos a la vista, cada piso dobla las del anterior.
 const MAX_NESTED: usize = 256;
+/// Texturas en que se parte, como mucho, una celda con modos de fusión.
+const MAX_LAYERS: usize = 8;
 /// Lado mayor de la textura de un periodo.
 const MAX_SIDE: f64 = 2048.0;
 /// Muestras por píxel y eje. Dentro de otra textura, que ya va fina, bastan menos.
@@ -313,21 +316,105 @@ impl Interp<'_> {
         Ok(offsets.into_iter().map(|(j, i)| shift(pt(i as f64 * w, j as f64 * h))).collect())
     }
 
+    /// Muestras por píxel de la textura de un periodo, del espacio del patrón a ellas, y con qué se recuerda.
+    fn sheet(&self, t: &Tiling, form: bool) -> (usize, Matrix, PeriodKey) {
+        let density = if self.fx.inside { DENSITY.1 } else { DENSITY.0 };
+        let (px, py) = self.period(t);
+        let (w, h) = (side(px * density as f64, MAX_SIDE), side(py * density as f64, MAX_SIDE));
+        // La rejilla empieza en la esquina de /BBox: con el paso igual a la caja, que es lo corriente, los
+        // bordes de las celdas caen entre muestras y no dejan costura.
+        let (kx, ky) = (w as f64 / t.step[0], h as f64 / t.step[1]);
+        let grid = Matrix::new(kx, 0.0, 0.0, ky, -t.bbox.x0 * kx, -t.bbox.y0 * ky);
+        (density, grid, (t.stream.id.num, w, h, t.color.map(|c| c.map(f32::to_bits)), form))
+    }
+
+    /// Una celda con modos de fusión tiene que ver la página. Si las casillas no se pisan, pintarlas una a una es pintar
+    /// cada figura en todas a la vez: una textura por figura, sin costuras y sin que importe cuántas casillas sean.
+    /// `false`: no es de esas, y si no funde nada su textura ya queda hecha.
+    fn layered(&mut self, t: &Tiling, figure: &Figure) -> Result<bool> {
+        let within = |a: f64, b: f64| a <= b * (1.0 + 1e-6);
+        if self.shaped()
+            || self.fx.knockout
+            || !within(t.bbox.x1 - t.bbox.x0, t.step[0])
+            || !within(t.bbox.y1 - t.bbox.y0, t.step[1])
+        {
+            return Ok(false);
+        }
+        let (density, grid, key) = self.sheet(t, false);
+        let layers = match self.fx.layers.get(&key) {
+            Some(x) => x.clone(),
+            None => {
+                let x = match self.layers(t, &grid, key) {
+                    Err(Error::Limit(_)) => None,
+                    x => x?.map(Arc::new),
+                };
+                self.fx.layers.insert(key, x.clone());
+                x
+            }
+        };
+        let Some(layers) = layers else { return Ok(false) };
+        let gs = &self.gs;
+        let blend =
+            Blend { mode: gs.blend, alpha: figure.alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
+        let group = if blend.plain() { None } else { Some(self.begin_group(false, false, blend)?) };
+        for (texture, blend) in layers.iter() {
+            self.budget.take(size_of::<Order>() as u64 + 256)?;
+            self.tape.orders.push(Order {
+                tints: None,
+                path: figure.path.clone(),
+                shape: Shape::Fill(figure.rule),
+                ctm: figure.ctm,
+                paint: Arc::new(Placed::new(texture.clone(), &t.inv.then(&grid), true, density, true)),
+                blend: blend.clone(),
+                clip: self.gs.clip,
+            });
+        }
+        self.end_group(group);
+        Ok(true)
+    }
+
+    /// Las figuras de la celda, cada una en su textura y con su modo. Las seguidas sin modo van juntas.
+    fn layers(&mut self, t: &Tiling, grid: &Matrix, key: PeriodKey) -> Result<Option<crate::group::Layers>> {
+        let size = (key.1, key.2);
+        let tape = self.cell(t, grid)?;
+        if tape.blends().all(|b| b.mode == gr_comp::Mode::Normal) {
+            if !self.fx.periods.contains_key(&key) {
+                let texture = self.drawn(tape, size, &[Matrix::IDENTITY], false)?;
+                self.fx.periods.insert(key, texture);
+            }
+            return Ok(None);
+        }
+        let normal = |o: &Order| o.blend.mode == gr_comp::Mode::Normal;
+        // Una máscara estaría en coordenadas de la textura.
+        if tape.marks.iter().any(|m| !matches!(m.1, Mark::Skip))
+            || tape.orders.iter().any(|o| o.blend.smask.is_some())
+            || tape.orders.chunk_by(|a, b| normal(a) && normal(b)).count() > MAX_LAYERS
+        {
+            return Ok(None);
+        }
+        let mut layers = Vec::new();
+        for run in tape.orders.chunk_by(|a, b| normal(a) && normal(b)) {
+            let mut orders = run.to_vec();
+            let blend =
+                if normal(&run[0]) { Blend::NORMAL } else { std::mem::replace(&mut orders[0].blend, Blend::NORMAL) };
+            let one =
+                Tape { orders, clips: tape.clips.clone(), pixel: tape.pixel, points: tape.points, ..Tape::default() };
+            let Some(texture) = self.drawn(one, size, &[Matrix::IDENTITY], false)? else { return Ok(None) };
+            layers.push((texture, blend));
+        }
+        Ok(Some(layers))
+    }
+
     /// Deja lista la pintura de `t`, o su forma.
     fn texture(&mut self, t: &Tiling, form: bool) -> Result<()> {
-        let density = if self.fx.inside { DENSITY.1 } else { DENSITY.0 };
         let (px, py) = self.period(t);
         let coarse = if self.fx.inside { COARSE.1 } else { COARSE.0 };
         if px.max(py) * coarse > MAX_SIDE && self.page_pattern(t, form)? {
             return Ok(());
         }
-        let (w, h) = (side(px * density as f64, MAX_SIDE), side(py * density as f64, MAX_SIDE));
+        let (density, grid, key) = self.sheet(t, form);
+        let (w, h) = (key.1, key.2);
         let [sx, sy] = t.step;
-        // La rejilla empieza en la esquina de /BBox: con el paso igual a la caja, que es lo corriente, los
-        // bordes de las celdas caen entre muestras y no dejan costura.
-        let (kx, ky) = (w as f64 / sx, h as f64 / sy);
-        let grid = Matrix::new(kx, 0.0, 0.0, ky, -t.bbox.x0 * kx, -t.bbox.y0 * ky);
-        let key = (t.stream.id.num, w, h, t.color.map(|c| c.map(f32::to_bits)), form);
         let texture = match self.fx.periods.get(&key) {
             Some(x) => x.clone(),
             None => {
@@ -496,6 +583,11 @@ impl Interp<'_> {
         // Con giro, los bordes que comparten dos casillas caen a medio píxel y dejarían costura.
         let turned = (t.m.a != 0.0 || t.m.d != 0.0) && (t.m.b != 0.0 || t.m.c != 0.0);
         let few = tiles <= if turned { 4.0 } else { MAX_TILES } && self.fx.nested < MAX_NESTED;
+        // Dentro de una textura, repetirlas daría a la de fuera demasiadas figuras que separar.
+        let whole = few && (t.aligned() && !self.fx.inside || !self.cell_blends(&t.stream)?);
+        if textured && tiles > 1.0 && !whole && self.layered(t, &figure)? {
+            return Ok(true);
+        }
         // Una comparación que también descarta lo que no sea un número.
         if tiles.partial_cmp(&(REPEAT as f64)).is_none_or(|o| o.is_gt())
             || (textured && !few && (self.fx.nested >= REPEAT || !self.cell_blends(&t.stream)?))
@@ -526,7 +618,6 @@ impl Interp<'_> {
             self.gs.ctm = ctm;
         }
         let clip = std::mem::replace(&mut self.gs.clip, parent);
-        let start = (self.tape.orders.len(), self.tape.clips.len(), self.tape.marks.len(), self.budget.used().1);
         // Se cuentan: a 1e30, sumar uno no mueve la casilla.
         for j in 0..(j1 - j0 + 1.0) as usize {
             for i in 0..(i1 - i0 + 1.0) as usize {
@@ -536,24 +627,6 @@ impl Interp<'_> {
                 let tape = &self.tape;
                 let each = tape.orders.len() - before.0 + tape.clips.len() - before.1 + tape.marks.len() - before.2;
                 if (i, j) == (0, 0) && textured && each as f64 * tiles > REPEAT as f64 {
-                    // Para fundir contra la página, una celda sencilla puede gastar REPEAT
-                    // órdenes y otros tantos recortes. La figura común solo se paga una vez.
-                    let orders = &tape.orders[start.0..];
-                    if !self.fx.tiled
-                        && !self.fx.inside
-                        && tape.marks.len() == start.2
-                        && orders.len().max(tape.clips.len() - start.1) as f64 * tiles <= REPEAT as f64
-                        && (self.budget.used().1 - start.3) as f64 * tiles <= 128e6
-                        && orders.iter().any(|o| o.blend.mode != gr_comp::Mode::Normal)
-                        && orders.iter().all(|o| {
-                            matches!(o.shape, Shape::Fill(_))
-                                && o.path.len() <= 32
-                                && o.blend.smask.is_none()
-                                && o.paint.solid().is_some()
-                        })
-                    {
-                        continue;
-                    }
                     let tape = &mut self.tape;
                     tape.orders.truncate(before.0);
                     tape.clips.truncate(before.1);
@@ -563,7 +636,7 @@ impl Interp<'_> {
                     self.budget.give(self.on_tape().saturating_sub(before.3));
                     self.fx.knockout = before.4;
                     self.fx.shaped = shaped;
-                    return self.resolve(t).map(|()| false);
+                    return Ok(self.layered(t, &figure)? || self.resolve(t).map(|()| false)?);
                 }
             }
         }

@@ -55,7 +55,9 @@ pub(crate) fn covers(path: &Path, ctm: &Matrix, area: IRect) -> bool {
 /// Flujo del mosaico, espacio en que se instala y, sin color propio, el que le toca.
 type TilingKey = (u32, [u64; 6], Option<[u32; 3]>);
 /// Textura de un periodo: flujo, lados, color y si es la de su forma.
-type PeriodKey = (u32, usize, usize, Option<[u32; 3]>, bool);
+pub(crate) type PeriodKey = (u32, usize, usize, Option<[u32; 3]>, bool);
+/// Las texturas de una celda y el modo con que se funde cada una.
+pub(crate) type Layers = Vec<(Arc<crate::texture::Texture>, Blend)>;
 /// Dentro de cuántas máscaras suaves puede estar la de una máscara: dibujarlas es recursivo.
 pub(crate) const MAX_MASKS: usize = 32;
 /// Hasta dónde se mira alrededor de una textura.
@@ -99,6 +101,8 @@ pub(crate) struct Fx {
     pub(crate) tilings: HashMap<TilingKey, Arc<crate::tile::Tiling>>,
     /// `None`: la forma es la alfa de la pintura, o no cabe.
     pub(crate) periods: HashMap<PeriodKey, Option<Arc<crate::texture::Texture>>>,
+    /// Las de celdas con modos de fusión, por figuras.
+    pub(crate) layers: HashMap<PeriodKey, Option<Arc<Layers>>>,
     pub(crate) dots: crate::tile::dots::State,
     /// Se está ejecutando la celda de un mosaico en su casilla, y cuántas van dentro de otra.
     pub(crate) tiled: bool,

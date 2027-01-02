@@ -137,6 +137,14 @@ fn isolated_ink_channels() {
         let page = pdf(group, &ops, &[]);
         assert_eq!(draw_at(&page, 1).at(50, 50), WHITE);
     }
+    // Muchas copias pequeñas van por una textura, que también funde las tintas.
+    let quad = |n: usize| {
+        let four = ["0 0", "0 50", "50 0", "50 50"].map(|at| format!("q .5 0 0 .5 {at} cm /F Do Q ")).concat();
+        form(&format!("/Resources << /XObject << /F {n} 0 R >> >>"), &four)
+    };
+    let ops = "0 0 0 1 k 0 0 100 100 re f /S gs 1 0 0 0 k 0 0 100 100 re f";
+    let forms = [quad(6), quad(7), quad(8), quad(9), form(group, ops)];
+    assert_eq!(draw("/XObject << /F 5 0 R >>", "/F Do", &forms).at(50, 50), WHITE);
     let rgb = "0 0 0 rg 0 0 100 100 re f /S gs 1 0 0 0 k 0 0 100 100 re f";
     assert_eq!(
         draw_at(&pdf(group, rgb, &[]), 1).0,
@@ -1012,6 +1020,33 @@ fn small_blended_cells_keep_the_backdrop() {
     for more in ["/XStep .001 /YStep .001 /BBox [0 0 .001 .001]", "/Matrix [.001 0 0 .001 0 0]"] {
         let doc = pdf(&format!("/Resources << {P} >>"), FILL, &[tiling(1, more, "/M gs 1 0 0 rg 0 0 1 1 re f")]);
         assert_eq!(draw_at(&doc, 1).at(50, 50), RED);
+    }
+}
+
+/// Casillas que no caen en píxeles enteros, pocas o muchísimas: ni costuras ni fondo perdido.
+#[test]
+fn many_blended_cells_leave_no_seams() {
+    for step in [".78125", "1.3", "3.7", "7.3", ".05"] {
+        let cell = stream(
+            &format!(
+                "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {step} {step}] /XStep {step} /YStep {step}
+                 /Resources << /ExtGState << /M << /BM /Multiply >> >> >>"
+            ),
+            &format!("/M gs 0 1 1 rg 0 0 {step} {step} re f"),
+        );
+        let p =
+            draw("/Pattern << /P 5 0 R >>", "1 1 0 rg 0 0 100 100 re f /Pattern cs /P scn 10 10 80 80 re f", &[cell]);
+        assert!((11..89).all(|x| p.at(x, 50) == [0, 255, 0]), "{step}");
+        assert_eq!(p.at(5, 50), [255, 255, 0]);
+    }
+    // Lo mismo si la que funde es la de un mosaico de dentro, y la de fuera no dice nada.
+    let more = "/Resources << /ExtGState << /M << /BM /Multiply >> >> >>";
+    for side in [10, 40] {
+        let outer =
+            format!("/BBox [0 0 {side} {side}] /XStep {side} /YStep {side} /Resources << /Pattern << /P 6 0 R >> >>");
+        let cells = [tiling(1, &outer, FILL), tiling(1, more, "/M gs 0 1 1 rg 0 0 1 1 re f")];
+        let p = draw("/Pattern << /P 5 0 R >>", &format!("1 1 0 rg 0 0 100 100 re f {FILL}"), &cells);
+        assert!((0..100).all(|x| p.at(x, 50) == [0, 255, 0]), "{side}");
     }
 }
 

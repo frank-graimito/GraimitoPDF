@@ -1322,12 +1322,18 @@ impl Tape {
                             if group.cmyk {
                                 // Ambas pasadas llevan la misma alfa. Se deshace la premultiplicación
                                 // para convertir el color una vez, justo al devolver el grupo.
+                                // Casi siempre es el mismo color que en el píxel de antes.
+                                let mut last = ([f32::NAN; 4], f32::NAN, [0.; 4]);
                                 for (p, k) in children[0].pixels_mut().iter_mut().zip(black.pixels()) {
                                     let [c, m, y, a] = *p;
-                                    if a > 0. {
+                                    if (*p, k[0]) == (last.0, last.1) {
+                                        *p = last.2;
+                                    } else if a > 0. {
+                                        last = (*p, k[0], last.2);
                                         let [r, g, b] =
                                             gr_paint::cmyk(1. - c / a, 1. - m / a, 1. - y / a, 1. - k[0] / a);
                                         *p = [r * a, g * a, b * a, a];
+                                        last.2 = *p;
                                     }
                                 }
                                 black = Layer::default();

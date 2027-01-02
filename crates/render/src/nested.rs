@@ -503,8 +503,8 @@ impl Interp<'_> {
         let shared = self.fx.shared.clone();
         let (mem, from) = (shared.mem.used().0, (self.on_tape(), self.budget.used().1));
         let fx = &mut self.fx;
-        let kept =
-            (take(&mut fx.nest.drawn), take(&mut fx.periods), take(&mut fx.tilings), take(&mut fx.masks), fx.masked);
+        let periods = (take(&mut fx.periods), take(&mut fx.layers));
+        let kept = (take(&mut fx.nest.drawn), take(&mut fx.tilings), take(&mut fx.masks), fx.masked);
         (fx.nest.loose, fx.nest.from, fx.nest.mixed) = (0, from, false);
         let drawn = match run(self) {
             Ok(d) => d.and_then(|d| d.layers.into_iter().next()).map(|l| l.0),
@@ -512,7 +512,8 @@ impl Interp<'_> {
             Err(e) => return Err(e),
         };
         let fx = &mut self.fx;
-        (fx.nest.drawn, fx.periods, fx.tilings, fx.masks, fx.masked) = kept;
+        (fx.periods, fx.layers) = periods;
+        (fx.nest.drawn, fx.tilings, fx.masks, fx.masked) = kept;
         shared.mem.give(shared.mem.used().0 - mem);
         self.budget.give(self.on_tape().saturating_sub(from.0));
         Ok(drawn.filter(|t| shared.mem.take(t.bytes).is_ok()))
@@ -555,8 +556,8 @@ impl Interp<'_> {
             it.gs = GState { ctm: *grid, home: *grid, clip: None, ..state.clone() };
             it.form_on(s, res, Some(*grid))
         })?;
-        // La textura ya es la capa del grupo: sus propias marcas, la primera y la última, sobran.
-        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some()) {
+        // La textura ya es la capa del grupo: sus propias marcas, la primera y la última, sobran, salvo que funda tintas.
+        if matches!(tape.marks.first(), Some((_, Mark::Begin(g))) if group.is_some() && !g.cmyk) {
             tape.marks[0].1 = Mark::Skip;
             tape.marks.pop();
         }

@@ -745,3 +745,37 @@ escalonados sale otra cosa, se usan esos); un color medio que suponía que lo de
 - **Lo que encontraron las dos últimas revisiones y los ficheros estropeados**, todo de esta versión y todo corregido con su prueba: la raya alrededor de una foto recortada con algo claro encima; dos
   recortes que no se pisan y dejaban ver una raya; las baldosas del Fractal que no cobraban lo que miraban, y un formulario llamado en mitad de un texto translúcido (`BT … /X Do … ET`), que guardaba
   como suyo el grupo de las letras de antes y a la tercera vez se lo ponía a otras figuras.
+
+## 0.1.9: lo que perdió la 0.1.8 (2-1-2027)
+
+La 0.1.8 midió 99,329, segunda. El 1-1 la arena pasó de 353 a 489 pruebas de Conformidad, casi todas de dos clases: cantidades enormes y atajos que recuerdan de más o de menos.
+Perdía diez, y cada una vale 0,05 puntos.
+
+### Las diez
+
+- **Patrones de sombreado con `/ExtGState`** (§11.6.7): el patrón se pinta aparte, con su modo, su máscara y su opacidad, y el resultado es el color de la figura. Antes solo contaba `ca`.
+- **Mosaicos cuya caja es mucho mayor que el paso**: en cada punto se solapan miles de casillas, y se cobraban todas. Ahora, si pasa del cupo, se mira en qué casillas pinta algo cada orden y solo van esas.
+- **Celdas pequeñas con un modo de fusión dentro**: se repiten sobre la página, porque una textura no ve el fondo.
+- **Letras Type 3 que se pisan**: todas las órdenes de una letra cuentan como una antes del knockout de §9.3.8.
+- **Fundir en CMYK**: un grupo aislado en `/DeviceCMYK` en el que todo lo que se pinta son tintas de verdad se compone dos veces, una con cian, magenta y amarillo y otra con el negro, y se pasa a RGB
+  al final. No deshace lo de la 0.1.8: si dentro hay una foto en RGB o cualquier otra cosa, se sigue fundiendo en RGB.
+- **CMap con más de ocho padres** (hasta 32, y el trabajo se cuenta entre todos), **`/Decode` en JPEG 2000** (solo vale en máscaras, §7.4.9) y **texto que recorta y no tiene contornos** (no recorta nada).
+
+### Buscar las siguientes antes que la arena
+
+La tanda de la arena dice ser la primera de varias, así que se escribieron 200 pruebas con el mismo método (cada una con su respuesta correcta por la norma) y unas 13.000 comparaciones al azar
+entre dos formas de escribir el mismo dibujo. Salieron trece fallos en las primeras, doce corregidos, y dos en las segundas:
+
+- **Nombres indirectos** en `/Subtype` y `/S` de un grupo, en los modos de una lista de `/BM` y en `/CFM`: se leían como si no estuvieran.
+- **Capas**: `/AS` con el suceso `View`, `/BaseState` y los operadores de `/VE` indirectos.
+- **Anotaciones**: un enlace con apariencia la enseña, y la marca `Invisible` solo cuenta en tipos que no son de la norma.
+- **La caja de un sombreado** recorta también su `/Background`.
+- **Mosaicos anidados con modo de fusión** y **formularios repetidos bajo una máscara**: la copia guardada no veía la página, o veía la máscara de otra.
+- **Las puntas de un trazo de guiones** que asoman a otra banda de la página se perdían.
+- **El decimotercero no se toca**: un sombreado radial en el que los cuatro jueces dibujan lo mismo que nosotros.
+
+Tres páginas que agotaban su cupo se dibujan: mosaicos anidados de un solo color (se propaga el color), listas de guiones de miles de números que repiten un periodo (se acortan) y una misma letra miles
+de veces en el mismo sitio.
+
+**Probado y retirado**: esa última se saltaba desde la segunda vez, porque en un objeto de texto la nueva sustituye a la anterior. Pero dos letras iguales en el mismo sitio son la negrita de
+toda la vida, y los cuatro jueces oscurecen su borde. Una página real se alejaba de ellos. Ahora se salta a partir de 64, cuando ya no cambia nada.

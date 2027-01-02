@@ -450,6 +450,19 @@ fn hostile_input() {
     assert!(stroke_outline(&line(pt(0.0, 9.0), pt(30.0, 9.0)), &s, &Matrix::IDENTITY, AREA).is_err());
 }
 
+/// A la banda solo llega el inglete de un guion que cruza el vértice.
+#[test]
+fn dashed_miter_reaches_another_band() {
+    let mut path = line(pt(12., 0.), pt(15., 20.));
+    path.line_to(pt(18., 0.));
+    let s = StrokeStyle { width: 4., dash: [6., 2.].into(), ..Default::default() };
+    let band = IRect::new(0, 27, 32, 32);
+    let whole = stroke_outline(&path, &s, &Matrix::IDENTITY, AREA).unwrap();
+    let want = total(&fill(&whole, FillRule::NonZero, band).unwrap());
+    assert!(want > 1.);
+    assert_eq!(total(&stroke(&path, &s, &Matrix::IDENTITY, band).unwrap()), want);
+}
+
 /// Cada banda saca otra vez los guiones y ordena sus aristas: se cobra, aunque casi no pinten.
 #[test]
 fn dashes_are_paid() {

@@ -599,6 +599,13 @@ struct Nib {
     pen: Matrix,
 }
 
+impl Nib {
+    /// Con el producto escalar de las tangentes, ¿cabe el inglete dentro del límite?
+    fn admits_miter(&self, d: f64) -> bool {
+        0.5 * (1.0 + d) * self.miter * self.miter >= 1.0 - 1e-9 && d > -1.0 + 1e-12
+    }
+}
+
 /// Dibuja un tramo continuo de trazo (un subpath entero o un guion).
 struct Run {
     nib: Nib,
@@ -834,7 +841,7 @@ impl Run {
         let mut fan = vec![at, a];
         match if p.smooth { Join::Round } else { self.nib.join } {
             Join::Round => self.arc(at, Point { x: na.x * side, y: na.y * side }, -side * c.abs().atan2(d), &mut fan),
-            Join::Miter if 0.5 * (1.0 + d) * self.nib.miter * self.nib.miter >= 1.0 - 1e-9 && d > -1.0 + 1e-12 => {
+            Join::Miter if self.nib.admits_miter(d) => {
                 fan.push(add(at, add(na, nb, 1.0), side * hw / (1.0 + d)));
             }
             _ => {}
@@ -1133,11 +1140,23 @@ impl Dash {
                 }
             }
         }
-        // Parte visible de un tramo, con margen para remates.
-        let pen = run.nib.pen;
-        let margin = 2.0 * run.nib.hw * stretch(&pen);
+        // Margen para remates y para el inglete al final del tramo. Aunque el eje
+        // quede en otra banda, el guion que cruza el vértice puede llegar a esta.
+        let nib = run.nib;
+        let pen = nib.pen;
+        let radius = nib.hw * stretch(&pen);
         let seen = |i: usize| {
             let p = &pieces[i];
+            let mut margin = 2.0 * radius;
+            if nib.join == Join::Miter
+                && nib.miter > 2.0
+                && let Some(q) = pieces.get(i + 1).filter(|q| !q.smooth)
+            {
+                let d = dot(p.tb, q.ta);
+                if d < -0.5 && nib.admits_miter(d) {
+                    margin = radius / (0.5 * (1.0 + d)).sqrt();
+                }
+            }
             let a = pen.apply(p.a);
             let d = pen.apply_vec(sub(p.b, p.a));
             let (mut lo, mut hi) = (0.0f64, 1.0f64);

@@ -755,7 +755,8 @@ Perdía diez, y cada una vale 0,05 puntos.
 
 - **Patrones de sombreado con `/ExtGState`** (§11.6.7): el patrón se pinta aparte, con su modo, su máscara y su opacidad, y el resultado es el color de la figura. Antes solo contaba `ca`.
 - **Mosaicos cuya caja es mucho mayor que el paso**: en cada punto se solapan miles de casillas, y se cobraban todas. Ahora, si pasa del cupo, se mira en qué casillas pinta algo cada orden y solo van esas.
-- **Celdas pequeñas con un modo de fusión dentro**: se repiten sobre la página, porque una textura no ve el fondo.
+- **Mosaicos con un modo de fusión dentro**: si eran muchas casillas iban a una textura, que no ve la página. Cuando no se pisan, pintar casilla a casilla es lo mismo que pintar cada figura de la
+  celda en todas a la vez: una textura por figura, que se funde con la página. Da igual cuántas casillas sean.
 - **Letras Type 3 que se pisan**: todas las órdenes de una letra cuentan como una antes del knockout de §9.3.8.
 - **Fundir en CMYK**: un grupo aislado en `/DeviceCMYK` en el que todo lo que se pinta son tintas de verdad se compone dos veces, una con cian, magenta y amarillo y otra con el negro, y se pasa a RGB
   al final. No deshace lo de la 0.1.8: si dentro hay una foto en RGB o cualquier otra cosa, se sigue fundiendo en RGB.
@@ -777,5 +778,15 @@ entre dos formas de escribir el mismo dibujo. Salieron trece fallos en las prime
 Tres páginas que agotaban su cupo se dibujan: mosaicos anidados de un solo color (se propaga el color), listas de guiones de miles de números que repiten un periodo (se acortan) y una misma letra miles
 de veces en el mismo sitio.
 
-**Probado y retirado**: esa última se saltaba desde la segunda vez, porque en un objeto de texto la nueva sustituye a la anterior. Pero dos letras iguales en el mismo sitio son la negrita de
+### Lo que encontró una revisión de lo nuevo
+
+Una sesión sin contexto, con 169 PDFs hechos para romper cada cambio:
+
+- **Repetir las celdas con modo casilla a casilla** fue la primera solución, y dejaba una rejilla si no caían en píxeles enteros: los bordes de dos casillas vecinas no suman uno al multiplicar. De ahí
+  lo de figura a figura, que además arregla lo que la 0.1.8 hacía mal con más de 16.384.
+- **El estado gráfico del patrón** se perdía en las letras pequeñas de una cadena larga y en las imágenes que son plantillas.
+- **El fondo de una malla con caja** desaparecía también dentro de ella.
+- **Un grupo CMYK repetido muchas veces** volvía a fundirse en RGB, y 128 grupos a página entera tardaban 24 s con un hilo.
+
+**Probado y retirado**: la letra repetida en el mismo sitio se saltaba desde la segunda vez, porque en un objeto de texto la nueva sustituye a la anterior. Pero dos letras iguales en el mismo sitio son la negrita de
 toda la vida, y los cuatro jueces oscurecen su borde. Una página real se alejaba de ellos. Ahora se salta a partir de 64, cuando ya no cambia nada.

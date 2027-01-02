@@ -32,7 +32,7 @@ const MAX_TILES: f64 = 4096.0;
 /// todos a la vista, cada piso dobla las del anterior.
 const MAX_NESTED: usize = 256;
 /// Texturas en que se parte, como mucho, una celda con modos de fusión.
-const MAX_LAYERS: usize = 8;
+const MAX_LAYERS: usize = 32;
 /// Lado mayor de la textura de un periodo.
 const MAX_SIDE: f64 = 2048.0;
 /// Muestras por píxel y eje. Dentro de otra textura, que ya va fina, bastan menos.

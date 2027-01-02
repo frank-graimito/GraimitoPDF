@@ -33,6 +33,10 @@ const MAX_TILES: f64 = 4096.0;
 const MAX_NESTED: usize = 256;
 /// Texturas en que se parte, como mucho, una celda con modos de fusión.
 const MAX_LAYERS: usize = 32;
+/// Trabajo de una página en las que pasan de una por figura, y lo que cuenta cada una aparte de sus píxeles. Agotado, ya no
+/// se parte ninguna celda.
+const MAX_EXTRA: u64 = 4_000_000_000;
+const EXTRA: u64 = MAX_EXTRA >> 16;
 /// Lado mayor de la textura de un periodo.
 const MAX_SIDE: f64 = 2048.0;
 /// Muestras por píxel y eje. Dentro de otra textura, que ya va fina, bastan menos.
@@ -353,18 +357,30 @@ impl Interp<'_> {
             }
         };
         let Some(layers) = layers else { return Ok(false) };
+        let paints: Vec<_> = layers
+            .iter()
+            .map(|(texture, blend)| (Placed::new(texture.clone(), &t.inv.then(&grid), true, density, true), blend))
+            .collect();
+        let seen = figure.path.bounds().transform(&figure.ctm).pixels(self.visible());
+        let area = (seen.width() * seen.height()) as u64;
+        let extra = paints.iter().skip(1).map(|(p, _)| area.saturating_mul(p.cost()).saturating_add(EXTRA));
+        let extra = extra.fold(self.fx.extra, u64::saturating_add);
+        if extra > MAX_EXTRA {
+            return Ok(false);
+        }
+        self.fx.extra = extra;
         let gs = &self.gs;
         let blend =
             Blend { mode: gs.blend, alpha: figure.alpha, shape_alpha: gs.alpha_is_shape, smask: gs.smask.clone() };
         let group = if blend.plain() { None } else { Some(self.begin_group(false, false, blend)?) };
-        for (texture, blend) in layers.iter() {
+        for (paint, blend) in paints {
             self.budget.take(size_of::<Order>() as u64 + 256)?;
             self.tape.orders.push(Order {
                 tints: None,
                 path: figure.path.clone(),
                 shape: Shape::Fill(figure.rule),
                 ctm: figure.ctm,
-                paint: Arc::new(Placed::new(texture.clone(), &t.inv.then(&grid), true, density, true)),
+                paint: Arc::new(paint),
                 blend: blend.clone(),
                 clip: self.gs.clip,
             });

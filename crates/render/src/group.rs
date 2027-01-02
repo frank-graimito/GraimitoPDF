@@ -103,6 +103,8 @@ pub(crate) struct Fx {
     pub(crate) periods: HashMap<PeriodKey, Option<Arc<crate::texture::Texture>>>,
     /// Las de celdas con modos de fusión, por figuras.
     pub(crate) layers: HashMap<PeriodKey, Option<Arc<Layers>>>,
+    /// Lo que llevan gastado las que pasan de una.
+    pub(crate) extra: u64,
     pub(crate) dots: crate::tile::dots::State,
     /// Se está ejecutando la celda de un mosaico en su casilla, y cuántas van dentro de otra.
     pub(crate) tiled: bool,

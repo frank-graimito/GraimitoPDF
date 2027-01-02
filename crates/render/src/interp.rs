@@ -564,9 +564,23 @@ impl<'a> Interp<'a> {
 
     fn dash(&mut self, array: &[Obj], phase: &Obj) -> Result<()> {
         self.budget.work(4 * array.len() as u64)?;
-        let v: Vec<f64> = array.iter().filter_map(Obj::as_f64).collect();
+        let mut v = gr_base::try_vec(array.len(), 0.0)?;
+        for (d, o) in v.iter_mut().zip(array) {
+            *d = o.as_f64().unwrap_or(f64::NAN);
+        }
         // Un patrón con negativos, no finitos o todo ceros no es un patrón: línea continua.
-        let ok = v.len() == array.len() && v.iter().all(|d| d.is_finite() && *d >= 0.0) && v.iter().any(|d| *d > 0.0);
+        let ok = v.iter().all(|d| d.is_finite() && *d >= 0.0) && v.iter().any(|d| *d > 0.0);
+        // Buscar un periodo corto en el prefijo cuesta como mucho MAX_DASH² comparaciones.
+        // Solo se prueba un candidato en la lista entera, y par para conservar tinta y hueco.
+        if ok && v.len() >= MAX_DASH * MAX_DASH && v.len().is_multiple_of(2) {
+            self.budget.work(2 * v.len() as u64)?;
+            let repeats = |n: &usize| v.len().is_multiple_of(*n) && v[..MAX_DASH] == v[*n..*n + MAX_DASH];
+            if let Some(n) = (2..=MAX_DASH).step_by(2).find(repeats)
+                && v[n..] == v[..v.len() - n]
+            {
+                v.truncate(n);
+            }
+        }
         self.gs.dash = if ok { v.into() } else { Arc::new([]) };
         self.gs.dash_phase = phase.as_f64().filter(|p| p.is_finite()).unwrap_or(0.0);
         // La comparten todos los trazos que la usen; una corta cabe de sobra en lo que ya cobra cada uno.

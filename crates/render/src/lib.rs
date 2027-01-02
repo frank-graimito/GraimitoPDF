@@ -333,6 +333,21 @@ mod tests {
     }
 
     #[test]
+    fn long_dashes_must_repeat_to_the_end() {
+        let dash = |list: &str| {
+            let doc = doc(&[], "", &format!("[{list}] 17 d 0 20 m 100 20 l S"));
+            let tape = interpret(&doc, &doc.page(0).unwrap(), 100, 100, &Budget::new(MAX_MEM, MAX_WORK)).unwrap();
+            let Shape::Stroke(style) = &tape.orders[0].shape else { panic!() };
+            assert_eq!(style.phase, 17.);
+            style.dash.clone()
+        };
+        let long = "1 0 3 ".repeat(2000);
+        assert_eq!(&*dash(&long), &[1., 0., 3., 1., 0., 3.]);
+        assert_eq!(dash(&format!("{long}1 0 3 1 0 4")).len(), 6006);
+        assert_eq!(dash(&format!("{long}1 0 3")).len(), 6003);
+    }
+
+    #[test]
     fn nested_tiles_propagate_only_proven_solid_ink() {
         let tile = |res: &str, body: &str| {
             format!(

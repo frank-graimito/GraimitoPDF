@@ -3,10 +3,10 @@
 > I've had to work hard every day of my life and what do I have to show for it? This PDF Reader and this haircut.
 
 Lector de PDF con motor propio en Rust, sin MuPDF, PDFium ni ninguna otra dependencia: solo la biblioteca estándar. Dibuja páginas a PPM con el
-protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.7 hace un 99,35 %.
+protocolo de [PDF Arena](https://pdf-arena.com/), donde la 0.1.8 hace un 99,33 %.
 
 ```sh
-cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.8 --locked graimito
+cargo install --git https://github.com/frank-graimito/GraimitoPDF.git --tag v0.1.9 --locked graimito
 graimito fichero.pdf 1008 salida 1 2   # páginas 1 y 2, con 1008 px de lado mayor: salida_p1.ppm y salida_p2.ppm
 ```
 
@@ -25,26 +25,26 @@ No es un visor con ventana, no edita ni extrae texto.
 
 ## Cómo va
 
-Resultados oficiales de la 0.1.7 en PDF Arena, con las pruebas del 31-12-2026, en un M1 Pro de 32 GB. La columna de la 0.1.8 es de aquí (M2 de 8 GB,
+Resultados oficiales de la 0.1.8 en PDF Arena, con las pruebas del 1-1-2027, en un M1 Pro de 32 GB. La columna de la 0.1.9 es de aquí (M2 de 8 GB,
 con los casos de la semilla 344430630): la oficial la dará la arena.
 
-| Prueba | 0.1.7, oficial | 0.1.8, medida aquí |
+| Prueba | 0.1.8, oficial | 0.1.9, medida aquí |
 |---|---:|---:|
-| **Nota** | **99,345 %** | sin medir |
+| **Nota** | **99,329 %** | sin medir |
 | Texto, letra a letra | 177/177 | 177/177 |
-| Conformidad | 347/353 | 353/353 |
-| Ficheros hostiles | 288/288 | 288/288 |
+| Conformidad | 479/489 | 489/489 |
+| Ficheros hostiles | 318/318 | 318/318 |
 | PDFs corrientes generados | 408/408 | 408/408 |
-| PDFs reales, los de siempre y los sorteados | 800/800 y 1.400/1.401 | 3.216/3.216 y 7.660/7.660 |
-| Monstruos | 99,37 % | 99,1 % (la 0.1.7, 98,9) |
+| PDFs reales, los de siempre y los sorteados | 2.116/2.116 | 3.216/3.216 y 7.660/7.660 |
+| Monstruos | 99,47 % | 99,1 % (la 0.1.8, igual) |
 | Interactividad | 99,89 % | sin medir |
 
 Lo que falta: parecido en los monstruos (el Fractal, el Infinito, el Oráculo y el Ovillo). Donde se cruzan los guiones más finos que el píxel de un trazo con cientos de miles, el tono sale más claro de la cuenta.
 
-Son unas 51.000 líneas de Rust en 12 crates, más 9.400 de pruebas (494). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
+Son unas 52.000 líneas de Rust en 12 crates, más 9.600 de pruebas (514). El detalle, con lo que falla y lo que falta, está en [STATUS.md](STATUS.md).
 
 ```sh
-cargo test --workspace                                                  # 468; hace falta python3
+cargo test --workspace                                                  # 488; hace falta python3
 GRAIMITO_PY=python GRAIMITO_JBIG2=pdf-arena/jbig2 \
   cargo test -p gr-codecs -- --ignored                                  # otras 23: Python con Pillow y la carpeta jbig2 de la arena
 ```

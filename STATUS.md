@@ -1,16 +1,14 @@
 # Estado de GraimitoPDF
-- **Medida oficial** (v0.1.7, 31-12-2026, M1 Pro de 32 GB): **99,345 %**, séptima el 1-1 (ZigZagPdf 0.2.10 99,688, sanguina 0.3.1 99,605, Nova 0.7.0 99,595,
-  emiPDF 1.6.0 99,59, pugarte7PDF 99,547, KriptaPDF 99,471). Texto 177/177, Conformidad 347/353, Estabilidad 288/288, Corrientes 408/408, PDFs reales 800/800 y
-  1.400 de 1.401 sorteadas, Monstruos 99,37 e Interactividad 99,89.
-- **Fecha**: 1-1-2027. Rama `main`.
-- **Hito**: versión 0.1.8: las seis de Conformidad que faltaban, los bordes de imágenes y figuras lisas como los jueces, y Babel y el Fractal más parecidos
-  (`DECISIONS.md`, «0.1.8: lo que perdió la 0.1.7»).
-- **La 0.1.8, medida aquí** (M2 de 8 GB, casos de la arena en 99dfd28, semilla 344430630): Texto 177/177, Conformidad 353/353, Estabilidad 288/288, Corrientes 408/408.
-  Con 736113116 y 271828182: Texto, Conformidad y Estabilidad también completas. PDFs reales: 3.216 de 3.216 páginas de las de siempre;
-  de ocho sorteos de otros PDFs de la misma colección, 7.660 de 7.660 páginas
-  (los dos últimos, sacados con lo demás ya hecho, dieron 1.328 de 1.329 a la primera).
-  Monstruos 99,1 % (la 0.1.7, 98,9): los `dif` suman 2,28 a 1000 px (la 0.1.7, 2,87). Interactividad: igual que la 0.1.7 en tres vueltas alternadas:
-  scroll 1,5 ms, salto 2,5, zoom 7,5 y gigante 459 (la 0.1.7: 1,6, 2,6, 7,4 y 455).
+- **Medida oficial** (v0.1.8, 1-1-2027, M1 Pro de 32 GB): **99,329 %**, segunda al medirse y tercera el 2-1 (sanguina 0.3.3 99,448, emiPDF 1.7.0 99,437).
+  Texto 177/177, Conformidad 479/489, Estabilidad 318/318, Corrientes 408/408, PDFs reales 2.116/2.116, Monstruos 99,47 e Interactividad 99,89.
+- **Fecha**: 2-1-2027. Rama `main`.
+- **Hito**: versión 0.1.9: las diez de Conformidad que faltaban y los fallos de las mismas clases que se han encontrado antes que la arena
+  (`DECISIONS.md`, «0.1.9: lo que perdió la 0.1.8»).
+- **La 0.1.9, medida aquí** (M2 de 8 GB, casos de la arena en da1d01a5, semilla 344430630): Texto 177/177, Conformidad 489/489, Estabilidad 318/318, Corrientes 408/408.
+  Con la 316176238: Conformidad y Estabilidad también completas. PDFs reales: 3.216 de 3.216 páginas, una con un cambio que no se ve; de ocho sorteos de otros
+  PDFs de la misma colección, 7.660 de 7.660 páginas. De 200 pruebas propias, 199: en la otra los cuatro jueces dibujan lo mismo que nosotros.
+  Monstruos: los mismos `dif` que la 0.1.8, que suman 2,28 a 1000 px (99,1 %). Interactividad: en cuatro vueltas alternadas,
+  con otros programas ocupando el Mac (vale la comparación, no la cifra), igual que la 0.1.8: scroll 2,7 ms, salto 4,1, zoom 12,5 y gigante 872 (la 0.1.8: 2,8, 4,1, 12,5 y 869).
 - **Funciona**: todo el dibujo de la norma que piden los corpus: color, sombreados, imágenes, transparencia, mosaicos, texto (con las
   instrucciones TrueType), anotaciones, capas y cifrado con contraseña vacía.
 - **Corrección** (reglas de la arena en 677daf0, semilla oficial 344430630): C 101/101, E 152/152, P 320/320 y D 3.216 de las 3.216 páginas que los
@@ -45,8 +43,10 @@
   nosotros no. Medido el 25-12.
 - **Otras semillas**: con las reglas de hoy, 730291 (0.1.4) y 550127 (0.1.2) dan C 99/99, E 142/142 y P 320/320. Con versiones y reglas anteriores (E de 127), otras siete
   (31337, 8675309, 27182818, 4242, 161803, 602214 y 137035), también completas. Se generan con `semilla.sh` y se miden con `GRAIMITO_ARENA`.
-- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (468 pruebas), las 26 de
+- **Comprobar**: `scripts/turno.py -- cargo test --workspace --profile fast` (488 pruebas), las 26 de
   `cargo test -p gr-codecs -- --ignored` (con `GRAIMITO_PY`, un Python con Pillow) y `bench/puerta.py --autotest`.
+- **Entrada hostil** (0.1.9): de 962 PDF de ataque (los de antes y los que dejó la revisión de la 0.1.8), ninguno acaba en señal. Con el Mac ocupado, cuatro agotan los 30 s, los mismos
+  que con la 0.1.8 en la misma tanda, y dos paran por memoria (4,1 GB), como antes. De más de 17.000 estropeados al azar, con las comprobaciones de desbordamiento puestas, no falla ninguno.
 - **Entrada hostil** (0.1.8): de 645 PDF de ataque, ninguno acaba en señal; el peor tarda 23,2 s y dos paran por memoria (4,1 GB), como antes.
   De más de 26.000 PDFs estropeados al azar, con las comprobaciones de desbordamiento puestas, salieron dos fallos, ya corregidos.
 - **Entrada hostil** (0.1.7): 645 PDF de ataque, ninguno en señal; el peor tarda 22,5 s y dos paran por memoria (4,1 GB), como antes. De 2.112 estropeados al azar, y al menos
@@ -89,5 +89,5 @@
   de las 14 vistas con referencia es **1,98** (H1st0ry, 3,70 publicado): 0,18 puntos de nota.
 - **Procedencia**: `NOTICE.md` y los de cada crate. Comparado por ventanas de 25 tokens con H1st0ry, el único motor leído, coincide el 1,2 %;
   los tramos largos mirados son tablas de las normas.
-- **Próxima acción**: lo que diga la medida oficial de la 0.1.8. Quedan el parecido del Fractal, el Infinito, el Oráculo y el Ovillo.
-- **Sin hacer**: fundir por tintas los grupos DeviceCMYK; van en RGB («0.1.8» en `DECISIONS.md`).
+- **Próxima acción**: lo que diga la medida oficial de la 0.1.9. Quedan el parecido del Fractal, el Infinito, el Oráculo y el Ovillo.
+- **Sin hacer**: fundir por tintas un grupo DeviceCMYK en el que haya algo en otro color, otro grupo o texto ilegible; va en RGB («0.1.9» en `DECISIONS.md`).

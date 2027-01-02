@@ -33,3 +33,5 @@ GraimitoPDF es código propio. Aquí se apunta toda idea, tabla o dato tomado de
   cuando ya no se distingue. Implementación propia en `crates/render/src/dots.rs`.
 - **PDF Arena** (MIT), `medir/referencia.py`: la idea de fundir los grupos punto a punto y promediar solo al final. Que otros lectores ya lo hacían se supo por el
   texto de las PR de Nova y Fiuu-Boom; no se ha leído su código. Implementación propia en `crates/render/src/nested.rs` y `texture.rs`.
+- **PDF Arena** (MIT), `medir/conforme_fallos.py` y el texto público de las PR 203 a 241: qué partes de la norma suelen fallar en otros lectores, para
+  escribir pruebas propias de las mismas clases. No se ha leído el código de esos lectores.

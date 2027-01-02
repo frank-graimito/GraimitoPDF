@@ -265,15 +265,15 @@ impl Interp<'_> {
             }
         }
         self.budget.work(LETTER / 4 * items.len() as u64)?;
-        // En una cadena con TK el último relleno sustituye al anterior en toda su forma.
-        // Si coinciden exactamente, repetirlo solo acumularía cobertura en el borde.
+        // La misma letra dos veces en el mismo sitio es una negrita, y su borde se oscurece. A partir de `SATED`
+        // veces ya no cambia nada y solo cuesta.
         let replace = !dense
             && !patterned
             && ts.mode == 0
             && self.gs.text_knockout
             && !self.gs.alpha_is_shape
             && self.gs.fill.paint.opaque();
-        let mut previous = None;
+        let (mut previous, mut repeats) = (None, 0);
         for item in items {
             if let Some(n) = number(item) {
                 self.advance(face.is_vertical(), -n / 1000. * ts.size);
@@ -301,9 +301,10 @@ impl Interp<'_> {
                         strip.emit(&mut self.tape.orders, &self.gs, self.budget, baseline, visible)?;
                     }
                 }
+                repeats = if previous.replace((glyph.gid, m)) == Some((glyph.gid, m)) { repeats + 1 } else { 0 };
                 if ts.mode != 3
                     && !placed
-                    && !(replace && previous.replace((glyph.gid, m)) == Some((glyph.gid, m)))
+                    && !(replace && repeats >= SATED)
                     && m.invert().is_some()
                     && let Some(path) = self.text.stamps.outline(&face, owner, glyph.gid, self.budget)?
                     && !path.is_empty()
@@ -637,6 +638,8 @@ impl Fonts {
 /// Letras ilegibles de un lote, que las reparte un solo hilo.
 const MOST_LETTERS: usize = 1 << 20;
 
+/// Veces que se repite una letra en el mismo sitio antes de dejar de pintarla: su borde ya es opaco.
+const SATED: usize = 64;
 /// Trabajo de poner una letra, aparte de sacar su contorno y de pintarla.
 const LETTER: u64 = 24;
 /// Por tramo de una letra que recorta: colocarlo y copiarlo.

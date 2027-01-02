@@ -200,7 +200,9 @@ fn repeated_knockout_fill_keeps_edges_and_advance() {
         );
         crate::render(&doc, &doc.page(0).unwrap(), 100, 100, &crate::Options::default()).unwrap()
     };
-    assert_eq!(draw(true, ""), draw(true, &"(M) 600 ".repeat(1024)));
+    assert_eq!(draw(true, &"(M) 600 ".repeat(100)), draw(true, &"(M) 600 ".repeat(1024)));
+    // Dos veces es una negrita.
+    assert_ne!(draw(true, ""), draw(true, "(M) 600 "));
     assert_ne!(draw(false, ""), draw(false, "(M) 600 "));
     assert_ne!(draw(true, ""), draw(true, "(M) 500 "));
     assert_ne!(draw(true, ""), draw(true, "(W) 600 "));

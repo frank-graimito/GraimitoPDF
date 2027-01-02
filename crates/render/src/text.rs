@@ -238,6 +238,7 @@ impl Interp<'_> {
             return Ok(());
         }
         let dense = procs.is_none()
+            && !patterned
             && ts.mode == 0
             && self.gs.alpha_fill == 1.
             && self.gs.fill.paint.opaque()

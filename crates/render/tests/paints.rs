@@ -186,11 +186,39 @@ fn shading_blends_inside_the_figure() {
         "/Pattern cs /P scn 0 0 100 100 re f",
         "/Pattern CS /P SCN 10 w 0 50 m 100 50 l S",
         "/Pattern cs /P scn BT /F 70 Tf 5 30 Td (HH) Tj ET",
+        "/Pattern cs /P scn 100 0 0 100 0 0 cm BI /IM true /W 1 /H 1 /BPC 1 ID \0 EI",
     ] {
         let p = draw(res, format!("1 0 0 rg 0 0 100 100 re f /H gs {op}"), std::slice::from_ref(&mask));
         assert!((0..50).any(|x| near(p.at(x, 50), [191, 0, 0], 1)), "{op}");
         assert!((50..100).all(|x| p.at(x, 50) == [255, 0, 0]));
     }
+    // Las letras pequeñas de una cadena larga van por otro camino: que sea larga no cambia nada.
+    let line = |n: usize| {
+        let text = format!("HHHHH{}", " ".repeat(n));
+        draw(
+            res,
+            format!("1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn BT /F 14 Tf 0 40 Td ({text}) Tj ET"),
+            std::slice::from_ref(&mask),
+        )
+    };
+    assert!(line(0).0 == line(64).0);
+}
+
+/// La caja de una malla recorta su fondo, que sí llena lo que deja libre dentro de ella.
+#[test]
+fn mesh_background_stays_in_its_box() {
+    let corners = [[102u8, 102], [153, 102], [102, 153], [153, 153]].map(|[x, y]| [x, y, 0, 0, 255]).concat();
+    let mesh = stream(
+        "/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /VerticesPerRow 2
+         /Decode [0 100 0 100 0 1 0 1 0 1] /BBox [20 20 80 80] /Background [0 1 0]",
+        &corners,
+    );
+    let res = "/Pattern << /P << /PatternType 2 /Shading 5 0 R >> >>";
+    let p = draw(res, "1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f", &[mesh]);
+    assert_eq!(
+        [p.at(10, 50), p.at(30, 50), p.at(50, 50), p.at(90, 50)],
+        [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 0, 0]]
+    );
 }
 
 #[test]

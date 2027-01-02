@@ -74,8 +74,14 @@ impl Interp<'_> {
         seen
     }
 
-    /// Pinta `path` con `paint` y la opacidad y el modo de los rellenos.
-    pub(crate) fn fill_with(&mut self, mut path: Path, mut ctm: Matrix, paint: Arc<dyn Paint>) -> Result<()> {
+    /// Pinta `path` con `paint` y la opacidad y el modo de los rellenos. `inked`: `paint` lleva la tinta vigente.
+    pub(crate) fn fill_with(
+        &mut self,
+        mut path: Path,
+        mut ctm: Matrix,
+        paint: Arc<dyn Paint>,
+        inked: bool,
+    ) -> Result<()> {
         if self.layers_hidden() {
             return Ok(());
         }
@@ -93,7 +99,7 @@ impl Interp<'_> {
             }
         }
         let gs = &self.gs;
-        self.tape.orders.push(Order {
+        let order = Order {
             tints: None,
             path: Arc::new(path),
             shape: Shape::Fill(FillRule::NonZero),
@@ -106,7 +112,11 @@ impl Interp<'_> {
                 smask: gs.smask.clone(),
             },
             clip,
-        });
+        };
+        if inked && gs.fill.shading.is_some() {
+            return self.put_ink(order);
+        }
+        self.tape.orders.push(order);
         Ok(())
     }
 
@@ -128,7 +138,7 @@ impl Interp<'_> {
         if let Some(paint) = self.shading(&o, res, &self.gs.ctm.clone(), area, false)? {
             let mut p = Path::new();
             p.rect(area.x0 as f64, area.y0 as f64, area.width() as f64, area.height() as f64);
-            self.fill_with(p, Matrix::IDENTITY, paint)?;
+            self.fill_with(p, Matrix::IDENTITY, paint, false)?;
         }
         self.gs.clip = clip;
         Ok(())

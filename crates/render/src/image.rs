@@ -881,7 +881,7 @@ impl Interp<'_> {
         };
         // La máscara suave de la imagen sustituye a la del estado gráfico (§11.6.5.3); no se multiplican.
         let outer = self.gs.smask.take_if(|_| matches!(self.doc.at(dict, b"SMask"), Ok(Obj::Stream(_))));
-        let done = self.fill_with(square, ctm, paint);
+        let done = self.fill_with(square, ctm, paint, stencil);
         self.gs.smask = outer.or(self.gs.smask.take());
         done?;
         if self.images.waiting > self.late_limit() { self.settle() } else { Ok(()) }

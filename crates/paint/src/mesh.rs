@@ -492,8 +492,10 @@ impl Mesh {
                 }
             })?;
         }
+        // Con caja, el fondo solo llega hasta ella.
+        let boxed = self.to.filter(|_| self.frame.boxed()).map(|to| (self.frame, to));
         let outside = if self.frame.boxed() { [0.0; 4] } else { self.frame.outside() };
-        Ok(MeshPaint { area, px, outside })
+        Ok(MeshPaint { area, px, outside, boxed: boxed.filter(|(f, _)| f.outside()[3] > 0.0) })
     }
 
     fn strip<const C: usize>(&self, area: IRect, out: &mut [[u16; 4]], budget: &Budget) -> Result<()> {
@@ -900,11 +902,20 @@ pub struct MeshPaint {
     area: IRect,
     px: Vec<[u16; 4]>,
     outside: Rgba,
+    /// La caja y su fondo, si tiene las dos cosas.
+    boxed: Option<(Frame, ToShading)>,
 }
 
 impl Paint for MeshPaint {
     fn row(&self, x: i32, y: i32, out: &mut [Rgba]) {
         out.fill(self.outside);
+        if let Some((frame, to)) = &self.boxed {
+            for (i, o) in out.iter_mut().enumerate() {
+                if frame.covers(to.center(x.wrapping_add(i as i32), y)) {
+                    *o = frame.outside();
+                }
+            }
+        }
         let a = self.area;
         if y < a.y0 || y >= a.y1 {
             return;
@@ -925,7 +936,7 @@ impl Paint for MeshPaint {
     }
 
     fn cost(&self) -> u64 {
-        1
+        1 + 4 * u64::from(self.boxed.is_some())
     }
 }
 

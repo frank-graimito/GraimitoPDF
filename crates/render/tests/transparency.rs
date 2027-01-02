@@ -894,6 +894,23 @@ fn nested_form_ink_bounds() {
 }
 
 #[test]
+fn nested_form_can_clear_inherited_mask() {
+    let mut all = quadrants(4, "", "", "");
+    all[4] = form(
+        "/Resources << /ExtGState << /N << /SMask /None >> >> >>",
+        "q /N gs 1 0 0 rg 0 0 50 100 re f Q 0 0 50 100 re f 50 0 50 100 re f",
+    );
+    all.push(form(GROUP, ""));
+    let doc = pdf(
+        "/Resources << /XObject << /F 5 0 R >> /ExtGState << /S << /SMask << /S /Alpha /G 10 0 R >> >> >> >>",
+        "/S gs /F Do",
+        &all,
+    );
+    let img = draw_at(&doc, 1);
+    assert_eq!((img.at(1, 50), img.at(4, 50)), (RED, WHITE));
+}
+
+#[test]
 fn nested_form_inherits_space_and_mask() {
     let mut all = quadrants(4, "", "", ".5 scn 0 0 100 100 re f");
     all.push(form(GROUP, ""));

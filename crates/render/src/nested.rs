@@ -125,7 +125,7 @@ struct Drawn {
 
 /// Lo que un formulario hereda y puede cambiar su dibujo. Las tintas, solo si son lisas.
 fn same(a: &GState, b: &GState) -> bool {
-    same_look(a, b) && a.text == b.text
+    same_look(a, b) && a.text == b.text && a.smask.as_ref().map(Arc::as_ptr) == b.smask.as_ref().map(Arc::as_ptr)
 }
 
 /// Como [`same`], si no escribe texto.
@@ -328,15 +328,17 @@ impl Interp<'_> {
         let least = LEAST.iter().find(|l| points && plan.uses.len() <= l.0).map_or(0.0, |l| l.1);
         let [w, h] = [pw, ph].map(|v| pick((v * density as f64).max(least), most));
         let group = self.group_attributes(&s.dict)?;
-        // Lo que hereda: un grupo empieza con la fusión inicial, y nadie ve la máscara de fuera.
+        // Solo un grupo empieza con la fusión inicial. Sin grupo, cada orden hereda
+        // la máscara de fuera hasta que un gs la cambia (también con /None).
         let mut state = self.gs.clone();
         let outer = Blend {
             mode: state.blend,
             alpha: state.alpha_fill,
             shape_alpha: state.alpha_is_shape,
-            smask: state.smask.take(),
+            smask: state.smask.clone(),
         };
         if group.is_some() {
+            state.smask = None;
             (state.blend, state.alpha_fill, state.alpha_stroke) = (Mode::Normal, 1.0, 1.0);
         }
         if state.fill.paint.solid().is_none() || state.stroke.paint.solid().is_none() {
@@ -400,7 +402,7 @@ impl Interp<'_> {
                 (b.height() as f64 + 2.0 * ty) / drawn.grid.d,
             );
             let blend = match blend {
-                Some(b) => Blend { smask: outer.smask.clone(), ..b.clone() },
+                Some(b) => b.clone(),
                 None if group.is_some() => outer.clone(),
                 None => Blend::NORMAL,
             };
@@ -590,7 +592,11 @@ impl Interp<'_> {
             }
         } else {
             let grouped = tape.marks.iter().any(|m| !matches!(m.1, Mark::Skip));
-            if grouped || tape.orders.len() > MAX_LAYERS || tape.orders.iter().any(|o| o.blend.smask.is_some()) {
+            // Una máscara propia está en coordenadas de la textura, no de la página.
+            let local = |o: &Order| {
+                o.blend.smask.as_ref().is_some_and(|m| state.smask.as_ref().is_none_or(|s| !Arc::ptr_eq(s, m)))
+            };
+            if grouped || tape.orders.len() > MAX_LAYERS || tape.orders.iter().any(local) {
                 return Ok(None);
             }
             for o in &tape.orders {

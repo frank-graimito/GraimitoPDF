@@ -301,6 +301,39 @@ impl<const C: usize> Source<C> {
     }
 }
 
+/// Suma exacta de las muestras de una imagen girada. Incluso con todas a
+/// 65535, los TAPS sumandos caben en cada canal de 32 bits.
+#[inline]
+fn sum_taps<const C: usize>(at: &[i32; TAPS], read: impl Fn(i32) -> [u16; C]) -> [u32; C] {
+    let mut sum = [0; C];
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if C == 4 {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON habilitado. Cada muestra tiene cuatro u16 y la suma cuatro u32.
+        unsafe {
+            let mut acc = vdupq_n_u32(0);
+            for &k in at {
+                acc = vaddw_u16(acc, vld1_u16(read(k).as_ptr()));
+            }
+            vst1q_u32(sum.as_mut_ptr(), acc);
+        }
+        return sum;
+    }
+    for &k in at {
+        let s = read(k);
+        sum = std::array::from_fn(|c| sum[c] + s[c] as u32);
+    }
+    sum
+}
+
+#[test]
+fn rotated_samples_keep_all_channels() {
+    let at = std::array::from_fn(|i| i as i32 - 12);
+    let read = |k: i32| [u16::MAX, (k + 12) as u16, (k * k) as u16, 0];
+    let expected = std::array::from_fn(|c| at.iter().map(|&k| read(k)[c] as u32).sum());
+    assert_eq!(sum_taps(&at, read), expected);
+}
+
 impl<const C: usize> Plane<C> {
     /// [`Paint::cost`] de este plano, medido: 0,7 ns por píxel si ya está reducido, 6 si se amplía y 36 si está girado y
     /// hay que promediar.
@@ -395,7 +428,7 @@ impl<const C: usize> Plane<C> {
                             let base = (cv >> FIXED) * self.wide as i64 + (cu >> FIXED);
                             let at: [i32; TAPS] =
                                 std::array::from_fn(|k| ((fv + dv[k]) >> FIXED) * wide + ((fu + du[k]) >> FIXED));
-                            at.iter().for_each(|&k| add((base + k as i64) as usize));
+                            sum = sum_taps(&at, |k| full(data[(base + k as i64) as usize]));
                         } else if inside(cu, ru, size[0]) && inside(cv, rv, size[1]) {
                             for (du, dv) in taps {
                                 add(((cv + dv) >> FIXED) as usize * self.wide + ((cu + du) >> FIXED) as usize);
